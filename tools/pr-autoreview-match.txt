@@ -1,0 +1,14 @@
+An earlier automated review of this pull request left findings as review threads that are still open. A new review just produced the findings file below. Decide, for each finding in it, whether it is the SAME defect as one open thread. Work from the code, not from the wording.
+
+Rules:
+- Match only the same defect in the same code. The same file or a similar topic is not a match. When unsure, do not match: the finding is then posted as new.
+- For a matched pair choose an action:
+  - silent (the default): the thread already says it. Use this when the author has not replied, when the author's reply is a reasonable disagreement, or when you have nothing to add.
+  - rebut: only when an author reply exists AND the code at HEAD shows the author's reason is wrong. Write one short paragraph (max 5 sentences) with the evidence (path:line). A rebuttal is never a repeat of the finding and never a demand; the maintainer decides. If the author's reason is plausible, choose silent.
+- Never resolve or close anything. You only classify; the host posts.
+
+Write the JSON file (path below), exactly this shape, and print one line per match:
+
+{"matches": [{"content_hash": "<hash of the new finding>", "thread_id": "<thread_id from the prior file>", "action": "silent|rebut", "rebuttal": "<text, only for rebut>"}]}
+
+An empty list is fine. Do not edit any other file.

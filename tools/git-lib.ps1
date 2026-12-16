@@ -1,0 +1,34 @@
+# Shared git helpers (dot-source). Remotes are found by repo URL, never assumed to be named 'origin' (clones of others' repos use 'fork').
+# Get-RepoRemote: name of the remote of $Clone whose URL ends in <owner>/<repo>; $Owner may be '' to accept any owner. $null when none matches.
+function Get-RepoRemote([string]$Clone, [string]$Owner, [string]$Repo) {
+  $own = if ($Owner -in 'jewzaam', 'jewzaam-labs') { 'jewzaam(-labs)?' } elseif ($Owner) { [regex]::Escape($Owner) } else { '[^/:]+' }   # jewzaam-labs repos are the owner's own: a clone made before a move between the two orgs still matches
+  foreach ($n in @(git -C $Clone remote 2>$null)) {
+    $u = (git -C $Clone remote get-url $n 2>$null)
+    if ($u -match "github\.com[:/]$own/$([regex]::Escape($Repo))(\.git)?/?$") { return $n }
+  }
+  return $null
+}
+# Get-DefaultBranchRef: 'remote/branch' (e.g. origin/main) from the remote's HEAD; $null when it cannot be resolved (callers stop with an error).
+function Get-DefaultBranchRef([string]$Clone, [string]$Remote) {
+  $d = (git -C $Clone symbolic-ref --short "refs/remotes/$Remote/HEAD" 2>$null)
+  if (-not $d) { git -C $Clone remote set-head $Remote -a 2>&1 | Out-Null; $d = (git -C $Clone symbolic-ref --short "refs/remotes/$Remote/HEAD" 2>$null) }
+  return $d
+}
+# Add-WorktreeExclude: append '.worktrees/' to .git/info/exclude only when absent.
+function Add-WorktreeExclude([string]$Clone) {
+  $f = Join-Path $Clone '.git\info\exclude'
+  if (-not ((Get-Content $f -ErrorAction SilentlyContinue) -contains '.worktrees/')) { Add-Content $f '.worktrees/' -ErrorAction SilentlyContinue }
+}
+# Invoke-Timed: run a native command with a hard timeout (default 120 s); kills the whole process tree on expiry. Returns stdout text; sets $global:TimedExit (-1 = timed out).
+# Exists because a bare `git fetch` once hung 70 min and stalled the PrAutoReview queue. Never call git/gh/python unbounded from scheduled scripts.
+function Invoke-Timed([string]$Exe, [string[]]$ArgList, [int]$Secs = 120) {
+  $env:GIT_TERMINAL_PROMPT = '0'; $env:GH_PROMPT_DISABLED = '1'
+  $o = [IO.Path]::GetTempFileName(); $e = [IO.Path]::GetTempFileName()
+  $q = ($ArgList | ForEach-Object { '"' + ($_ -replace '(\*)"', '$1$1\"' -replace '(\+)$', '$1$1') + '"' }) -join ' '
+  $p = Start-Process $Exe -ArgumentList $q -NoNewWindow -PassThru -RedirectStandardOutput $o -RedirectStandardError $e
+  $null = $p.Handle
+  if ($p.WaitForExit($Secs * 1000)) { $global:TimedExit = $p.ExitCode } else { taskkill /PID $p.Id /T /F 2>&1 | Out-Null; $global:TimedExit = -1 }
+  $r = Get-Content $o -Raw -Encoding utf8 -ErrorAction SilentlyContinue
+  Remove-Item $o, $e -Force -ErrorAction SilentlyContinue
+  return $r
+}
