@@ -24,7 +24,7 @@ function Add-WorktreeExclude([string]$Clone) {
 function Invoke-Timed([string]$Exe, [string[]]$ArgList, [int]$Secs = 120) {
   $env:GIT_TERMINAL_PROMPT = '0'; $env:GH_PROMPT_DISABLED = '1'
   $o = [IO.Path]::GetTempFileName(); $e = [IO.Path]::GetTempFileName()
-  $q = ($ArgList | ForEach-Object { '"' + ($_ -replace '(\*)"', '$1$1\"' -replace '(\+)$', '$1$1') + '"' }) -join ' '
+  $q = ($ArgList | ForEach-Object { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }) -join ' '
   $p = Start-Process $Exe -ArgumentList $q -NoNewWindow -PassThru -RedirectStandardOutput $o -RedirectStandardError $e
   $null = $p.Handle
   if ($p.WaitForExit($Secs * 1000)) { $global:TimedExit = $p.ExitCode } else { taskkill /PID $p.Id /T /F 2>&1 | Out-Null; $global:TimedExit = -1 }

@@ -47,14 +47,20 @@ function Test-Reviewed([string]$url, [string]$sha) {
 }
 # candidates
 $urls = @()
+# One gh search; a failed search is not an empty result (an outage must not look like "nothing to review"): the tick stops and says so.
+function Find-Prs([string[]]$SearchArgs) {
+  $r = Invoke-Timed gh (@('search', 'prs') + $SearchArgs + @('--json', 'url')) 90
+  if ($global:TimedExit -ne 0) { Log "gh search prs $($SearchArgs -join ' ') failed (exit $global:TimedExit): $global:TimedErr"; exit 1 }
+  @($r | ConvertFrom-Json) | ForEach-Object { $_.url }
+}
 if ($Pr) { $urls = @($Pr) } else {
   # a PR is reviewed when it is READY (not draft): either jewzaam's review is requested, or the gh user authored it (agents mark their PRs ready when their updates are pushed), or dependabot authored it (no reviewer by default: requested below, before the review)
-  foreach ($o in $cfg.owners) { foreach ($q in @(@('--review-requested', $cfg.reviewer), @('--author', $me), @('--author', 'app/dependabot'))) { $urls += @(((Invoke-Timed gh @("search","prs",$q[0],$q[1],"--owner",$o,"--state","open","--draft=false","--archived=false","--limit","100","--json","url") 90) | ConvertFrom-Json) | ForEach-Object { $_.url }) } }
+  foreach ($o in $cfg.owners) { foreach ($q in @(@('--review-requested', $cfg.reviewer), @('--author', $me), @('--author', 'app/dependabot'))) { $urls += @(Find-Prs @($q[0],$q[1],"--owner",$o,"--state","open","--draft=false","--archived=false","--limit","100")) } }
 }
 $dis = @{}   # PRs dismissed from the review lists with the GitHub label `review-dismissed` (hub board, user 2026-12-16): never labelled, never reviewed
-if (-not $Pr) { foreach ($o in $cfg.owners) { foreach ($u in @(((Invoke-Timed gh @("search","prs","--label","review-dismissed","--owner",$o,"--state","open","--archived=false","--limit","100","--json","url") 90) | ConvertFrom-Json) | ForEach-Object { $_.url })) { $dis[$u] = $true } } }
+if (-not $Pr) { foreach ($o in $cfg.owners) { foreach ($u in @(Find-Prs @("--label","review-dismissed","--owner",$o,"--state","open","--archived=false","--limit","100"))) { $dis[$u] = $true } } }
 $lab = @{}   # PRs opted in with the GitHub label `automated-review` (set in the UI or by anyone; removing the label turns it off). No local state.
-if (-not $Pr) { foreach ($o in $cfg.owners) { foreach ($u in @(((Invoke-Timed gh @("search","prs","--label","automated-review","--owner",$o,"--state","open","--draft=false","--archived=false","--limit","100","--json","url") 90) | ConvertFrom-Json) | ForEach-Object { $_.url })) { $lab[$u] = $true; $urls += $u } } }
+if (-not $Pr) { foreach ($o in $cfg.owners) { foreach ($u in @(Find-Prs @("--label","automated-review","--owner",$o,"--state","open","--draft=false","--archived=false","--limit","100"))) { $lab[$u] = $true; $urls += $u } } }
 $old = @{}; $of = Join-Path $root 'state\pr-review.json'
 if (Test-Path $of) { try { (Get-Content $of -Raw -Encoding utf8 | ConvertFrom-Json).reviewed.PSObject.Properties | ForEach-Object { $old[$_.Name] = $true } } catch { } }   # the older own-PR watcher already covered this head
 $srt = { if ($_ -match 'github\.com/([^/]+/[^/]+)/pull/(\d+)') { $Matches[1].ToLower() } else { $_ } }, { if ($_ -match '/pull/(\d+)') { [int]$Matches[1] } else { 0 } }
@@ -111,17 +117,17 @@ foreach ($url in ($urls | Sort-Object -Unique | Sort-Object $srt)) {   # per rep
   Log "start $key"
   Set-ReviewStatus $owner $repo $sha 'pending' 'automated review running'
   $clone = Join-Path 'C:\Users\thele\source' $repo
-  if (-not (Test-Path "$clone\.git")) { Invoke-Timed git @("clone","--quiet","git@github.com:$owner/$repo.git",$clone) 600 | Out-Null }
+  if (-not (Test-Path "$clone\.git")) { $null = Invoke-Timed git @("clone","--quiet","git@github.com:$owner/$repo.git",$clone) 600; $cloneErr = $global:TimedErr }
   $rem = if (Test-Path "$clone\.git") { Get-RepoRemote $clone $owner $repo } else { $null }
   # https remotes have no credentials here: a repo that is (or turns) private makes the fetch fail on a prompt. SSH always works, so force it.
   if ($rem) { $ru = (Invoke-Timed git @("-C",$clone,"remote","get-url",$rem) 30).Trim(); if ($ru -match '^https://github\.com/(.+?)(\.git)?/?$') { Invoke-Timed git @("-C",$clone,"remote","set-url",$rem,"git@github.com:$($Matches[1]).git") 30 | Out-Null } }
   $err = $null; $cancelled = $false; $wt = Join-Path $clone ".worktrees\pr-autoreview-$n"; $out = Join-Path $dir ("out\{0}-{1}-{2}" -f $repo, $n, $sha.Substring(0,7))
-  if (-not $rem) { $err = "cannot clone or find remote for $owner/$repo" } else {
+  if (-not $rem) { $err = "cannot clone or find remote for $owner/${repo}: $cloneErr" } else {
     $null = Invoke-Timed git @("-C",$clone,"fetch","--quiet",$rem,"pull/$n/head",$info.baseRefName) 300; if ($global:TimedExit -ne 0) { $err = "git fetch failed or timed out (exit $global:TimedExit): $global:TimedErr" }
     Add-WorktreeExclude $clone
     Invoke-Timed git @("-C",$clone,"worktree","remove","--force",$wt) 60 | Out-Null
-    Invoke-Timed git @("-C",$clone,"worktree","add","--detach",$wt,$sha) 120 | Out-Null
-    if ($err) { } elseif (-not (Test-Path $wt)) { $err = 'worktree failed' } else {
+    $null = Invoke-Timed git @("-C",$clone,"worktree","add","--detach",$wt,$sha) 120; $wtErr = $global:TimedErr
+    if ($err) { } elseif (-not (Test-Path $wt)) { $err = "worktree failed: $wtErr" } else {
       if (Test-Path $out) { Remove-Item $out -Recurse -Force }
       New-Item -ItemType Directory -Force $out | Out-Null
       $prior = Join-Path $out 'prior.json'
@@ -148,14 +154,21 @@ foreach ($url in ($urls | Sort-Object -Unique | Sort-Object $srt)) {   # per rep
         $pp = Join-Path 'C:\Users\thele\.claude\plugins\marketplaces\jewzaam-reviews-marketplace' 'skills\review\scripts\post-review.py'
         # findings already open in a thread are not posted again; at most one rebuttal per thread, only after an author reply (rules in the python); threads are never resolved here
         $mj = Join-Path $out 'match.json'; $rj = Join-Path $out 'replies.json'
+        $global:LASTEXITCODE = 0
         if (Test-Path $mj) { & python -I (Join-Path $PSScriptRoot 'pr-autoreview-threads.py') filter $fj.FullName $mj $prior $rj 2> "$out.filter.err" | Out-File "$out.filter" -Encoding utf8 }
+        if ($LASTEXITCODE -ne 0) { $err = 'thread filter failed, nothing posted: ' + ((Get-Content "$out.filter.err" -TotalCount 1 -ErrorAction SilentlyContinue) -join ' ') }
+        if (-not $err) {
         Invoke-Timed python @("-I",$pp,"--pr",$url,"--commit",$sha,"--findings",$fj.FullName,"--automated","--submit") 300 | Out-File "$out.post" -Encoding utf8
         if ($global:TimedErr) { Add-Content "$out.post" "stderr: $global:TimedErr" -Encoding utf8 }   # why post-review failed
         if ((Test-Path $rj) -and (Test-Reviewed $url $sha)) {
           $rep = @(Get-Content $rj -Raw -Encoding utf8 | ConvertFrom-Json)
-          if ($rep.Count) { & python -I (Join-Path $PSScriptRoot 'pr-autoreview-threads.py') reply $url $rj 2> "$out.reply.err" | Out-File "$out.reply" -Encoding utf8; Log "rebuttal on $url ($($rep.Count) thread(s)): code owner decides, no further agent reply" }
+          if ($rep.Count) {
+            & python -I (Join-Path $PSScriptRoot 'pr-autoreview-threads.py') reply $url $rj 2> "$out.reply.err" | Out-File "$out.reply" -Encoding utf8
+            if ($LASTEXITCODE -eq 0) { Log "rebuttal on $url ($($rep.Count) thread(s)): code owner decides, no further agent reply" } else { Log "rebuttal on $url FAILED: $((Get-Content "$out.reply.err" -TotalCount 1 -ErrorAction SilentlyContinue) -join ' ')" }
+          }
         }
         if (-not (Test-Reviewed $url $sha)) { $err = 'post exited but no review at head (see .post)' }   # exit code alone does not count
+        }
       }
     }
     Invoke-Timed git @("-C",$clone,"worktree","remove","--force",$wt) 60 | Out-Null

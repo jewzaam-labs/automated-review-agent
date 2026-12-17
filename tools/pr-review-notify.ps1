@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent; $sf = Join-Path $root 'state\pr-review-notify.json'
 function Log-Notify([string]$m) { try { Add-Content (Join-Path $root 'state\pr-review-notify.log') ("{0} {1}" -f (Get-Date -Format s), $m) } catch { } }
 $st = @{ since = (Get-Date).ToUniversalTime().ToString('o'); notified = @{} }
-if (Test-Path $sf) { try { $j = Get-Content $sf -Raw -Encoding utf8 | ConvertFrom-Json; $st.since = $j.since; if ($j.notified) { $j.notified.PSObject.Properties | % { $st.notified[$_.Name] = $true } } } catch { } }
+if (Test-Path $sf) { try { $j = Get-Content $sf -Raw -Encoding utf8 | ConvertFrom-Json; $st.since = $j.since; if ($j.notified) { $j.notified.PSObject.Properties | % { $st.notified[$_.Name] = $true } } } catch { $stateBad = $true; Log-Notify "state file unreadable, nothing will be saved this run: $($_.Exception.Message)" } }
 function Save-State { $st | ConvertTo-Json -Depth 4 | Set-Content $sf -Encoding utf8 }
 # True when the base branch has a merge_queue rule: the queue rebases and validates a PR itself, so being behind is not a reason to rebase.
 function Test-MergeQueue([string]$url, [string]$base) {
@@ -138,4 +138,5 @@ foreach ($pr in $prs) {
     Notify-Origin $pr "Review of $($pr.url) at $($r.commit_id.Substring(0, 7)) found $c critical, $i important: $($r.html_url)`nfix critical and important findings" "review $id crit=$c imp=$i" -Key $id
   }
 }
+if ($stateBad) { exit 1 }   # keep the unreadable file as it is: the next run retries instead of resetting `since`
 if (-not $DryRun) { Save-State }

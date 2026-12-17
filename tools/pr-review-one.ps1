@@ -44,19 +44,17 @@ if (-not $p.WaitForExit(2400000)) { taskkill /PID $p.Id /T /F | Out-Null; $reaso
 $deadline = (Get-Date).AddMinutes(40); $f = $null
 while ((Get-Date) -lt $deadline) { $f = Get-ChildItem $wt -Filter 'Findings-review*.md' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*supplementary*' -and $_.Name -notlike 'Findings-intent*' } | Select-Object -First 1; if ($f -or -not (Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*cli.py*' })) { break }; Start-Sleep 20 }
 if (-not $f) { $f = $null }
-$unusedf = Get-ChildItem $wt -Filter 'Findings-review*.md' | Where-Object { $_.Name -notlike '*supplementary*' } | Select-Object -First 1
-if ($f) {
-  $body = "Automated review of $($pr.headRefOid.Substring(0,7)) (jewzaam-reviews:review, sonnet host)`n`n" + (Get-Content $f.FullName -Raw -Encoding utf8)
-  if ($body.Length -gt 60000) { $body = $body.Substring(0, 60000) + "`n`n[truncated]" }
-  $bf = Join-Path $env:TEMP "pr-review-$n.md"; Set-Content $bf $body -Encoding utf8
-  gh pr comment $Url --body-file $bf | Out-Null
-  "Reviewed"
+$fj = Get-ChildItem $wt -Filter 'Findings-review*.json' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*supplementary*' } | Select-Object -First 1
+if ($f -and $fj) {
+  # posted from the structured findings by post-review.py, as the tick does: the model's own text never goes to the PR unfiltered (links and images are an exfiltration channel)
+  $pp = Join-Path 'C:\Users\thele\.claude\plugins\marketplaces\jewzaam-reviews-marketplace' 'skills\review\scripts\post-review.py'
+  $null = Invoke-Timed python @('-I', $pp, '--pr', $Url, '--commit', $pr.headRefOid, '--findings', $fj.FullName, '--automated', '--submit') 300
+  if ($global:TimedExit -eq 0) { "Reviewed" } else { $reason = "post failed (exit $global:TimedExit): $global:TimedErr"; "Unable: $reason" }
 } else { if (-not $reason) { $reason = 'no Findings file' }; "Unable: $reason; see $wt\..\pr-review-$n.out" }
 # (the full-repo standards audit was removed from the regular workflow, user 2026-11-26; run standards-check.ps1 by hand for a one-off audit)
 # result.json for the watchers: counts come from the findings JSON (severity critical|important|suggestion), never from the PR comment text
 $resDir = 'C:\Users\thele\source\_claude\state\pr-review\results'; New-Item -ItemType Directory -Force $resDir | Out-Null
 $rk = (("$Url@$($pr.headRefOid)") -replace '[^A-Za-z0-9]+', '-').Trim('-')
-$fj = Get-ChildItem $wt -Filter 'Findings-review*.json' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*supplementary*' } | Select-Object -First 1
 $res = @{ url = $Url; sha = $pr.headRefOid; status = 'unable'; critical = 0; important = 0; findings = ''; reason = $reason }
 if ($f -and $fj) {
   $raw = Get-Content $fj.FullName -Raw -Encoding utf8
