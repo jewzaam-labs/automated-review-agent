@@ -24,9 +24,14 @@ $reviews = [ordered]@{}; $origin = [ordered]@{}
 $all = @($requested) + @($own) | Sort-Object url -Unique
 foreach ($p in $all) {
   $u = $p.url
-  if ($old -and $old.version -eq 3 -and $old.reviews.$u -and $old.origin.PSObject.Properties[$u] -and $old.details.$u -eq $p.updatedAt) { $reviews[$u] = $old.reviews.$u; $origin[$u] = $old.origin.$u; continue }
   $m = [regex]::Match($u, '^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)$'); if (-not $m.Success) { Log-Snap "skipping PR with unexpected url: $u"; continue }
   $base = "repos/$($m.Groups[1].Value)/$($m.Groups[2].Value)/pulls/$($m.Groups[3].Value)"
+  if ($old -and $old.version -eq 3 -and $old.reviews.$u -and $old.origin.PSObject.Properties[$u] -and $old.details.$u -eq $p.updatedAt) {
+    # the cached entry is reused, but the conflict state moves without updatedAt moving: re-read it (one call); when that fails, drop the entry so the next run rebuilds it
+    $cj = Invoke-TimedJson gh @('api', $base) 30
+    if ($global:TimedExit -ne 0 -or -not $cj) { Log-Snap "gh api $u failed (exit $global:TimedExit), conflict state not refreshed, retried next run: $global:TimedErr"; continue }
+    $reviews[$u] = $old.reviews.$u; $origin[$u] = $old.origin.$u; $reviews[$u].conflict = ($cj.mergeable_state -eq 'dirty'); continue
+  }
   $pj = Invoke-TimedJson gh @('api', $base) 30
   if ($global:TimedExit -ne 0 -or -not $pj) { Log-Snap "gh api $u failed (exit $global:TimedExit), retried next run: $global:TimedErr"; continue }
   $head = $pj.head.sha; $conflict = ($pj.mergeable_state -eq 'dirty')   # conflict state is as of this refresh (it can change without updatedAt moving)

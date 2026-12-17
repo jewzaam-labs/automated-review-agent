@@ -12,6 +12,7 @@ function Clean-Text([string]$t, [int]$max = 120) { $c = ($t -replace '[^A-Za-z0-
 function Test-GhUrl([string]$u) { $u -match '^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(pull|pulls)/\d+(#[A-Za-z0-9_-]+)?$' }
 $st = @{ since = (Get-Date).ToUniversalTime().ToString('o'); notified = @{} }
 if (Test-Path $sf) { try { $j = Get-Content $sf -Raw -Encoding utf8 | ConvertFrom-Json; $st.since = $j.since; if ($j.notified) { $j.notified.PSObject.Properties | % { $st.notified[$_.Name] = $true } } } catch { $stateBad = $true; Log-Notify "state file unreadable, nothing will be saved this run: $($_.Exception.Message)" } }
+if ($stateBad) { exit 1 }   # unreadable state: send nothing and keep the file as it is. The next run retries; going on would repeat every notice every run and reset `since`
 function Save-State {
   $tmp = "$sf.tmp"
   try { $st | ConvertTo-Json -Depth 4 | Set-Content $tmp -Encoding utf8 -ErrorAction Stop; Move-Item $tmp $sf -Force -ErrorAction Stop }
@@ -162,6 +163,5 @@ foreach ($pr in $prs) {
     Notify-Origin $pr "Review of $($pr.url) at $($r.commit_id.Substring(0, 7)) found $c critical, $i important: $($r.html_url)`nfix critical and important findings" "review $id crit=$c imp=$i" -Key $id
   }
 }
-if ($stateBad) { exit 1 }   # keep the unreadable file as it is: the next run retries instead of resetting `since`
 if (-not $DryRun) { Save-State }
 if ($script:hadFail) { exit 1 }
