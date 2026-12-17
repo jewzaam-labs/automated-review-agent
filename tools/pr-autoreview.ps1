@@ -174,7 +174,12 @@ foreach ($url in ($urls | Sort-Object -Unique | Sort-Object $srt)) {   # per rep
       }
       }
       if ($err) { }
-      elseif ($p.ExitCode -ne 0) { $err = "recipe failed: " + ((Get-Content (Join-Path $out "recipe.transcript") -Tail 6 -ErrorAction SilentlyContinue) -join " ") }
+      elseif ($p.ExitCode -ne 0) {
+        # the recipe prints one reason line per failure to its stdout ("$out.log"); it exits before the transcript exists when it cannot even start (agent-config strip), so fall back through the other files
+        $why = ''
+        foreach ($rf in "$out.log", (Join-Path $out 'recipe.transcript'), "$out.err") { $why = ((Get-Content $rf -Tail 6 -ErrorAction SilentlyContinue) -join ' ').Trim(); if ($why) { break } }
+        $err = "recipe failed (exit $($p.ExitCode)): $(if ($why) { $why } else { 'no output, see ' + $out + '.err' })"
+      }
       else {
         $fj = Get-ChildItem $out -Filter 'Findings-review*.json' | Where-Object { $_.Name -notlike '*supplementary*' } | Select-Object -First 1
         if (-not $fj) { $err = 'recipe exited 0 but left no Findings-review*.json' }
