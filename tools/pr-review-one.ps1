@@ -15,20 +15,21 @@ $rk0 = (("$Url@$($pr.headRefOid)") -replace '[^A-Za-z0-9]+', '-').Trim('-')
 if ((gh pr view $Url --json mergeable -q .mergeable 2>$null) -eq 'CONFLICTING') { "Unable: PR conflicts with its base branch; resolve first, no review round spent"; exit 0 }   # conflicts first, reviews later
 $prLabels = @(gh pr view $Url --json labels 2>$null | ConvertFrom-Json | ForEach-Object { $_.labels.name })
 $prRounds = @($prLabels | Where-Object { $_ -cmatch '^review[1-3]_done$' }).Count
-if ($prRounds -ge 3) { @{ url = $Url; sha = $pr.headRefOid; status = 'capped'; critical = 0; important = 0; findings = '' } | ConvertTo-Json | Set-Content (Join-Path $resDir0 "$rk0.json") -Encoding utf8; "Unable: review cap (3 rounds) reached for this PR"; exit 0 }
+if ($prRounds -ge 3) { @{ url = $Url; sha = $pr.headRefOid; status = 'capped'; critical = 0; important = 0; findings = ''; reason = 'review cap (3 rounds) reached' } | ConvertTo-Json | Set-Content (Join-Path $resDir0 "$rk0.json") -Encoding utf8; "Unable: review cap (3 rounds) reached for this PR"; exit 0 }
 $clone = Join-Path $src $repo
-if (-not (Test-Path "$clone\.git")) { git clone --quiet "git@github.com:$owner/$repo.git" $clone 2>&1 | Out-Null }
-if (-not (Test-Path "$clone\.git")) { "Unable: cannot clone $owner/$repo"; exit 1 }
+if (-not (Test-Path "$clone\.git")) { $o = git clone --quiet "git@github.com:$owner/$repo.git" $clone 2>&1 }
+if (-not (Test-Path "$clone\.git")) { "Unable: cannot clone $owner/${repo}: " + (($o | Out-String).Trim() -replace '\s+', ' '); exit 1 }
 $rem = Get-RepoRemote $clone $owner $repo; if (-not $rem) { "Unable: no remote of $clone points at $owner/$repo"; exit 1 }
-git -C $clone fetch --quiet $rem "pull/$n/head" $pr.baseRefName 2>&1 | Out-Null
+$o = git -C $clone fetch --quiet $rem "pull/$n/head" $pr.baseRefName 2>&1
+if ($LASTEXITCODE -ne 0) { "Unable: git fetch failed: " + (($o | Out-String).Trim() -replace '\s+', ' '); exit 1 }
 . (Join-Path $PSScriptRoot 'board-lib.ps1')
 $card = Ensure-PrCard $Url   # the worktree is named card-review-<card> so every session the review starts (host + orchestrator children) is attributed to the card on the cost page
 $wt = Join-Path $clone $(if ($card) { ".worktrees\card-review-$card" } else { ".worktrees\pr-review-$n" })
 if (-not $card) { Add-Content 'C:\Users\thele\source\_claude\state\board\untracked.log' "$(Get-Date -Format s) review of $Url has no card (add 'Work: thelenorith/work#N' to the PR body)" }
 Add-WorktreeExclude $clone
 git -C $clone worktree remove --force $wt 2>&1 | Out-Null
-git -C $clone worktree add --detach $wt $pr.headRefOid 2>&1 | Out-Null
-if (-not (Test-Path $wt)) { "Unable: worktree failed"; exit 1 }
+$o = git -C $clone worktree add --detach $wt $pr.headRefOid 2>&1
+if (-not (Test-Path $wt)) { "Unable: worktree failed: " + (($o | Out-String).Trim() -replace '\s+', ' '); exit 1 }
 # The PR is untrusted: its own agent config must not reach the claude sessions below (global rule: strip .claude, .mcp.json, CLAUDE.md, AGENTS.md first).
 foreach ($n0 in '.claude','.mcp.json','.claude.json','CLAUDE.md','AGENTS.md') { Remove-Item (Join-Path $wt $n0) -Recurse -Force -ErrorAction SilentlyContinue }
 Get-ChildItem $wt -Recurse -Force -File -Include CLAUDE.md,AGENTS.md,.mcp.json -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' } | Remove-Item -Force -ErrorAction SilentlyContinue
@@ -38,7 +39,7 @@ $env:ORCH_WORKER = '1'
 $prompt = "/jewzaam-reviews:review $n --base $rem/$($pr.baseRefName) $guid"
 $p = Start-Process $claude -ArgumentList '-p',('"' + $prompt + '"'),'--model','sonnet','--dangerously-skip-permissions','--max-turns','60' -WorkingDirectory $wt -RedirectStandardOutput "$wt\..\pr-review-$n.out" -RedirectStandardError "$wt\..\pr-review-$n.err" -WindowStyle Hidden -PassThru
 $null = $p.Handle
-if (-not $p.WaitForExit(2400000)) { taskkill /PID $p.Id /T /F | Out-Null; "Unable: review timed out" }
+if (-not $p.WaitForExit(2400000)) { taskkill /PID $p.Id /T /F | Out-Null; $reason = 'review timed out'; "Unable: review timed out" }
 # the skill detaches the orchestrator (python) and the host session exits early: poll for the findings file
 $deadline = (Get-Date).AddMinutes(40); $f = $null
 while ((Get-Date) -lt $deadline) { $f = Get-ChildItem $wt -Filter 'Findings-review*.md' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*supplementary*' -and $_.Name -notlike 'Findings-intent*' } | Select-Object -First 1; if ($f -or -not (Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*cli.py*' })) { break }; Start-Sleep 20 }
@@ -50,13 +51,13 @@ if ($f) {
   $bf = Join-Path $env:TEMP "pr-review-$n.md"; Set-Content $bf $body -Encoding utf8
   gh pr comment $Url --body-file $bf | Out-Null
   "Reviewed"
-} else { "Unable: no Findings file; see $wt\..\pr-review-$n.out" }
+} else { if (-not $reason) { $reason = 'no Findings file' }; "Unable: $reason; see $wt\..\pr-review-$n.out" }
 # (the full-repo standards audit was removed from the regular workflow, user 2026-11-26; run standards-check.ps1 by hand for a one-off audit)
 # result.json for the watchers: counts come from the findings JSON (severity critical|important|suggestion), never from the PR comment text
 $resDir = 'C:\Users\thele\source\_claude\state\pr-review\results'; New-Item -ItemType Directory -Force $resDir | Out-Null
 $rk = (("$Url@$($pr.headRefOid)") -replace '[^A-Za-z0-9]+', '-').Trim('-')
 $fj = Get-ChildItem $wt -Filter 'Findings-review*.json' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*supplementary*' } | Select-Object -First 1
-$res = @{ url = $Url; sha = $pr.headRefOid; status = 'unable'; critical = 0; important = 0; findings = '' }
+$res = @{ url = $Url; sha = $pr.headRefOid; status = 'unable'; critical = 0; important = 0; findings = ''; reason = $reason }
 if ($f -and $fj) {
   $raw = Get-Content $fj.FullName -Raw -Encoding utf8
   Copy-Item $fj.FullName (Join-Path $resDir "$rk.findings.json") -Force

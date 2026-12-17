@@ -125,8 +125,8 @@ foreach ($url in ($urls | Sort-Object -Unique | Sort-Object $srt)) {   # per rep
       if (Test-Path $out) { Remove-Item $out -Recurse -Force }
       New-Item -ItemType Directory -Force $out | Out-Null
       $prior = Join-Path $out 'prior.json'
-      & python -I (Join-Path $PSScriptRoot 'pr-autoreview-threads.py') fetch $url $me $prior   # open finding threads from earlier reviews
-      if ($LASTEXITCODE -ne 0) { $err = 'could not read open review threads' }
+      & python -I (Join-Path $PSScriptRoot 'pr-autoreview-threads.py') fetch $url $me $prior 2> "$out.threads.err"   # open finding threads from earlier reviews
+      if ($LASTEXITCODE -ne 0) { $err = 'could not read open review threads: ' + ((Get-Content "$out.threads.err" -TotalCount 1 -ErrorAction SilentlyContinue) -join ' ') }
       if (-not $err) {
       $cm = Join-Path $dir "cancel-$repo-$n"; Remove-Item $cm -Force -ErrorAction SilentlyContinue
       $p = Start-Process powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'pr-autoreview-recipe.ps1'),'-Clone',$wt,'-Pr',$n,'-BaseRef',"$rem/$($info.baseRefName)",'-Out',$out,'-Prior',$prior -RedirectStandardOutput "$out.log" -RedirectStandardError "$out.err" -WindowStyle Hidden -PassThru
@@ -148,12 +148,12 @@ foreach ($url in ($urls | Sort-Object -Unique | Sort-Object $srt)) {   # per rep
         $pp = Join-Path 'C:\Users\thele\.claude\plugins\marketplaces\jewzaam-reviews-marketplace' 'skills\review\scripts\post-review.py'
         # findings already open in a thread are not posted again; at most one rebuttal per thread, only after an author reply (rules in the python); threads are never resolved here
         $mj = Join-Path $out 'match.json'; $rj = Join-Path $out 'replies.json'
-        if (Test-Path $mj) { & python -I (Join-Path $PSScriptRoot 'pr-autoreview-threads.py') filter $fj.FullName $mj $prior $rj | Out-File "$out.filter" -Encoding utf8 }
+        if (Test-Path $mj) { & python -I (Join-Path $PSScriptRoot 'pr-autoreview-threads.py') filter $fj.FullName $mj $prior $rj 2> "$out.filter.err" | Out-File "$out.filter" -Encoding utf8 }
         Invoke-Timed python @("-I",$pp,"--pr",$url,"--commit",$sha,"--findings",$fj.FullName,"--automated","--submit") 300 | Out-File "$out.post" -Encoding utf8
         if ($global:TimedErr) { Add-Content "$out.post" "stderr: $global:TimedErr" -Encoding utf8 }   # why post-review failed
         if ((Test-Path $rj) -and (Test-Reviewed $url $sha)) {
           $rep = @(Get-Content $rj -Raw -Encoding utf8 | ConvertFrom-Json)
-          if ($rep.Count) { & python -I (Join-Path $PSScriptRoot 'pr-autoreview-threads.py') reply $url $rj | Out-File "$out.reply" -Encoding utf8; Log "rebuttal on $url ($($rep.Count) thread(s)): code owner decides, no further agent reply" }
+          if ($rep.Count) { & python -I (Join-Path $PSScriptRoot 'pr-autoreview-threads.py') reply $url $rj 2> "$out.reply.err" | Out-File "$out.reply" -Encoding utf8; Log "rebuttal on $url ($($rep.Count) thread(s)): code owner decides, no further agent reply" }
         }
         if (-not (Test-Reviewed $url $sha)) { $err = 'post exited but no review at head (see .post)' }   # exit code alone does not count
       }

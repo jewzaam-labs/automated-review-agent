@@ -71,8 +71,9 @@ function Notify-Origin0($pr, [string]$text, [string]$tag, [switch]$ForUser) {
   }
   # The text is for the AGENT, not the user: the router (inject dir) shows it in the thread without a ping and hands it to the session as an automated message.
   $known = $false; try { $known = [bool]((Get-Content 'C:\Users\thele\source\discord-router\state\router\sessions.json' -Raw -Encoding utf8 | ConvertFrom-Json).PSObject.Properties[[string]$o.thread]) } catch { }
-  if ($o.thread -and $known -and (Test-Path 'C:\Users\thele\source\discord-router\state\router\inject-ready')) { Send-Inject $text $o.thread }
-  else { Send-To ("$text`n(origin session $($o.session) has no live Discord thread, so no agent was told)") $cfg.channelId }   # nobody to tell: this one is for the user
+  # The old router is off (its inject-ready file is stale and its inject folder is read by nobody), so a PR opened from an old-router thread has
+  # no live session to tell: post it for the owner instead of dropping it into a dead folder.
+  Send-To ("$text`n(opened by session $($o.session) in old thread $($o.thread), which has no live hub thread: no agent was told; resume that work in a hub thread)") $cfg.channelId
   if (-not $DryRun) { Add-Content (Join-Path $root 'state\pr-review-notify.log') ("{0} {1} {2} -> thread {3} session {4}" -f (Get-Date -Format s), $pr.url, $tag, $o.thread, $o.session) }
 }
 foreach ($pr in $prs) {
@@ -112,7 +113,7 @@ foreach ($pr in $prs) {
     if ($h.mergeStateStatus -eq 'BEHIND' -and $h.mergeable -ne 'CONFLICTING' -and -not $st.notified[$ck] -and -not (Test-MergeQueue $pr.url $h.baseRefName)) {
       Notify-Origin $pr "$($pr.url) at $hs is behind $($h.baseRefName) and cannot be merged until it is rebased, even though it shows as ready. Rebase onto $($h.baseRefName) (linear, no merge commits), push with --force-with-lease, then mark it ready and re-request review (gh pr edit <pr> --add-reviewer jewzaam)." $ck
     }
-    $bad = @($h.statusCheckRollup | ? { $_.name -ne 'automated-review' -and ( $_.conclusion -in 'FAILURE','TIMED_OUT','STARTUP_FAILURE' -or $_.state -in 'FAILURE','ERROR') })
+    $bad = @($h.statusCheckRollup | ? { $_.name -notlike 'automated-review*' -and $_.context -notlike 'automated-review*' -and ( $_.conclusion -in 'FAILURE','TIMED_OUT','STARTUP_FAILURE' -or $_.state -in 'FAILURE','ERROR') })
     $ck = "health:$($pr.url)@$($h.headRefOid):ci"
     if ($bad.Count -and -not $st.notified[$ck]) {
       $names = ($bad | % { if ($_.name) { $_.name } else { $_.context } } | Select-Object -Unique) -join ', '
