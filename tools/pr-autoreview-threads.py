@@ -60,7 +60,7 @@ def filt(findings_p, match_p, prior_p, replies_p):
         if m.get("content_hash") not in hashes or not t:
             continue  # unknown ids are ignored: the finding stays posted
         drop.add(m["content_hash"])
-        text = str(m.get("rebuttal") or "").strip()
+        text = sanitize(str(m.get("rebuttal") or ""))
         # the no-ping-pong rule lives here, not in the model: one reply per thread, and only to an author reply
         if m.get("action") == "rebut" and text and not t["rebutted"] and t["author_replied"] and t["thread_id"] not in {r["thread_id"] for r in replies}:
             replies.append({"thread_id": t["thread_id"], "comment_id": t["comment_id"], "text": text})
@@ -68,6 +68,14 @@ def filt(findings_p, match_p, prior_p, replies_p):
     json.dump(doc, open(findings_p, "w", encoding="utf-8"), indent=1)
     json.dump(replies, open(replies_p, "w", encoding="utf-8"))
     print(f"suppressed {len(drop)} finding(s) already open in threads, {len(replies)} rebuttal(s) to post")
+
+
+def sanitize(text):
+    """Rebuttal text is model output steered by untrusted author replies and goes to a public thread: no links (an exfiltration
+    channel), no @mentions, no code fences, at most 1200 characters."""
+    text = re.sub(r"https?://\S+", "[link removed]", text)
+    text = re.sub(r"@(\w)", "@\u200b\\1", text)
+    return text.replace("```", "'''").strip()[:1200]
 
 
 def reply(url, replies_p):

@@ -5,10 +5,17 @@ $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent; $out = Join-Path $root 'state\pr-snapshot.json'
 $lock = $null; try { $lock = [IO.File]::Open((Join-Path $root 'state\pr-snapshot.lock'), 'OpenOrCreate', 'ReadWrite', 'None') } catch { exit 0 }
 $fields = 'url,title,repository,isDraft,updatedAt,createdAt'
-function Search([string[]]$a) { @((gh search prs @a --state=open --limit=100 --json $fields 2>$null | ConvertFrom-Json)) }
+$script:searchFailed = $false
+function Search([string[]]$a) {
+  $o = gh search prs @a --state=open --limit=100 --json $fields 2>&1
+  if ($LASTEXITCODE -ne 0) { $script:searchFailed = $true; Add-Content (Join-Path $root 'state\pr-snapshot.log') ("{0} gh search failed ({1}): {2}" -f (Get-Date -Format s), ($a -join ' '), ($o | Out-String).Trim()); return @() }
+  @(($o | ConvertFrom-Json))
+}
 $requested = Search '--review-requested=jewzaam','--owner=jewzaam','--owner=jewzaam-labs'
 $own = Search '--author=thelenorith','--owner=jewzaam','--owner=jewzaam-labs','--owner=thelenorith'
 $ownRequested = Search '--review-requested=jewzaam','--owner=jewzaam','--owner=jewzaam-labs','--owner=thelenorith'
+# a failed search must not become a fresh, empty snapshot: keep the old file (its timestamp lets consumers see it is stale)
+if ($script:searchFailed) { $lock.Dispose(); exit 1 }
 $old = $null; if (Test-Path $out) { try { $old = Get-Content $out -Raw -Encoding utf8 | ConvertFrom-Json } catch { } }
 $reviews = [ordered]@{}; $origin = [ordered]@{}
 $all = @($requested) + @($own) | Sort-Object url -Unique

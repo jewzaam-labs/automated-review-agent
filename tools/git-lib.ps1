@@ -19,7 +19,7 @@ function Add-WorktreeExclude([string]$Clone) {
   $f = Join-Path $Clone '.git\info\exclude'
   if (-not ((Get-Content $f -ErrorAction SilentlyContinue) -contains '.worktrees/')) { Add-Content $f '.worktrees/' -ErrorAction SilentlyContinue }
 }
-# Invoke-Timed: run a native command with a hard timeout (default 120 s); kills the whole process tree on expiry. Returns stdout text; sets $global:TimedExit (-1 = timed out).
+# Invoke-Timed: run a native command with a hard timeout (default 120 s); kills the whole process tree on expiry. Returns stdout text; sets $global:TimedExit (-1 = timed out) and $global:TimedErr (the end of stderr).
 # Exists because a bare `git fetch` once hung 70 min and stalled the PrAutoReview queue. Never call git/gh/python unbounded from scheduled scripts.
 function Invoke-Timed([string]$Exe, [string[]]$ArgList, [int]$Secs = 120) {
   $env:GIT_TERMINAL_PROMPT = '0'; $env:GH_PROMPT_DISABLED = '1'
@@ -29,6 +29,8 @@ function Invoke-Timed([string]$Exe, [string[]]$ArgList, [int]$Secs = 120) {
   $null = $p.Handle
   if ($p.WaitForExit($Secs * 1000)) { $global:TimedExit = $p.ExitCode } else { taskkill /PID $p.Id /T /F 2>&1 | Out-Null; $global:TimedExit = -1 }
   $r = Get-Content $o -Raw -Encoding utf8 -ErrorAction SilentlyContinue
+  $global:TimedErr = ("" + (Get-Content $e -Raw -Encoding utf8 -ErrorAction SilentlyContinue)).Trim()   # last 600 chars of stderr, for the caller's log
+  if ($global:TimedErr.Length -gt 600) { $global:TimedErr = $global:TimedErr.Substring($global:TimedErr.Length - 600) }
   Remove-Item $o, $e -Force -ErrorAction SilentlyContinue
   return $r
 }

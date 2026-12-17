@@ -8,6 +8,10 @@ $claude = 'C:\Users\thele\AppData\Local\Microsoft\WinGet\Packages\Anthropic.Clau
 $env:REVIEW_ORCHESTRATOR_HARNESS = 'claude'; $env:REVIEW_ORCHESTRATOR_MODEL_DEEP = 'sonnet'; $env:REVIEW_ORCHESTRATOR_MODEL_FOCUSED = 'haiku'   # sonnet/haiku only (owner rule 2026-11-26)
 $env:ORCH_WORKER = '1'
 New-Item -ItemType Directory -Force $Out | Out-Null
+# The PR is untrusted: its own agent config must not reach the claude sessions below (global rule: strip .claude, .mcp.json, CLAUDE.md, AGENTS.md first).
+foreach ($n0 in '.claude','.mcp.json','.claude.json','CLAUDE.md','AGENTS.md') { Remove-Item (Join-Path $Clone $n0) -Recurse -Force -ErrorAction SilentlyContinue }
+Get-ChildItem $Clone -Recurse -Force -File -Include CLAUDE.md,AGENTS.md,.mcp.json -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' } | Remove-Item -Force -ErrorAction SilentlyContinue
+Get-ChildItem $Clone -Recurse -Force -Directory -Filter .claude -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 Start-Transcript -Path (Join-Path $Out 'recipe.transcript') -Force | Out-Null
 function Find-Findings { Get-ChildItem $Clone -Filter 'Findings-review*.json' -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*supplementary*' } | Select-Object -First 1 }
 function Run-Claude([string]$prompt, [string]$outFile, [int]$ms) {

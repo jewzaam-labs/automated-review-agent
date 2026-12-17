@@ -7,6 +7,7 @@ $claude = 'C:\Users\thele\AppData\Local\Microsoft\WinGet\Packages\Anthropic.Clau
 $src = 'C:\Users\thele\source'
 . (Join-Path $PSScriptRoot 'git-lib.ps1')
 $m = [regex]::Match($Url, 'github\.com/([^/]+)/([^/]+)/pull/(\d+)'); $owner = $m.Groups[1].Value; $repo = $m.Groups[2].Value; $n = $m.Groups[3].Value
+if (@('jewzaam','jewzaam-labs') -notcontains $owner) { "Unable: owner $owner is not in the allowlist (its PR content would reach an agent)"; exit 1 }   # same allowlist as pr-autoreview.ps1
 $pr = gh pr view $Url --json baseRefName,headRefOid | ConvertFrom-Json
 # HARD CAP, counted on the PR itself (labels review1_done..review3_done, one set per PR, set only by this script, never removed by agents). Every path that reviews a PR comes through here.
 $resDir0 = 'C:\Users\thele\source\_claude\state\pr-review\results'; New-Item -ItemType Directory -Force $resDir0 | Out-Null
@@ -28,6 +29,10 @@ Add-WorktreeExclude $clone
 git -C $clone worktree remove --force $wt 2>&1 | Out-Null
 git -C $clone worktree add --detach $wt $pr.headRefOid 2>&1 | Out-Null
 if (-not (Test-Path $wt)) { "Unable: worktree failed"; exit 1 }
+# The PR is untrusted: its own agent config must not reach the claude sessions below (global rule: strip .claude, .mcp.json, CLAUDE.md, AGENTS.md first).
+foreach ($n0 in '.claude','.mcp.json','.claude.json','CLAUDE.md','AGENTS.md') { Remove-Item (Join-Path $wt $n0) -Recurse -Force -ErrorAction SilentlyContinue }
+Get-ChildItem $wt -Recurse -Force -File -Include CLAUDE.md,AGENTS.md,.mcp.json -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' } | Remove-Item -Force -ErrorAction SilentlyContinue
+Get-ChildItem $wt -Recurse -Force -Directory -Filter .claude -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 $guid = if (Test-Path "$wt\docs\c4") { 'read docs/c4/ first' } else { '' }
 $env:ORCH_WORKER = '1'
 $prompt = "/jewzaam-reviews:review $n --base $rem/$($pr.baseRefName) $guid"

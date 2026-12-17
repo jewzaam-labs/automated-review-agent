@@ -11,18 +11,35 @@ $root = Split-Path $PSScriptRoot -Parent; $dir = Join-Path $root 'state\pr-autor
 . (Join-Path $PSScriptRoot 'git-lib.ps1')
 $cfg = @{ reviewer = 'jewzaam'; owners = @('jewzaam', 'jewzaam-labs') }
 $cf = Join-Path $dir 'config.json'; if (Test-Path $cf) { try { $j = Get-Content $cf -Raw -Encoding utf8 | ConvertFrom-Json; if ($j.reviewer) { $cfg.reviewer = $j.reviewer }; if ($j.owners) { $cfg.owners = @($j.owners) } } catch { } }
-$lock = $null; if (-not $Pr) { try { $lock = [IO.File]::Open((Join-Path $dir 'lock'), 'OpenOrCreate', 'ReadWrite', 'None') } catch { exit 0 } }
+# Parallel reviews (user 2026-12-16: "bump to 4", 2026-12-17: "drop to 3" (four at once doubled review time, CPU at 100%); one review is ~440 MB and almost no CPU, so the machine takes several): the task runs a new
+# tick every minute (MultipleInstances = Parallel) and each tick holds one of $MaxParallel slot locks for its whole run, reviewing one PR.
+# A tick that finds every slot taken exits at once. The per-PR lock below keeps two ticks off the same PR. -Pr runs beside them, unlimited.
+$MaxParallel = 3
+$lock = $null
+if (-not $Pr) {
+  foreach ($i in 1..$MaxParallel) { try { $lock = [IO.File]::Open((Join-Path $dir "slot-$i"), 'OpenOrCreate', 'ReadWrite', 'None'); break } catch { } }
+  if (-not $lock) { exit 0 }
+}
 $sf = Join-Path $dir 'state.json'; $st = @{}
-if (Test-Path $sf) { try { (Get-Content $sf -Raw -Encoding utf8 | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $st[$_.Name] = $_.Value } } catch { } }
+if (Test-Path $sf) { try { (Get-Content $sf -Raw -Encoding utf8 | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $st[$_.Name] = $_.Value } } catch { Add-Content (Join-Path $dir 'tick.log') ("{0} state.json unreadable at start, backoff ignored this tick: {1}" -f (Get-Date -Format s), $_.Exception.Message) } }
 # re-read before writing: a -Pr run beside the tick may have changed other keys meanwhile
 function Save-State([string]$key, $val) {
-  $cur = @{}; if (Test-Path $sf) { try { (Get-Content $sf -Raw -Encoding utf8 | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $cur[$_.Name] = $_.Value } } catch { } }
+  $cur = @{}; $readOk = $true
+  if (Test-Path $sf) { try { (Get-Content $sf -Raw -Encoding utf8 | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $cur[$_.Name] = $_.Value } } catch { $readOk = $false; Log "state.json unreadable, NOT overwritten (every PR's backoff would be lost): $($_.Exception.Message)" } }
+  if (-not $readOk) { return }
+  if (Test-Path $sf) { Copy-Item $sf "$sf.bak" -Force -ErrorAction SilentlyContinue }
   if ($null -eq $val) { $cur.Remove($key) } else { $cur[$key] = $val }
   $cur | ConvertTo-Json -Depth 4 | Set-Content $sf -Encoding utf8
 }
 function Log([string]$m) { Add-Content (Join-Path $dir 'tick.log') ("{0} {1}" -f (Get-Date -Format s), $m); Write-Output $m }
 $me = (Invoke-Timed gh @("api","user","-q",".login") 60).Trim()
 if (-not $me) { Log 'no gh login'; exit 1 }
+# A commit status on the PR head tells the board (discord-agent-hub) a review is running: GitHub has no other signal while the recipe works
+# (the automated-review check only runs after a review is posted). pending = running, success = posted, error = failed or cancelled.
+# Best effort: a failure here never stops a review. A crashed tick leaves pending behind; the board ignores one older than 2 h.
+function Set-ReviewStatus([string]$o, [string]$r, [string]$sha, [string]$state, [string]$desc) {
+  try { $null = Invoke-Timed gh @("api","-X","POST","repos/$o/$r/statuses/$sha","-f","state=$state","-f","context=automated-review/running","-f","description=$desc") 60 } catch { }
+}
 function Test-Reviewed([string]$url, [string]$sha) {
   $m = [regex]::Match($url, 'github\.com/([^/]+)/([^/]+)/pull/(\d+)')
   $rv = @((Invoke-Timed gh @("api","repos/$($m.Groups[1].Value)/$($m.Groups[2].Value)/pulls/$($m.Groups[3].Value)/reviews","--paginate") 90) | ConvertFrom-Json) | ForEach-Object { $_ }
@@ -34,6 +51,8 @@ if ($Pr) { $urls = @($Pr) } else {
   # a PR is reviewed when it is READY (not draft): either jewzaam's review is requested, or the gh user authored it (agents mark their PRs ready when their updates are pushed), or dependabot authored it (no reviewer by default: requested below, before the review)
   foreach ($o in $cfg.owners) { foreach ($q in @(@('--review-requested', $cfg.reviewer), @('--author', $me), @('--author', 'app/dependabot'))) { $urls += @(((Invoke-Timed gh @("search","prs",$q[0],$q[1],"--owner",$o,"--state","open","--draft=false","--archived=false","--limit","100","--json","url") 90) | ConvertFrom-Json) | ForEach-Object { $_.url }) } }
 }
+$dis = @{}   # PRs dismissed from the review lists with the GitHub label `review-dismissed` (hub board, user 2026-12-16): never labelled, never reviewed
+if (-not $Pr) { foreach ($o in $cfg.owners) { foreach ($u in @(((Invoke-Timed gh @("search","prs","--label","review-dismissed","--owner",$o,"--state","open","--archived=false","--limit","100","--json","url") 90) | ConvertFrom-Json) | ForEach-Object { $_.url })) { $dis[$u] = $true } } }
 $lab = @{}   # PRs opted in with the GitHub label `automated-review` (set in the UI or by anyone; removing the label turns it off). No local state.
 if (-not $Pr) { foreach ($o in $cfg.owners) { foreach ($u in @(((Invoke-Timed gh @("search","prs","--label","automated-review","--owner",$o,"--state","open","--draft=false","--archived=false","--limit","100","--json","url") 90) | ConvertFrom-Json) | ForEach-Object { $_.url })) { $lab[$u] = $true; $urls += $u } } }
 $old = @{}; $of = Join-Path $root 'state\pr-review.json'
@@ -47,7 +66,7 @@ if (-not $Pr -and -not $DryRun) {
   foreach ($url in ($urls | Sort-Object -Unique)) {
     $m = [regex]::Match($url, 'github\.com/([^/]+)/([^/]+)/pull/(\d+)'); if (-not $m.Success -or $lab[$url]) { continue }
     $owner = $m.Groups[1].Value; $repo = $m.Groups[2].Value; $n = $m.Groups[3].Value; $rk = "$owner/$repo".ToLower()
-    if ($cfg.owners -notcontains $owner) { continue }
+    if ($cfg.owners -notcontains $owner -or $dis[$url]) { continue }
     if (-not $hasWf.ContainsKey($rk)) {
       $w = Invoke-Timed gh @("api","repos/$owner/$repo/actions/workflows?per_page=100") 60
       $hasWf[$rk] = if ($global:TimedExit -eq 0) { try { [bool]@(($w | ConvertFrom-Json).workflows | Where-Object { $_.state -eq 'active' -and ($_.name -eq 'automated-review' -or $_.path -match '(^|/)automated-review\.ya?ml$') }).Count } catch { $null } } else { $null }
@@ -61,6 +80,7 @@ if (-not $Pr -and -not $DryRun) {
 foreach ($url in ($urls | Sort-Object -Unique | Sort-Object $srt)) {   # per repo, lowest PR number first (user, 2026-12-15); plain string sort put pull/10 before pull/9
   $m = [regex]::Match($url, 'github\.com/([^/]+)/([^/]+)/pull/(\d+)'); if (-not $m.Success) { continue }
   $owner = $m.Groups[1].Value; $repo = $m.Groups[2].Value; $n = $m.Groups[3].Value
+  if ($dis[$url]) { continue }   # dismissed with the review-dismissed label
   if ($cfg.owners -notcontains $owner) { Log "skip $url (owner not in allowlist)"; continue }   # the allowlist bounds what PR content reaches an agent
   # only repos that define the `automated-review` workflow, or PRs labelled `automated-review`, are auto-reviewed (user, 2026-12-15); `-Pr` / !review bypass. API error = skip this tick (fail closed, no backoff).
   if (-not $Pr) {
@@ -89,6 +109,7 @@ foreach ($url in ($urls | Sort-Object -Unique | Sort-Object $srt)) {   # per rep
   if ($DryRun) { Log "would review $key"; continue }
   $pl = $null; $plf = Join-Path $dir "lock-$repo-$n"; try { $pl = [IO.File]::Open($plf, 'OpenOrCreate', 'ReadWrite', 'None') } catch { continue }   # already being reviewed
   Log "start $key"
+  Set-ReviewStatus $owner $repo $sha 'pending' 'automated review running'
   $clone = Join-Path 'C:\Users\thele\source' $repo
   if (-not (Test-Path "$clone\.git")) { Invoke-Timed git @("clone","--quiet","git@github.com:$owner/$repo.git",$clone) 600 | Out-Null }
   $rem = if (Test-Path "$clone\.git") { Get-RepoRemote $clone $owner $repo } else { $null }
@@ -96,7 +117,7 @@ foreach ($url in ($urls | Sort-Object -Unique | Sort-Object $srt)) {   # per rep
   if ($rem) { $ru = (Invoke-Timed git @("-C",$clone,"remote","get-url",$rem) 30).Trim(); if ($ru -match '^https://github\.com/(.+?)(\.git)?/?$') { Invoke-Timed git @("-C",$clone,"remote","set-url",$rem,"git@github.com:$($Matches[1]).git") 30 | Out-Null } }
   $err = $null; $cancelled = $false; $wt = Join-Path $clone ".worktrees\pr-autoreview-$n"; $out = Join-Path $dir ("out\{0}-{1}-{2}" -f $repo, $n, $sha.Substring(0,7))
   if (-not $rem) { $err = "cannot clone or find remote for $owner/$repo" } else {
-    $null = Invoke-Timed git @("-C",$clone,"fetch","--quiet",$rem,"pull/$n/head",$info.baseRefName) 300; if ($global:TimedExit -ne 0) { $err = "git fetch failed or timed out (exit $global:TimedExit)" }
+    $null = Invoke-Timed git @("-C",$clone,"fetch","--quiet",$rem,"pull/$n/head",$info.baseRefName) 300; if ($global:TimedExit -ne 0) { $err = "git fetch failed or timed out (exit $global:TimedExit): $global:TimedErr" }
     Add-WorktreeExclude $clone
     Invoke-Timed git @("-C",$clone,"worktree","remove","--force",$wt) 60 | Out-Null
     Invoke-Timed git @("-C",$clone,"worktree","add","--detach",$wt,$sha) 120 | Out-Null
@@ -129,6 +150,7 @@ foreach ($url in ($urls | Sort-Object -Unique | Sort-Object $srt)) {   # per rep
         $mj = Join-Path $out 'match.json'; $rj = Join-Path $out 'replies.json'
         if (Test-Path $mj) { & python -I (Join-Path $PSScriptRoot 'pr-autoreview-threads.py') filter $fj.FullName $mj $prior $rj | Out-File "$out.filter" -Encoding utf8 }
         Invoke-Timed python @("-I",$pp,"--pr",$url,"--commit",$sha,"--findings",$fj.FullName,"--automated","--submit") 300 | Out-File "$out.post" -Encoding utf8
+        if ($global:TimedErr) { Add-Content "$out.post" "stderr: $global:TimedErr" -Encoding utf8 }   # why post-review failed
         if ((Test-Path $rj) -and (Test-Reviewed $url $sha)) {
           $rep = @(Get-Content $rj -Raw -Encoding utf8 | ConvertFrom-Json)
           if ($rep.Count) { & python -I (Join-Path $PSScriptRoot 'pr-autoreview-threads.py') reply $url $rj | Out-File "$out.reply" -Encoding utf8; Log "rebuttal on $url ($($rep.Count) thread(s)): code owner decides, no further agent reply" }
@@ -143,6 +165,7 @@ foreach ($url in ($urls | Sort-Object -Unique | Sort-Object $srt)) {   # per rep
     $a = if ($s) { [int]$s.attempts + 1 } else { 1 }; $ix = [Math]::Min($a - 1, 3); $h = (0.25, 1, 4, 24)[$ix]   # backoff 15 min, 1 h, 4 h, then daily
     Save-State $key @{ attempts = $a; next = (Get-Date).AddHours($h).ToString('s'); error = $err }; Log "FAILED $key : $err"
   } else { Save-State $key $null; Log "posted review $key" }
+  Set-ReviewStatus $owner $repo $sha $(if ($err) { 'error' } else { 'success' }) $(if ($cancelled) { 'automated review cancelled' } elseif ($err) { 'automated review failed' } else { 'automated review posted' })
   $pl.Dispose(); Remove-Item $plf -Force -ErrorAction SilentlyContinue
   break   # one PR per tick
 }
