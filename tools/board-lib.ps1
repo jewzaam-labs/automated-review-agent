@@ -130,7 +130,7 @@ function Get-PrCard([string]$Url) {   # THROWS when a lookup fails: $null means 
   foreach ($n in @(@($found) | ForEach-Object { $_.number } | Where-Object { "$_" -match '^\d+$' })) {
     $iss = Invoke-TimedJson 'gh' @('issue','view',"$n",'-R','thelenorith/work','--json','body') 30
     if ($global:TimedExit -ne 0) { $m = "Get-PrCard: gh issue view $n failed (exit $global:TimedExit): $global:TimedErr"; Write-BoardLog $m; throw $m }
-    if ([string]$iss.body -match '(?m)^- \[[ xX]\] .*' + [regex]::Escape($Url)) { return [string]$n }
+    if ([string]$iss.body -match '(?m)^- \[[ xX]\] .*' + [regex]::Escape($Url) + '(?!\d)') { return [string]$n }   # (?!\d): pull/1 must not match a card that lists pull/12
   }
   $null
 }

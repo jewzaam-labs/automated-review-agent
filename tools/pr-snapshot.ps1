@@ -33,7 +33,7 @@ foreach ($p in $all) {
   $rvj = Invoke-Timed gh @('api', "$base/reviews", '--paginate') 60
   if ($global:TimedExit -ne 0) { Log-Snap "gh api reviews $u failed (exit $global:TimedExit), retried next run: $global:TimedErr"; continue }
   try { $rv = @($rvj | ConvertFrom-Json) | % { $_ } } catch { Log-Snap "reviews of $u not valid JSON, retried next run: $($_.Exception.Message)"; continue }
-  $list = @($rv | ? { $_.body -match 'jewzaam-reviews' -and $_.body -match 'found:' } | % { $f = [regex]::Match($_.body, 'found: ([^)]*)\)').Groups[1].Value; [ordered]@{ sha = $_.commit_id; clean = ($f -notmatch '\d+ (critical|important)') } })
+  $list = @($rv | ? { $_.user.login -eq 'thelenorith' -and $_.body -match 'jewzaam-reviews' -and $_.body -match 'found:' } | % { $f = [regex]::Match($_.body, 'found: ([^)]*)\)').Groups[1].Value; [ordered]@{ sha = $_.commit_id; clean = ($f -notmatch '\d+ (critical|important)') } })
   $ow = @($rv | ? { $_.user.login -eq 'jewzaam' -and $_.state -in 'APPROVED', 'CHANGES_REQUESTED', 'DISMISSED' } | Sort-Object submitted_at | Select-Object -Last 1)   # the code owner's latest verdict (shortcut: not read from CODEOWNERS)
   $owner = if ($ow.Count) { [ordered]@{ state = $ow[0].state; sha = $ow[0].commit_id } } else { $null }
   $reviews[$u] = [ordered]@{ head = $head; conflict = $conflict; list = $list; owner = $owner }
