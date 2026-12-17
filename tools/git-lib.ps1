@@ -34,3 +34,18 @@ function Invoke-Timed([string]$Exe, [string[]]$ArgList, [int]$Secs = 120) {
   Remove-Item $o, $e -Force -ErrorAction SilentlyContinue
   return $r
 }
+# Invoke-TimedJson: Invoke-Timed + ConvertFrom-Json. On failure, timeout or invalid JSON it returns nothing and leaves $global:TimedExit non-zero and
+# $global:TimedErr set. Callers wrap the result in @() and decide by $global:TimedExit, never by emptiness: an empty list is a real answer.
+function Invoke-TimedJson([string]$Exe, [string[]]$ArgList, [int]$Secs = 120) {
+  $r = Invoke-Timed $Exe $ArgList $Secs
+  if ($global:TimedExit -ne 0) { return }
+  try { $r | ConvertFrom-Json } catch { $global:TimedExit = 1; $global:TimedErr = "invalid JSON from $Exe : $($_.Exception.Message)" }
+}
+# Clear-UntrustedAgentConfig: a PR checkout is untrusted, so its agent config (.claude, .mcp.json, .claude.json, CLAUDE.md, AGENTS.md, at any depth outside .git)
+# must not reach the claude sessions started in it. Fails closed: throws when anything cannot be removed, the caller must not start a session then.
+function Clear-UntrustedAgentConfig([string]$Root) {
+  $hit = @(Get-ChildItem $Root -Recurse -Force -ErrorAction Stop | Where-Object { $_.FullName -notmatch '[\/]\.git([\/]|$)' -and ($_.Name -in '.claude', 'CLAUDE.md', 'AGENTS.md', '.mcp.json', '.claude.json') })
+  foreach ($h in $hit) { if (Test-Path -LiteralPath $h.FullName) { Remove-Item -LiteralPath $h.FullName -Recurse -Force -ErrorAction Stop } }
+  $left = @(Get-ChildItem $Root -Recurse -Force -ErrorAction Stop | Where-Object { $_.FullName -notmatch '[\/]\.git([\/]|$)' -and $_.Name -in '.claude', 'CLAUDE.md', 'AGENTS.md', '.mcp.json', '.claude.json' })
+  if ($left.Count) { throw "untrusted agent config still present after removal: $($left[0].FullName)" }
+}

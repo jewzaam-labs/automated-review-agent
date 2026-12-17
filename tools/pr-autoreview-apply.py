@@ -63,7 +63,7 @@ def check(h, v):
     except (OSError, ValueError) as exc:
         return f"cannot read the cited range at HEAD: {exc}"
     shown = subprocess.run(["git", "-C", str(clone), "show", f"{base}:{path}"],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, timeout=60)
     if shown.returncode != 0:
         return f"git show {base[:12]}:{path} failed: {shown.stderr.strip()}"
     at_base = {ln.strip() for ln in shown.stdout.splitlines()}
@@ -97,7 +97,7 @@ for h, v in removes.items():
     applied.append({"content_hash": h, "id": f["id"], "title": f["title"], "reason": v.get("reason")})
 if staged:
     envelope_path.write_text(json.dumps(envelope, indent=2) + "\n", encoding="utf-8")
-    subprocess.run([sys.executable, rerender, "--rerender"], cwd=clone, check=True)
+    subprocess.run([sys.executable, rerender, "--rerender"], cwd=clone, check=True, timeout=600)
 else:
     removed = {a["content_hash"] for a in applied}
     doc["findings"] = [f for f in doc["findings"] if f["content_hash"] not in removed]

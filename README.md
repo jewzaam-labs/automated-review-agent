@@ -27,3 +27,11 @@ This is an **initial import** of the scripts that run today from `C:\Users\thele
 ## Quality gate
 
 `make check` (parse all PowerShell, compile all Python). CI runs the same. PRs need the `automated-review` check and a code-owner approval.
+
+## Conventions (what `make check` enforces, and what review kept finding)
+
+- Every `gh`, `git`, `python` and child-script call goes through `Invoke-Timed` / `Invoke-TimedJson` (`tools/git-lib.ps1`): bounded, and the caller checks `$global:TimedExit`. `tests/lint.ps1` fails on a bare native call or an empty `catch` (a deliberate exception carries `# lint-ok: <why>`).
+- A failed lookup is never an empty result and is never cached: the key stays unset and the next run retries.
+- Config or state that exists but cannot be parsed stops the run (logged), it does not fall back to defaults and is not overwritten.
+- Anything model- or PR-author-written that is posted publicly is built from structured fields and sanitised (`sanitize` in `pr-autoreview-threads.py`: no links, images, tags, mentions or code fences).
+- A PR checkout is untrusted: `Clear-UntrustedAgentConfig` strips its agent config and the review does not start if it cannot.

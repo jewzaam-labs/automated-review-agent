@@ -1,22 +1,37 @@
 # Shared lean project queries (dot-source). `gh project item-list` fetches every field of every item and burns the GraphQL budget (5000 points/hour);
 # this asks only for issue number, Status and Priority.
+. (Join-Path $PSScriptRoot 'git-lib.ps1')   # Invoke-Timed / Invoke-TimedJson: every gh/git call below is bounded and its exit status checked
+# Write-BoardLog: one line per failure an operator needs to see (the helpers below throw or return $null/$false after logging).
+function Write-BoardLog([string]$Msg) {
+  try { Add-Content 'C:\Users\thele\source\_claude\state\board\board-lib.log' "$(Get-Date -Format s) $Msg" -Encoding utf8 -ErrorAction Stop } catch { Write-Warning "board-lib log write failed: $($_.Exception.Message); message was: $Msg" }
+}
+# Read-BoardJson: a state/config file that exists but cannot be read or parsed is logged and thrown, never replaced by defaults. A missing file returns $null.
+function Read-BoardJson([string]$File) {
+  if (-not (Test-Path $File)) { return $null }
+  try { Get-Content $File -Raw -Encoding utf8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { Write-BoardLog "unreadable $File : $($_.Exception.Message)"; throw "unreadable $File : $($_.Exception.Message)" }
+}
+# Get-ProjectItems: THROWS when the board cannot be read completely (an empty list is a real answer, a failed or truncated read is not).
 function Get-ProjectItems {
-  $pj = Get-Content 'C:\Users\thele\source\_claude\state\board\project.json' -Raw -Encoding utf8 | ConvertFrom-Json
-  $q = 'C:\Users\thele\source\_claude\state\board\items.graphql'; $after = $null; $all = @()
+  $pj = Read-BoardJson 'C:\Users\thele\source\_claude\state\board\project.json'; if (-not $pj) { throw 'project.json missing' }
+  $q = 'C:\Users\thele\source\_claude\state\board\items.graphql'; $after = $null; $all = @(); $done = $false
   for ($page = 0; $page -lt 5; $page++) {
     $a = @('api','graphql','-F',"query=@$q",'-f',"p=$($pj.id)"); if ($after) { $a += @('-f',"c=$after") }
-    $r = (& gh @a | ConvertFrom-Json).data.node.items
-    if (-not $r) { break }
+    $j = Invoke-TimedJson 'gh' $a 60
+    if ($global:TimedExit -ne 0) { $m = "Get-ProjectItems: gh failed (exit $global:TimedExit): $global:TimedErr"; Write-BoardLog $m; throw $m }
+    $r = $j.data.node.items
+    if (-not $r) { $m = 'Get-ProjectItems: graphql returned no items node'; Write-BoardLog $m; throw $m }
     foreach ($n in $r.nodes) { if ($n.content.number) { $all += [pscustomobject]@{ item = $n.id; number = [int]$n.content.number; title = $n.content.title; issueState = $n.content.state; status = [string]$n.status.name; priority = [string]$n.priority.name } } }
-    if (-not $r.pageInfo.hasNextPage) { break }; $after = $r.pageInfo.endCursor
+    if (-not $r.pageInfo.hasNextPage) { $done = $true; break }; $after = $r.pageInfo.endCursor
   }
+  if (-not $done) { $m = 'Get-ProjectItems: more than 500 board items, refusing a truncated list'; Write-BoardLog $m; throw $m }
   $all
 }
 function Priority-Rank([string]$p) { switch ($p) { 'High' { 0 } 'Low' { 2 } default { 1 } } }   # unset counts as Medium
 function Set-DefaultPriority($items) {   # every open card has a priority: unset becomes Medium (cards made in the UI, or before priorities existed)
-  $pj = Get-Content 'C:\Users\thele\source\_claude\state\board\project.json' -Raw -Encoding utf8 | ConvertFrom-Json
+  $pj = Read-BoardJson 'C:\Users\thele\source\_claude\state\board\project.json'; if (-not $pj) { throw 'project.json missing' }
   foreach ($i in @($items | Where-Object { -not $_.priority -and $_.status -ne 'Done' -and $_.issueState -ne 'CLOSED' })) {
-    gh project item-edit --id $i.item --project-id $pj.id --field-id $pj.priorityField --single-select-option-id $pj.priorities.Medium | Out-Null
+    $null = Invoke-Timed 'gh' @('project','item-edit','--id',$i.item,'--project-id',$pj.id,'--field-id',$pj.priorityField,'--single-select-option-id',$pj.priorities.Medium) 30
+    if ($global:TimedExit -ne 0) { Write-BoardLog "Set-DefaultPriority: item-edit failed for #$($i.number) (exit $global:TimedExit): $global:TimedErr"; continue }   # priority stays unset; the next pass retries
     $i.priority = 'Medium'
   }
   $items
@@ -27,18 +42,23 @@ function Flat($x) { foreach ($e in @($x)) { if ($e -is [array]) { Flat $e } else
 function Poll-Board {
   $pf = 'C:\Users\thele\source\_claude\state\board\poll.json'; $r = 'thelenorith/work'
   $st = @{ since = $null; issues = @{}; pending = @{}; tries = @{}; seen = @() }
-  if (Test-Path $pf) { $j = Get-Content $pf -Raw -Encoding utf8 | ConvertFrom-Json; $st.since = $j.since; $st.seen = @($j.seen)
+  $j = Read-BoardJson $pf   # an unreadable poll.json throws: never restart from scratch and overwrite it
+  if ($j) { $st.since = $j.since; $st.seen = @($j.seen)
     foreach ($k in 'issues','pending','tries') { if ($j.$k) { $j.$k.PSObject.Properties | ForEach-Object { $st[$k][$_.Name] = $_.Value } } } }
   $q = if ($st.since) { "&since=$($st.since)" } else { '' }
   $max = $st.since
   # raw JSON pages (--slurp), parsed here: PowerShell 5.1 strips the inner quotes of a --jq expression passed to a native command
-  $pagesI = Flat (gh api "repos/$r/issues?state=all&per_page=100&sort=updated&direction=asc$q" --paginate --slurp | ConvertFrom-Json)
+  $rawI = Invoke-TimedJson 'gh' @('api',"repos/$r/issues?state=all&per_page=100&sort=updated&direction=asc$q",'--paginate','--slurp') 120
+  if ($global:TimedExit -ne 0) { $m = "Poll-Board: issues poll failed (exit $global:TimedExit): $global:TimedErr"; Write-BoardLog $m; throw $m }   # nothing written: the watermark stays, the next pass retries
+  $pagesI = Flat $rawI
   foreach ($page in @(1)) { foreach ($i in @($pagesI)) {
     if ($i.pull_request) { continue }
     $st.issues["$($i.number)"] = @{ state = $i.state; flags = @($i.labels | ForEach-Object { $_.name }); assignees = @($i.assignees | ForEach-Object { $_.login }); updated = $i.updated_at }
     if (-not $max -or $i.updated_at -gt $max) { $max = $i.updated_at }
   } }
-  $pagesC = Flat (gh api "repos/$r/issues/comments?per_page=100$q" --paginate --slurp | ConvertFrom-Json)
+  $rawC = Invoke-TimedJson 'gh' @('api',"repos/$r/issues/comments?per_page=100$q",'--paginate','--slurp') 120
+  if ($global:TimedExit -ne 0) { $m = "Poll-Board: comments poll failed (exit $global:TimedExit): $global:TimedErr"; Write-BoardLog $m; throw $m }
+  $pagesC = Flat $rawC
   foreach ($page in @(1)) { foreach ($c in @($pagesC)) {
     if ($st.seen -contains $c.id) { continue }
     $num = [int]($c.issue_url -replace '.*/', ''); $mirror = ([string]$c.body).Contains('posted by thelenorith:mirror')
@@ -54,9 +74,10 @@ function Poll-Board {
 }
 function Save-Poll($st) { [IO.File]::WriteAllText('C:\Users\thele\source\_claude\state\board\poll.json', ($st | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding $false)) }
 function Get-RateRemaining {   # a real request decides: the reported number alone disagreed with actual 'rate limit already exceeded' failures
-  $r = gh api graphql -F query=@C:\Users\thele\source\_claude\state\board\rate.graphql 2>&1 | Out-String
-  if ($r -match 'rate limit') { return 0 }
-  try { [int](($r | ConvertFrom-Json).data.rateLimit.remaining) } catch { 0 }
+  $r = [string](Invoke-Timed 'gh' @('api','graphql','-F','query=@C:\Users\thele\source\_claude\state\board\rate.graphql') 30); $ex = $global:TimedExit; $er = $global:TimedErr
+  if ($ex -ne 0) { Write-BoardLog "Get-RateRemaining: gh failed (exit $ex): $er" }   # failure reads as 0 remaining: callers back off
+  if (("$r $er") -match 'rate limit') { return 0 }
+  try { [int](($r | ConvertFrom-Json -ErrorAction Stop).data.rateLimit.remaining) } catch { Write-BoardLog "Get-RateRemaining: unreadable answer: $($_.Exception.Message)"; 0 }
 }   # the GraphQL rateLimit field matches real failures better than the REST rate_limit view
 # Serialize every board API user (board.ps1 runs, the tick, other threads' sessions): concurrent bursts trip GitHub's secondary rate limit
 # ("API rate limit already exceeded") even when the hourly budget is fine. The mutex is released when the process exits; a child of a lock holder sets BOARD_LOCK_HELD.
@@ -72,7 +93,7 @@ function Parse-LimitReset([string]$text) {   # "You've hit your 5-hour limit . r
   if (-not $m.Success) { return $null }
   $h = [int]$m.Groups[1].Value % 12; if ($m.Groups[3].Value -ieq 'pm') { $h += 12 }; $min = if ($m.Groups[2].Success) { [int]$m.Groups[2].Value } else { 0 }
   $map = @{ 'America/New_York' = 'Eastern Standard Time'; 'America/Chicago' = 'Central Standard Time'; 'America/Denver' = 'Mountain Standard Time'; 'America/Los_Angeles' = 'Pacific Standard Time'; 'UTC' = 'UTC' }
-  $tz = try { [TimeZoneInfo]::FindSystemTimeZoneById($(if ($map[$m.Groups[4].Value]) { $map[$m.Groups[4].Value] } else { 'Eastern Standard Time' })) } catch { [TimeZoneInfo]::Local }
+  $tz = try { [TimeZoneInfo]::FindSystemTimeZoneById($(if ($map[$m.Groups[4].Value]) { $map[$m.Groups[4].Value] } else { 'Eastern Standard Time' })) } catch { Write-BoardLog "Parse-LimitReset: time zone lookup failed, using local: $($_.Exception.Message)"; [TimeZoneInfo]::Local }
   $nowLocal = [TimeZoneInfo]::ConvertTimeFromUtc([datetime]::UtcNow, $tz)
   $t = Get-Date -Year $nowLocal.Year -Month $nowLocal.Month -Day $nowLocal.Day -Hour $h -Minute $min -Second 0 -Millisecond 0
   if ($t -le $nowLocal) { $t = $t.AddDays(1) }
@@ -82,42 +103,56 @@ function Set-LimitUntil($utc) { [IO.File]::WriteAllText('C:\Users\thele\source\_
 function Limit-Active {
   $f = 'C:\Users\thele\source\_claude\state\limit-until.txt'
   if (-not (Test-Path $f)) { return $false }
-  if (-not ([datetime]::Parse((Get-Content $f -Raw).Trim(), $null, 'RoundtripKind') -gt [datetime]::UtcNow)) { return $false }
+  try { $until = [datetime]::Parse((Get-Content $f -Raw -ErrorAction Stop).Trim(), $null, 'RoundtripKind') } catch { Write-BoardLog "Limit-Active: unreadable $f : $($_.Exception.Message)"; return $true }   # unreadable marker: assume the limit is on (fail closed), file left as is
+  if (-not ($until -gt [datetime]::UtcNow)) { return $false }
   # the marker came from a message ("resets 3:50pm"); if the user got past the limit another way, the router's rate-limit file shows quota left, newer than the marker: clear it
   try {
-    $w = (Get-Content 'C:\Users\thele\source\discord-router\state\router\rate-limits.json' -Raw | ConvertFrom-Json).windows.five_hour
+    $w = (Get-Content 'C:\Users\thele\source\discord-router\state\router\rate-limits.json' -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).windows.five_hour
     $seen = [DateTimeOffset]::FromUnixTimeMilliseconds([int64]$w.t).UtcDateTime
     if ([int]$w.left -ge 5 -and $seen -gt (Get-Item $f).LastWriteTimeUtc) { Remove-Item $f -Force; return $false }
-  } catch { }
+  } catch { Write-BoardLog "Limit-Active: router rate-limits.json not usable, marker kept: $($_.Exception.Message)" }
   $true
 }
 
 # The card (issue number in thelenorith/work) a PR belongs to: the builder puts "Work: thelenorith/work#N" in the PR body. Every background agent session must name its card
 # in its first prompt or run in a worktree named card-review-N, because the cost page attributes spend to issues from exactly those two places. $null = untracked.
-function Get-PrCard([string]$Url) {
-  $b = gh pr view $Url --json body -q .body 2>$null
-  $m = [regex]::Match([string]$b, 'thelenorith/work#(\d+)')
+function Get-PrCard([string]$Url) {   # THROWS when a lookup fails: $null means "no card", a failed lookup must not look like it (Ensure-PrCard would file a duplicate card)
+  if ($Url -cnotmatch ('^' + $script:PrUrlRx + '$')) { throw "Get-PrCard: not a PR url: $Url" }
+  $b = Invoke-TimedJson 'gh' @('pr','view',$Url,'--json','body') 30
+  if ($global:TimedExit -ne 0) { $m = "Get-PrCard: gh pr view failed for $Url (exit $global:TimedExit): $global:TimedErr"; Write-BoardLog $m; throw $m }
+  $m = [regex]::Match([string]$b.body, 'thelenorith/work#(\d+)')
   if ($m.Success) { return $m.Groups[1].Value }
   # not in the PR body: a card that lists this PR (board.ps1 link / need) in its description
   # GitHub search is fuzzy: look for the PR number, then keep only cards whose description really has the full URL on a Deliverables line
   $num = ($Url -split '/')[-1]
-  foreach ($n in @(gh issue list -R thelenorith/work --state all --search "pull/$num in:body" --json number -q '.[].number' 2>$null | Where-Object { $_ -match '^\d+$' })) {
-    $body = gh issue view $n -R thelenorith/work --json body -q .body 2>$null
-    if ($body -match '(?m)^- \[[ xX]\] .*' + [regex]::Escape($Url)) { return [string]$n }
+  $found = Invoke-TimedJson 'gh' @('issue','list','-R','thelenorith/work','--state','all','--search',"pull/$num in:body",'--json','number') 30
+  if ($global:TimedExit -ne 0) { $m = "Get-PrCard: gh issue list failed for $Url (exit $global:TimedExit): $global:TimedErr"; Write-BoardLog $m; throw $m }
+  foreach ($n in @(@($found) | ForEach-Object { $_.number } | Where-Object { "$_" -match '^\d+$' })) {
+    $iss = Invoke-TimedJson 'gh' @('issue','view',"$n",'-R','thelenorith/work','--json','body') 30
+    if ($global:TimedExit -ne 0) { $m = "Get-PrCard: gh issue view $n failed (exit $global:TimedExit): $global:TimedErr"; Write-BoardLog $m; throw $m }
+    if ([string]$iss.body -match '(?m)^- \[[ xX]\] .*' + [regex]::Escape($Url)) { return [string]$n }
   }
   $null
 }
 # Every background agent must tie to a card (user rule 2026-11-26). A PR nobody registered gets a card here, once, so its sessions are always attributable.
 function Ensure-PrCard([string]$Url) {
   $c = Get-PrCard $Url; if ($c) { return $c }
-  $t = gh pr view $Url --json title -q .title 2>$null
-  $out = & (Join-Path $PSScriptRoot 'board.ps1') new "PR work: $t" -Body "Automatic card so the agent work on $Url is tracked and its cost is attributed.`n`n## Deliverables`n- [ ] pr: $t $Url" 2>&1 | Out-String
-  $m = [regex]::Match($out, 'issues/(\d+)'); if ($m.Success) { $m.Groups[1].Value } else { $null }
+  $tj = Invoke-TimedJson 'gh' @('pr','view',$Url,'--json','title') 30
+  if ($global:TimedExit -ne 0) { Write-BoardLog "Ensure-PrCard: gh pr view failed for $Url (exit $global:TimedExit): $global:TimedErr"; return $null }   # no card made without a title
+  # PR-author text goes into a card: one line, no markup, no mentions, length cap (the url is validated by Get-PrCard)
+  $t = ([string]$tj.title -replace '[\r\n]+', ' ' -replace '[`@\[\]<>]', '' -replace '\s+', ' ').Trim(); if ($t.Length -gt 120) { $t = $t.Substring(0, 120) }
+  $bargs = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'board.ps1'),'new',"PR work: $t",'-Body',"Automatic card so the agent work on $Url is tracked and its cost is attributed.`n`n## Deliverables`n- [ ] pr: $t $Url")
+  $out = [string](Invoke-Timed 'powershell.exe' $bargs 240)
+  if ($global:TimedExit -ne 0) { Write-BoardLog "Ensure-PrCard: board.ps1 new failed for $Url (exit $global:TimedExit): $global:TimedErr"; return $null }
+  $out += "`n$global:TimedErr"   # the original merged stderr into the output
+  $m = [regex]::Match($out, 'issues/(\d+)'); if ($m.Success) { $m.Groups[1].Value } else { Write-BoardLog "Ensure-PrCard: no issue url in board.ps1 output for $Url"; $null }
 }
 # RULE: every PR must be rebasable (GitHub refuses rebase-and-merge when the branch has merge commits). $true when no commit of the PR has two parents.
 function Test-PrLinear([string]$Url) {
-  $m = [regex]::Match($Url, 'github\.com/([^/]+)/([^/]+)/pull/(\d+)'); if (-not $m.Success) { return $true }
-  $cs = @((gh api "repos/$($m.Groups[1].Value)/$($m.Groups[2].Value)/pulls/$($m.Groups[3].Value)/commits" --paginate 2>$null | ConvertFrom-Json) | ForEach-Object { $_ })
+  $m = [regex]::Match($Url, '^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)$'); if (-not $m.Success) { $e = "Test-PrLinear: not a PR url: $Url"; Write-BoardLog $e; throw $e }   # unknown url: fail closed, never "linear"
+  $pages = Invoke-TimedJson 'gh' @('api',"repos/$($m.Groups[1].Value)/$($m.Groups[2].Value)/pulls/$($m.Groups[3].Value)/commits",'--paginate','--slurp') 120
+  if ($global:TimedExit -ne 0) { $e = "Test-PrLinear: gh api failed for $Url (exit $global:TimedExit): $global:TimedErr"; Write-BoardLog $e; throw $e }   # unknown is not "linear" and not "has merge commits": the caller stops
+  $cs = @(Flat $pages)
   -not @($cs | Where-Object { @($_.parents).Count -gt 1 }).Count
 }
 
@@ -163,14 +198,21 @@ function Get-PrLastResult([string]$Url) {   # newest agent-review result of this
   $rk = (("$Url@") -replace '[^A-Za-z0-9]+', '-').Trim('-')
   $d = 'C:\Users\thele\source\_claude\state\pr-review\results'
   $f = Get-ChildItem $d -Filter "$rk-*.json" -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*.findings.json' -and $_.Name -notlike '*.standards.json' } | Sort-Object LastWriteTime | Select-Object -Last 1
-  if ($f) { Get-Content $f.FullName -Raw -Encoding utf8 | ConvertFrom-Json } else { $null }
+  if ($f) { Read-BoardJson $f.FullName } else { $null }   # an unreadable result file is logged and thrown, not read as "no result"
 }
 function Set-PrDraftState([string]$Url, [bool]$Draft, [string]$Why) {   # one line on the PR for every change, so it never looks like churn
-  $isDraft = (gh pr view $Url --json isDraft -q .isDraft 2>$null) -eq 'true'
+  if ($Url -cnotmatch ('^' + $script:PrUrlRx + '$')) { Write-BoardLog "Set-PrDraftState: not a PR url: $Url"; return }
+  $pv = Invoke-TimedJson 'gh' @('pr','view',$Url,'--json','isDraft') 30
+  if ($global:TimedExit -ne 0) { Write-BoardLog "Set-PrDraftState: gh pr view failed for $Url (exit $global:TimedExit): $global:TimedErr"; return }   # state unknown: change nothing
+  $isDraft = [bool]$pv.isDraft
   if ($isDraft -eq $Draft) { return }
-  if ($Draft) { gh pr ready $Url --undo 2>&1 | Out-Null } else { gh pr ready $Url 2>&1 | Out-Null }
-  if ($LASTEXITCODE -ne 0) { return }   # the toggle failed: no note, so the PR never carries a false or repeated one
-  gh pr comment $Url --body "[board] this PR is now $(if ($Draft) { 'draft' } else { 'ready' }): $Why" 2>&1 | Out-Null
+  $ra = @('pr','ready',$Url); if ($Draft) { $ra += '--undo' }
+  $null = Invoke-Timed 'gh' $ra 30
+  if ($global:TimedExit -ne 0) { Write-BoardLog "Set-PrDraftState: gh pr ready failed for $Url (exit $global:TimedExit): $global:TimedErr"; return }   # the toggle failed: no note, so the PR never carries a false or repeated one
+  # $Why is built by the callers from counts; still strip markup, mentions and fences and cap it before it goes on the PR
+  $why = ([string]$Why -replace '[\r\n]+', ' ' -replace '[`@<>\[\]]', '' -replace 'https?://\S+', '' -replace '\s+', ' ').Trim(); if ($why.Length -gt 200) { $why = $why.Substring(0, 200) }
+  $null = Invoke-Timed 'gh' @('pr','comment',$Url,'--body',"[board] this PR is now $(if ($Draft) { 'draft' } else { 'ready' }): $why") 30
+  if ($global:TimedExit -ne 0) { Write-BoardLog "Set-PrDraftState: gh pr comment failed for $Url (exit $global:TimedExit): $global:TimedErr" }
 }
 # The card's own PRs: the pr: lines under ## Deliverables plus the PRs of the builder's "[board] built:" comments. A PR url merely MENTIONED in the body or a comment (evidence from another card, a link in prose) is not this card's PR: card 69 could not close because it quoted card 67's open PR.
 function Get-CardPrUrls($Issue) {
@@ -191,8 +233,8 @@ function Get-NotReadyText($Prs) {   # what must change on each remaining open PR
 function Get-CardHeads([int]$Issue) {   # worktree path -> @{sha; ahead} for every <repo>\.worktrees\card-<n> under the source root; unreadable = absent
   $h = @{}
   foreach ($wt in @(Get-ChildItem 'C:\Users\thele\source\*\.worktrees' -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName "card-$Issue" } | Where-Object { Test-Path $_ })) {
-    $sha = (& git -C $wt rev-parse HEAD 2>$null | Select-Object -First 1); if ($LASTEXITCODE -ne 0 -or -not $sha) { continue }
-    $ahead = (& git -C $wt rev-list --count HEAD --not main 2>$null | Select-Object -First 1); if ($LASTEXITCODE -ne 0) { $ahead = 0 }
+    $sha = ([string](Invoke-Timed 'git' @('-C',$wt,'rev-parse','HEAD') 30)).Trim(); if ($global:TimedExit -ne 0 -or -not $sha) { Write-BoardLog "Get-CardHeads: rev-parse failed in $wt (exit $global:TimedExit): $global:TimedErr"; continue }   # no sha = no baseline = no progress counted
+    $ahead = ([string](Invoke-Timed 'git' @('-C',$wt,'rev-list','--count','HEAD','--not','main') 30)).Trim(); if ($global:TimedExit -ne 0 -or $ahead -notmatch '^\d+$') { Write-BoardLog "Get-CardHeads: rev-list failed in $wt (exit $global:TimedExit): $global:TimedErr"; $ahead = 0 }
     $h[$wt] = @{ sha = [string]$sha; ahead = [int]$ahead }
   }
   $h
@@ -222,15 +264,17 @@ function Get-OpenBlockers([string]$Repo = 'thelenorith/work') {   # ONE query pe
   $q = 'query($o:String!,$n:String!,$c:String){repository(owner:$o,name:$n){issues(states:OPEN,first:100,after:$c){pageInfo{hasNextPage endCursor} nodes{number blockedBy(first:50){pageInfo{hasNextPage} nodes{number state}}}}}}'
   for ($page = 0; $page -lt 100; $page++) {
     $a = @('api','graphql','-f',"query=$q",'-f',"o=$own",'-f',"n=$name"); if ($after) { $a += @('-f',"c=$after") }
-    $j = (& gh @a | ConvertFrom-Json).data.repository.issues
-    if (-not $j) { return $null }   # lookup failed: $null (not an empty table); the caller must not treat it as "nothing is blocked"
+    $jr = Invoke-TimedJson 'gh' $a 60
+    if ($global:TimedExit -ne 0) { Write-BoardLog "Get-OpenBlockers: gh failed (exit $global:TimedExit): $global:TimedErr"; return $null }
+    $j = $jr.data.repository.issues
+    if (-not $j) { Write-BoardLog 'Get-OpenBlockers: graphql returned no issues node'; return $null }   # lookup failed: $null (not an empty table); the caller must not treat it as "nothing is blocked"
     foreach ($i in $j.nodes) {
-      if ($i.blockedBy.pageInfo.hasNextPage) { return $null }   # more than 50 blockers on one card: cannot know the open set, count as a failed lookup
+      if ($i.blockedBy.pageInfo.hasNextPage) { Write-BoardLog "Get-OpenBlockers: card $($i.number) has more than 50 blockers"; return $null }   # more than 50 blockers on one card: cannot know the open set, count as a failed lookup
       $o = @($i.blockedBy.nodes | Where-Object { $_.state -eq 'OPEN' } | ForEach-Object { [int]$_.number } | Sort-Object); if ($o.Count) { $r["$($i.number)"] = $o }
     }
     if (-not $j.pageInfo.hasNextPage) { return $r }; $after = $j.pageInfo.endCursor
   }
-  $null   # 10000 open cards: never expected; fail rather than truncate
+  Write-BoardLog 'Get-OpenBlockers: more than 10000 open cards'; $null   # 10000 open cards: never expected; fail rather than truncate
 }
 # What the dispatcher does with a card that has open blockers. $State = the card states of Board-Cards (request, refinement, ready, implementation, agent-review, user-review).
 # none = leave alone (also Backlog/Refinement: the user still approves their spec); skip = Ready card, no builder; park = move to Ready, unassign the user, clear waiting:user;
@@ -299,7 +343,7 @@ function Get-VerifierRunResult([int]$Count, [bool]$StillInVerify) {   # a verifi
 }
 
 # --- card #77: a builder run that ends while its own processes still run is parked, not failed (job-supervisor.ps1 keeps the list per run) ---
-function Read-JobState([string]$File) { if (Test-Path $File) { try { Get-Content $File -Raw -Encoding utf8 | ConvertFrom-Json } catch { $null } } }
+function Read-JobState([string]$File) { if (Test-Path $File) { try { Get-Content $File -Raw -Encoding utf8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { Write-BoardLog "Read-JobState: unreadable $File : $($_.Exception.Message)"; $null } } }   # unreadable = no job info (callers judge as before card #77); the file is not touched
 # $Job = parsed supervisor file or $null; -> 'judge' (as before card #77) | 'wait' (the supervisor is still taking its after-exit snapshot) | 'park' (survivors still run) | 'resume' (survivors ended already)
 function Get-RunEndAction($Job, [bool]$SupervisorAlive) {
   if (-not $Job) { return 'judge' }
@@ -317,7 +361,7 @@ function Test-RunHung($LastEntryUtc, [datetime]$NowUtc, [int]$ActiveOther, [int]
 function Get-TranscriptLastEntry([string]$Id, [string]$ProjectsDir = (Join-Path $env:USERPROFILE '.claude\projects')) {   # UTC time of the last timestamped entry, else the file's write time, else $null
   $f = Get-ChildItem $ProjectsDir -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName "$Id.jsonl" } | Where-Object { Test-Path $_ } | Select-Object -First 1
   if (-not $f) { return $null }
-  $ls = @(Get-Content $f -Tail 5 -Encoding utf8); for ($i = $ls.Count - 1; $i -ge 0; $i--) { try { $t = ($ls[$i] | ConvertFrom-Json).timestamp; if ($t) { return ([datetime]::Parse([string]$t, $null, 'RoundtripKind')).ToUniversalTime() } } catch { } }
+  $ls = @(Get-Content $f -Tail 5 -Encoding utf8); for ($i = $ls.Count - 1; $i -ge 0; $i--) { try { $t = ($ls[$i] | ConvertFrom-Json).timestamp; if ($t) { return ([datetime]::Parse([string]$t, $null, 'RoundtripKind')).ToUniversalTime() } } catch { Write-BoardLog "Get-TranscriptLastEntry: line unparseable in $f (trying the previous line): $($_.Exception.Message)" } }
   (Get-Item $f).LastWriteTimeUtc
 }
 function Format-JobList($Procs) {   # one line per process: name, command line, minutes it ran (or "running")

@@ -14,10 +14,24 @@ pageInfo{hasNextPage endCursor}}}}}"""
 
 
 def gh(args):
-    r = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8", timeout=120)
+    try:
+        r = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8", timeout=120)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"gh {args[:2]} timed out after 120 s")
     if r.returncode:
         raise SystemExit(f"gh {args[:2]} failed: {r.stderr.strip()}")
     return r.stdout
+
+
+def gh_json(args):
+    """gh output as JSON; a non-JSON answer or a GraphQL errors block ends the run with the reason (never an empty result)."""
+    try:
+        doc = json.loads(gh(args))
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"gh {args[:2]} returned invalid JSON: {exc}")
+    if isinstance(doc, dict) and doc.get("errors"):
+        raise SystemExit(f"gh {args[:2]} returned errors: {str(doc['errors'])[:300]}")
+    return doc
 
 
 def pr_parts(url):
@@ -34,7 +48,7 @@ def fetch(url, me):
         args = ["api", "graphql", "-F", f"o={o}", "-F", f"n={n}", "-F", f"p={p}", "-f", f"query={Q}"]
         if cur:
             args += ["-f", f"c={cur}"]
-        t = json.loads(gh(args))["data"]["repository"]["pullRequest"]["reviewThreads"]
+        t = gh_json(args)["data"]["repository"]["pullRequest"]["reviewThreads"]
         for th in t["nodes"]:
             cs = th["comments"]["nodes"]
             if th["isResolved"] or not cs or (cs[0]["author"] or {}).get("login") != me or not HDR.match(cs[0]["body"]):
@@ -71,9 +85,15 @@ def filt(findings_p, match_p, prior_p, replies_p):
 
 
 def sanitize(text):
-    """Rebuttal text is model output steered by untrusted author replies and goes to a public thread: no links (an exfiltration
-    channel), no @mentions, no code fences, at most 1200 characters."""
-    text = re.sub(r"https?://\S+", "[link removed]", text)
+    """Rebuttal text is model output steered by untrusted author replies and goes to a public thread: no links or images (an exfiltration
+    channel: markdown links and images, any scheme://, protocol-relative //host, www. autolinks, reference definitions, HTML tags),
+    no @mentions, no code fences, at most 1200 characters."""
+    text = re.sub(r"!?\[[^\]]*\]\([^)]*\)", "[link removed]", text)   # [x](url) and ![x](url)
+    text = re.sub(r"(?m)^\s*\[[^\]]+\]:\s*\S+.*$", "[link removed]", text)   # [x]: url
+    text = re.sub(r"<[^>\n]+>", "", text)   # <https://...>, <img ...>, any other tag
+    text = re.sub(r"(?i)\b[a-z][a-z0-9+.-]*://\S+", "[link removed]", text)
+    text = re.sub(r"(?<![\w:])//[\w.-]+\S*", "[link removed]", text)
+    text = re.sub(r"(?i)\bwww\.\S+", "[link removed]", text)
     text = re.sub(r"@(\w)", "@\u200b\\1", text)
     return text.replace("```", "'''").strip()[:1200]
 
@@ -82,7 +102,7 @@ def reply(url, replies_p):
     o, n, _ = pr_parts(url)
     _, _, p = pr_parts(url)
     for r in load(replies_p):
-        print(json.loads(gh(["api", "-X", "POST", f"repos/{o}/{n}/pulls/{p}/comments/{r['comment_id']}/replies", "-f", f"body={r['text']}"]))["html_url"])
+        print(gh_json(["api", "-X", "POST", f"repos/{o}/{n}/pulls/{p}/comments/{r['comment_id']}/replies", "-f", f"body={r['text']}"])["html_url"])
 
 
 if __name__ == "__main__":
