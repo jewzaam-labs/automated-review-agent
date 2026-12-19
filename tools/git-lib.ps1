@@ -39,7 +39,11 @@ function Invoke-Timed([string]$Exe, [string[]]$ArgList, [int]$Secs = 120) {
 function Invoke-TimedJson([string]$Exe, [string[]]$ArgList, [int]$Secs = 120) {
   $r = Invoke-Timed $Exe $ArgList $Secs
   if ($global:TimedExit -ne 0) { return }
-  try { $r | ConvertFrom-Json } catch { $global:TimedExit = 1; $global:TimedErr = "invalid JSON from $Exe : $($_.Exception.Message)" }
+  try {
+    $o = $r | ConvertFrom-Json
+    # Windows PowerShell 5.1 returns a JSON array as ONE object: an empty list would reach the caller as a single empty array, which @() wraps into a list of one. Unroll it.
+    if ($o -is [array]) { $o | ForEach-Object { $_ } } else { $o }
+  } catch { $global:TimedExit = 1; $global:TimedErr = "invalid JSON from $Exe : $($_.Exception.Message)" }
 }
 # Clear-UntrustedAgentConfig: a PR checkout is untrusted, so its agent config (.claude, .mcp.json, .claude.json, CLAUDE.md, AGENTS.md, at any depth outside .git)
 # must not reach the claude sessions started in it. Fails closed: throws when anything cannot be removed, the caller must not start a session then.

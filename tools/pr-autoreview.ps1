@@ -9,6 +9,7 @@ $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent; $dir = Join-Path $root 'state\pr-autoreview'; New-Item -ItemType Directory -Force $dir | Out-Null
 . (Join-Path $PSScriptRoot 'board-lib.ps1'); if (-not $DryRun -and (Limit-Active)) { exit 0 }
 . (Join-Path $PSScriptRoot 'git-lib.ps1')
+. (Join-Path $PSScriptRoot 'paths.ps1')
 function Log([string]$m) { Add-Content (Join-Path $dir 'tick.log') ("{0} {1}" -f (Get-Date -Format s), $m); Write-Host $m }   # Write-Host, not Write-Output: functions that log must not return the message
 $cfg = @{ reviewer = 'jewzaam'; owners = @('jewzaam', 'jewzaam-labs') }
 # owners is the allowlist of whose PR content may reach an agent: a config that exists but cannot be read stops the tick, it never falls back to the defaults
@@ -136,7 +137,7 @@ foreach ($url in ($urls | Sort-Object -Unique | Sort-Object $srt)) {   # per rep
   $pl = $null; $plf = Join-Path $dir "lock-$repo-$n"; try { $pl = [IO.File]::Open($plf, 'OpenOrCreate', 'ReadWrite', 'None') } catch [IO.IOException] { continue }   # already being reviewed
   Log "start $key"
   Set-ReviewStatus $owner $repo $sha 'pending' 'automated review running'
-  $clone = Join-Path 'C:\Users\thele\source' $repo
+  $clone = Join-Path $Paths.SourceRoot $repo
   if (-not (Test-Path "$clone\.git")) { $null = Invoke-Timed git @("clone","--quiet","git@github.com:$owner/$repo.git",$clone) 600; $cloneErr = $global:TimedErr }
   $rem = if (Test-Path "$clone\.git") { Get-RepoRemote $clone $owner $repo } else { $null }
   # https remotes have no credentials here: a repo that is (or turns) private makes the fetch fail on a prompt. SSH always works, so force it.
@@ -184,7 +185,7 @@ foreach ($url in ($urls | Sort-Object -Unique | Sort-Object $srt)) {   # per rep
         $fj = Get-ChildItem $out -Filter 'Findings-review*.json' | Where-Object { $_.Name -notlike '*supplementary*' } | Select-Object -First 1
         if (-not $fj) { $err = 'recipe exited 0 but left no Findings-review*.json' }
         else {
-        $pp = Join-Path 'C:\Users\thele\.claude\plugins\marketplaces\jewzaam-reviews-marketplace' 'skills\review\scripts\post-review.py'
+        $pp = Join-Path $Paths.ReviewsMarketplace 'skills\review\scripts\post-review.py'
         # findings already open in a thread are not posted again; at most one rebuttal per thread, only after an author reply (rules in the python); threads are never resolved here
         $mj = Join-Path $out 'match.json'; $rj = Join-Path $out 'replies.json'
         if (Test-Path $mj) {

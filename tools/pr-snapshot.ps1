@@ -5,6 +5,7 @@
 $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent; $out = Join-Path $root 'state\pr-snapshot.json'
 . (Join-Path $PSScriptRoot 'git-lib.ps1')
+. (Join-Path $PSScriptRoot 'paths.ps1')
 function Log-Snap([string]$m) { try { Add-Content (Join-Path $root 'state\pr-snapshot.log') ("{0} {1}" -f (Get-Date -Format s), $m) } catch { } }   # lint-ok: last resort, nowhere else to report a log failure
 $lock = $null; try { $lock = [IO.File]::Open((Join-Path $root 'state\pr-snapshot.lock'), 'OpenOrCreate', 'ReadWrite', 'None') } catch { Log-Snap "lock not taken (another run holds it, or: $($_.Exception.Message))"; exit 0 }
 $fields = 'url,title,repository,isDraft,updatedAt,createdAt'
@@ -49,7 +50,7 @@ foreach ($p in $all) {
   $origin[$u] = [ordered]@{ thread = $o.thread; name = $o.name }
 }
 $details = [ordered]@{}; foreach ($p in $all) { $details[$p.url] = $p.updatedAt }
-$hr = Invoke-Timed powershell @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'C:\Users\thele\source\discord-router\scripts\reviews-report.ps1') 120
+$hr = Invoke-Timed powershell @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Paths.SourceRoot 'discord-router\scripts\reviews-report.ps1')) 120
 # a failed report must not become an empty host section: keep the old file, like a failed search
 if ($global:TimedExit -ne 0) { Log-Snap "reviews-report.ps1 failed (exit $global:TimedExit), snapshot not rewritten: $global:TimedErr"; $lock.Dispose(); exit 1 }
 $host_ = (("" + $hr) -split "\r?\n") -join "`n"

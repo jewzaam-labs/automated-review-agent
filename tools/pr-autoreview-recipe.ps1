@@ -5,7 +5,8 @@
 param([Parameter(Mandatory)][string]$Clone, [Parameter(Mandatory)][string]$Pr, [Parameter(Mandatory)][string]$BaseRef, [Parameter(Mandatory)][string]$Out, [string]$Prior = '')
 $ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'git-lib.ps1')
-$claude = 'C:\Users\thele\AppData\Local\Microsoft\WinGet\Packages\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe\claude.exe'
+. (Join-Path $PSScriptRoot 'paths.ps1')
+$claude = Get-ClaudeExe
 $env:REVIEW_ORCHESTRATOR_HARNESS = 'claude'; $env:REVIEW_ORCHESTRATOR_MODEL_DEEP = 'sonnet'; $env:REVIEW_ORCHESTRATOR_MODEL_FOCUSED = 'haiku'   # sonnet/haiku only (owner rule 2026-11-26)
 $env:ORCH_WORKER = '1'
 New-Item -ItemType Directory -Force $Out | Out-Null
@@ -44,7 +45,7 @@ while (-not $f -and (Get-Date) -lt $deadline) {
 if (-not $f) { Write-Output "review wrote no Findings-review*.json (orchestrator $(if (Test-ReviewActive) { 'still running at the deadline' } else { 'not running' }))"; exit 1 }
 # 2. adjudicate (fresh session: it does not grade its own review)
 try {
-  $inst = Get-Content 'C:\Users\thele\.claude\plugins\installed_plugins.json' -Raw -Encoding utf8 -ErrorAction Stop | ConvertFrom-Json
+  $inst = Get-Content $Paths.InstalledPlugins -Raw -Encoding utf8 -ErrorAction Stop | ConvertFrom-Json
   $orch = Join-Path @($inst.plugins.'jewzaam-reviews@jewzaam-reviews-marketplace')[0].installPath 'orchestrator\cli.py'
   if (-not (Test-Path $orch)) { throw "orchestrator not found at $orch" }
 } catch { Write-Output "cannot locate the jewzaam-reviews orchestrator: $($_.Exception.Message)"; exit 1 }

@@ -4,7 +4,8 @@
 # from the standards repo. Counts come from the findings JSON (severity critical|important|suggestion), never from the text.
 param([Parameter(Mandatory)][string]$Worktree, [int]$TimeoutMin = 40)
 $ErrorActionPreference = 'Continue'
-$claude = 'C:\Users\thele\AppData\Local\Microsoft\WinGet\Packages\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe\claude.exe'
+. (Join-Path $PSScriptRoot 'paths.ps1')
+$claude = Get-ClaudeExe
 $out = [ordered]@{ status = 'unable'; critical = 0; important = 0; md = ''; json = ''; note = '' }
 $logf = Join-Path (Split-Path $PSScriptRoot -Parent) 'state\standards-check.log'
 function Write-CheckLog([string]$Msg) { try { Add-Content $logf "$(Get-Date -Format s) $Worktree : $Msg" -Encoding utf8 -ErrorAction Stop } catch { Write-Warning "log write failed: $($_.Exception.Message): $Msg" } }
@@ -19,7 +20,7 @@ $env:ORCH_WORKER = '1'
 $log = Join-Path $Worktree '..\standards-check.out'
 if ($TimeoutMin -lt 1 -or $TimeoutMin -gt 240) { $out.note = "TimeoutMin out of range (1-240): $TimeoutMin"; Write-CheckLog $out.note; $out | ConvertTo-Json -Compress; return }
 $deadline = (Get-Date).AddMinutes($TimeoutMin)   # one budget for the session and the python orchestrator it detaches
-try { $p = Start-Process $claude -ArgumentList '-p','"/jewzaam-reviews:standards C:/Users/thele/source/standards"','--model','sonnet','--dangerously-skip-permissions','--max-turns','60' -WorkingDirectory $Worktree -RedirectStandardOutput $log -RedirectStandardError "$log.err" -WindowStyle Hidden -PassThru -ErrorAction Stop }
+try { $p = Start-Process $claude -ArgumentList '-p',('"/jewzaam-reviews:standards ' + ($Paths.StandardsRepo -replace '\\', '/') + '"'),'--model','sonnet','--dangerously-skip-permissions','--max-turns','60' -WorkingDirectory $Worktree -RedirectStandardOutput $log -RedirectStandardError "$log.err" -WindowStyle Hidden -PassThru -ErrorAction Stop }
 catch { $out.note = "could not start claude: $($_.Exception.Message)"; Write-CheckLog $out.note; $out | ConvertTo-Json -Compress; return }
 $null = $p.Handle
 if (-not $p.WaitForExit($TimeoutMin * 60000)) { & taskkill /PID $p.Id /T /F | Out-Null; $out.note = 'timed out'; Write-CheckLog 'claude session timed out and was killed' }   # taskkill: the process may already be gone

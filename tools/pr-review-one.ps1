@@ -3,8 +3,9 @@
 param([Parameter(Mandatory)][string]$Url)
 $ErrorActionPreference = 'Continue'
 $env:REVIEW_ORCHESTRATOR_HARNESS = 'claude'; $env:REVIEW_ORCHESTRATOR_MODEL_DEEP = 'sonnet'; $env:REVIEW_ORCHESTRATOR_MODEL_FOCUSED = 'haiku'   # reviews run on sonnet/haiku only (owner rule 2026-11-26): unset means the harness default, which was opus
-$claude = 'C:\Users\thele\AppData\Local\Microsoft\WinGet\Packages\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe\claude.exe'
-$src = 'C:\Users\thele\source'
+. (Join-Path $PSScriptRoot 'paths.ps1')
+$claude = Get-ClaudeExe
+$src = $Paths.SourceRoot
 . (Join-Path $PSScriptRoot 'git-lib.ps1')
 $logf = Join-Path (Split-Path $PSScriptRoot -Parent) 'state\pr-review-one.log'
 function Log-One([string]$msg) { try { Add-Content $logf ("{0} {1} {2}" -f (Get-Date -Format s), $Url, $msg) } catch { [Console]::Error.WriteLine("log write failed: $($_.Exception.Message): $msg") } }   # the log itself is unwritable: stderr is all that is left
@@ -14,7 +15,7 @@ $pr = Invoke-TimedJson gh @('pr', 'view', $Url, '--json', 'baseRefName,headRefOi
 if ($global:TimedExit -ne 0 -or -not $pr) { $x = "gh pr view failed (exit $global:TimedExit): $global:TimedErr"; Log-One $x; "Unable: $x" -replace '\s+', ' '; exit 1 }   # the cap and conflict checks below need this data: unreadable means stop, never an empty count
 if ($pr.headRefOid -notmatch '^[0-9a-f]{40}$' -or $pr.baseRefName -notmatch '^[A-Za-z0-9._/-]+$') { Log-One 'unexpected head/base from gh pr view'; "Unable: unexpected head or base ref from gh pr view"; exit 1 }
 # HARD CAP, counted on the PR itself (labels review1_done..review3_done, one set per PR, set only by this script, never removed by agents). Every path that reviews a PR comes through here.
-$resDir0 = 'C:\Users\thele\source\_claude\state\pr-review\results'
+$resDir0 = (Join-Path $Paths.LegacyState 'pr-review\results')
 try { New-Item -ItemType Directory -Force $resDir0 -ErrorAction Stop | Out-Null } catch { Log-One "results dir: $($_.Exception.Message)"; "Unable: cannot create $resDir0"; exit 1 }
 $rk0 = (("$Url@$($pr.headRefOid)") -replace '[^A-Za-z0-9]+', '-').Trim('-')
 if ($pr.mergeable -eq 'CONFLICTING') { "Unable: PR conflicts with its base branch; resolve first, no review round spent"; exit 0 }   # conflicts first, reviews later
@@ -31,7 +32,7 @@ if ($global:TimedExit -ne 0) { "Unable: git fetch failed (exit $global:TimedExit
 $card = $null; try { $card = Ensure-PrCard $Url } catch { Log-One "no board card (the review goes ahead without one): $($_.Exception.Message)" }
 if ($card -and "$card" -notmatch '^\d+$') { Log-One "unexpected card id from Ensure-PrCard: $card"; $card = $null }   # the worktree is named card-review-<card> so every session the review starts (host + orchestrator children) is attributed to the card on the cost page
 $wt = Join-Path $clone $(if ($card) { ".worktrees\card-review-$card" } else { ".worktrees\pr-review-$n" })
-if (-not $card) { try { Add-Content 'C:\Users\thele\source\_claude\state\board\untracked.log' "$(Get-Date -Format s) review of $Url has no card (add 'Work: thelenorith/work#N' to the PR body)" -ErrorAction Stop } catch { Log-One "untracked.log write failed: $($_.Exception.Message)" } }
+if (-not $card) { try { Add-Content (Join-Path $Paths.LegacyState 'board\untracked.log') "$(Get-Date -Format s) review of $Url has no card (add 'Work: thelenorith/work#N' to the PR body)" -ErrorAction Stop } catch { Log-One "untracked.log write failed: $($_.Exception.Message)" } }
 Add-WorktreeExclude $clone
 $null = Invoke-Timed git @('-C', $clone, 'worktree', 'remove', '--force', $wt) 60   # best-effort: removes a stale worktree of an earlier run, normally there is none
 $null = Invoke-Timed git @('-C', $clone, 'worktree', 'add', '--detach', $wt, $pr.headRefOid) 120
@@ -64,13 +65,13 @@ if (-not $f) { $f = $null }
 $fj = Get-ChildItem $wt -Filter 'Findings-review*.json' | Where-Object { $_.Name -notlike '*supplementary*' } | Select-Object -First 1
 if ($f -and $fj) {
   # posted from the structured findings by post-review.py, as the tick does: the model's own text never goes to the PR unfiltered (links and images are an exfiltration channel)
-  $pp = Join-Path 'C:\Users\thele\.claude\plugins\marketplaces\jewzaam-reviews-marketplace' 'skills\review\scripts\post-review.py'
+  $pp = Join-Path $Paths.ReviewsMarketplace 'skills\review\scripts\post-review.py'
   $null = Invoke-Timed python @('-I', $pp, '--pr', $Url, '--commit', $pr.headRefOid, '--findings', $fj.FullName, '--automated', '--submit') 300
   if ($global:TimedExit -eq 0) { "Reviewed" } else { $reason = "post failed (exit $global:TimedExit): $global:TimedErr"; "Unable: $reason" }
 } else { if (-not $reason) { $reason = 'no Findings file' }; "Unable: $reason; see $wt\..\pr-review-$n.out" }
 # (the full-repo standards audit was removed from the regular workflow, user 2026-11-26; run standards-check.ps1 by hand for a one-off audit)
 # result.json for the watchers: counts come from the findings JSON (severity critical|important|suggestion), never from the PR comment text
-$resDir = 'C:\Users\thele\source\_claude\state\pr-review\results'; try { New-Item -ItemType Directory -Force $resDir -ErrorAction Stop | Out-Null } catch { Log-One "results dir: $($_.Exception.Message)" }
+$resDir = (Join-Path $Paths.LegacyState 'pr-review\results'); try { New-Item -ItemType Directory -Force $resDir -ErrorAction Stop | Out-Null } catch { Log-One "results dir: $($_.Exception.Message)" }
 $rk = (("$Url@$($pr.headRefOid)") -replace '[^A-Za-z0-9]+', '-').Trim('-')
 $res = @{ url = $Url; sha = $pr.headRefOid; status = 'unable'; critical = 0; important = 0; findings = ''; reason = $reason }
 if ($f -and $fj) {
@@ -94,7 +95,7 @@ if ($nr -le 3) {
   $have = @(Invoke-TimedJson gh @('api', "repos/$owner/$repo/issues/$n/labels") 30 | ForEach-Object { $_.name })
   if ($global:TimedExit -ne 0) { Log-One "label read-back failed (exit $global:TimedExit): $global:TimedErr"; $have = @() }
   $set = ($have -contains $lbl); if (-not $set) { $failed = $true }   # the round was not counted: the cap is not enforced for this PR, so exit non-zero
-  try { Add-Content 'C:\Users\thele\source\_claude\state\board\review-count.log' ("{0} {1} {2} {3}" -f (Get-Date -Format s), $Url, $lbl, $(if ($set) { 'set' } else { 'FAILED' })) -ErrorAction Stop } catch { Log-One "review-count.log write failed: $($_.Exception.Message)" }
+  try { Add-Content (Join-Path $Paths.LegacyState 'board\review-count.log') ("{0} {1} {2} {3}" -f (Get-Date -Format s), $Url, $lbl, $(if ($set) { 'set' } else { 'FAILED' })) -ErrorAction Stop } catch { Log-One "review-count.log write failed: $($_.Exception.Message)" }
 }
 Start-Sleep 2
 $null = Invoke-Timed git @('-C', $clone, 'worktree', 'remove', '--force', $wt) 60

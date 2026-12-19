@@ -1,9 +1,10 @@
 # Shared lean project queries (dot-source). `gh project item-list` fetches every field of every item and burns the GraphQL budget (5000 points/hour);
 # this asks only for issue number, Status and Priority.
 . (Join-Path $PSScriptRoot 'git-lib.ps1')   # Invoke-Timed / Invoke-TimedJson: every gh/git call below is bounded and its exit status checked
+. (Join-Path $PSScriptRoot 'paths.ps1')
 # Write-BoardLog: one line per failure an operator needs to see (the helpers below throw or return $null/$false after logging).
 function Write-BoardLog([string]$Msg) {
-  try { Add-Content 'C:\Users\thele\source\_claude\state\board\board-lib.log' "$(Get-Date -Format s) $Msg" -Encoding utf8 -ErrorAction Stop } catch { Write-Warning "board-lib log write failed: $($_.Exception.Message); message was: $Msg" }
+  try { Add-Content (Join-Path $Paths.LegacyState 'board\board-lib.log') "$(Get-Date -Format s) $Msg" -Encoding utf8 -ErrorAction Stop } catch { Write-Warning "board-lib log write failed: $($_.Exception.Message); message was: $Msg" }
 }
 # Read-BoardJson: a state/config file that exists but cannot be read or parsed is logged and thrown, never replaced by defaults. A missing file returns $null.
 function Read-BoardJson([string]$File) {
@@ -12,8 +13,8 @@ function Read-BoardJson([string]$File) {
 }
 # Get-ProjectItems: THROWS when the board cannot be read completely (an empty list is a real answer, a failed or truncated read is not).
 function Get-ProjectItems {
-  $pj = Read-BoardJson 'C:\Users\thele\source\_claude\state\board\project.json'; if (-not $pj) { throw 'project.json missing' }
-  $q = 'C:\Users\thele\source\_claude\state\board\items.graphql'; $after = $null; $all = @(); $done = $false
+  $pj = Read-BoardJson (Join-Path $Paths.LegacyState 'board\project.json'); if (-not $pj) { throw 'project.json missing' }
+  $q = (Join-Path $Paths.LegacyState 'board\items.graphql'); $after = $null; $all = @(); $done = $false
   for ($page = 0; $page -lt 5; $page++) {
     $a = @('api','graphql','-F',"query=@$q",'-f',"p=$($pj.id)"); if ($after) { $a += @('-f',"c=$after") }
     $j = Invoke-TimedJson 'gh' $a 60
@@ -28,7 +29,7 @@ function Get-ProjectItems {
 }
 function Priority-Rank([string]$p) { switch ($p) { 'High' { 0 } 'Low' { 2 } default { 1 } } }   # unset counts as Medium
 function Set-DefaultPriority($items) {   # every open card has a priority: unset becomes Medium (cards made in the UI, or before priorities existed)
-  $pj = Read-BoardJson 'C:\Users\thele\source\_claude\state\board\project.json'; if (-not $pj) { throw 'project.json missing' }
+  $pj = Read-BoardJson (Join-Path $Paths.LegacyState 'board\project.json'); if (-not $pj) { throw 'project.json missing' }
   foreach ($i in @($items | Where-Object { -not $_.priority -and $_.status -ne 'Done' -and $_.issueState -ne 'CLOSED' })) {
     $null = Invoke-Timed 'gh' @('project','item-edit','--id',$i.item,'--project-id',$pj.id,'--field-id',$pj.priorityField,'--single-select-option-id',$pj.priorities.Medium) 30
     if ($global:TimedExit -ne 0) { Write-BoardLog "Set-DefaultPriority: item-edit failed for #$($i.number) (exit $global:TimedExit): $global:TimedErr"; continue }   # priority stays unset; the next pass retries
@@ -40,7 +41,7 @@ function Set-DefaultPriority($items) {   # every open card has a priority: unset
 # state\board\poll.json = { since, issues{n:{state,flags,assignees,updated}}, pending{n:<time of the human comment nobody answered>}, tries{n}, seen[comment ids] }
 function Flat($x) { foreach ($e in @($x)) { if ($e -is [array]) { Flat $e } else { $e } } }   # --slurp gives pages of items
 function Poll-Board {
-  $pf = 'C:\Users\thele\source\_claude\state\board\poll.json'; $r = 'thelenorith/work'
+  $pf = (Join-Path $Paths.LegacyState 'board\poll.json'); $r = 'thelenorith/work'
   $st = @{ since = $null; issues = @{}; pending = @{}; tries = @{}; seen = @() }
   $j = Read-BoardJson $pf   # an unreadable poll.json throws: never restart from scratch and overwrite it
   if ($j) { $st.since = $j.since; $st.seen = @($j.seen)
@@ -72,9 +73,9 @@ function Poll-Board {
   [IO.File]::WriteAllText($pf, ($st | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding $false))
   $st
 }
-function Save-Poll($st) { [IO.File]::WriteAllText('C:\Users\thele\source\_claude\state\board\poll.json', ($st | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding $false)) }
+function Save-Poll($st) { [IO.File]::WriteAllText((Join-Path $Paths.LegacyState 'board\poll.json'), ($st | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding $false)) }
 function Get-RateRemaining {   # a real request decides: the reported number alone disagreed with actual 'rate limit already exceeded' failures
-  $r = [string](Invoke-Timed 'gh' @('api','graphql','-F','query=@C:\Users\thele\source\_claude\state\board\rate.graphql') 30); $ex = $global:TimedExit; $er = $global:TimedErr
+  $r = [string](Invoke-Timed 'gh' @('api','graphql','-F',"query=@$(Join-Path $Paths.LegacyState 'board\rate.graphql')") 30); $ex = $global:TimedExit; $er = $global:TimedErr
   if ($ex -ne 0) { Write-BoardLog "Get-RateRemaining: gh failed (exit $ex): $er" }   # failure reads as 0 remaining: callers back off
   if (("$r $er") -match 'rate limit') { return 0 }
   try { [int](($r | ConvertFrom-Json -ErrorAction Stop).data.rateLimit.remaining) } catch { Write-BoardLog "Get-RateRemaining: unreadable answer: $($_.Exception.Message)"; 0 }
@@ -99,15 +100,15 @@ function Parse-LimitReset([string]$text) {   # "You've hit your 5-hour limit . r
   if ($t -le $nowLocal) { $t = $t.AddDays(1) }
   [TimeZoneInfo]::ConvertTimeToUtc([datetime]::SpecifyKind($t, 'Unspecified'), $tz)
 }
-function Set-LimitUntil($utc) { [IO.File]::WriteAllText('C:\Users\thele\source\_claude\state\limit-until.txt', $utc.AddMinutes(2).ToString('o'), (New-Object Text.UTF8Encoding $false)) }
+function Set-LimitUntil($utc) { [IO.File]::WriteAllText((Join-Path $Paths.LegacyState 'limit-until.txt'), $utc.AddMinutes(2).ToString('o'), (New-Object Text.UTF8Encoding $false)) }
 function Limit-Active {
-  $f = 'C:\Users\thele\source\_claude\state\limit-until.txt'
+  $f = (Join-Path $Paths.LegacyState 'limit-until.txt')
   if (-not (Test-Path $f)) { return $false }
   try { $until = [datetime]::Parse((Get-Content $f -Raw -ErrorAction Stop).Trim(), $null, 'RoundtripKind') } catch { Write-BoardLog "Limit-Active: unreadable $f : $($_.Exception.Message)"; return $true }   # unreadable marker: assume the limit is on (fail closed), file left as is
   if (-not ($until -gt [datetime]::UtcNow)) { return $false }
   # the marker came from a message ("resets 3:50pm"); if the user got past the limit another way, the router's rate-limit file shows quota left, newer than the marker: clear it
   try {
-    $w = (Get-Content 'C:\Users\thele\source\discord-router\state\router\rate-limits.json' -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).windows.five_hour
+    $w = (Get-Content (Join-Path $Paths.RouterState 'rate-limits.json') -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).windows.five_hour
     $seen = [DateTimeOffset]::FromUnixTimeMilliseconds([int64]$w.t).UtcDateTime
     if ([int]$w.left -ge 5 -and $seen -gt (Get-Item $f).LastWriteTimeUtc) { Remove-Item $f -Force; return $false }
   } catch { Write-BoardLog "Limit-Active: router rate-limits.json not usable, marker kept: $($_.Exception.Message)" }
@@ -196,7 +197,7 @@ function Get-PrOrder([string]$Body, [string[]]$Opened) {
 }
 function Get-PrLastResult([string]$Url) {   # newest agent-review result of this PR (any head sha): status, critical, important
   $rk = (("$Url@") -replace '[^A-Za-z0-9]+', '-').Trim('-')
-  $d = 'C:\Users\thele\source\_claude\state\pr-review\results'
+  $d = (Join-Path $Paths.LegacyState 'pr-review\results')
   $f = Get-ChildItem $d -Filter "$rk-*.json" -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*.findings.json' -and $_.Name -notlike '*.standards.json' } | Sort-Object LastWriteTime | Select-Object -Last 1
   if ($f) { Read-BoardJson $f.FullName } else { $null }   # an unreadable result file is logged and thrown, not read as "no result"
 }
@@ -232,7 +233,7 @@ function Get-NotReadyText($Prs) {   # what must change on each remaining open PR
 # Builder progress (card #65): a builder run that pushed a new commit is progress, not a failed attempt.
 function Get-CardHeads([int]$Issue) {   # worktree path -> @{sha; ahead} for every <repo>\.worktrees\card-<n> under the source root; unreadable = absent
   $h = @{}
-  foreach ($wt in @(Get-ChildItem 'C:\Users\thele\source\*\.worktrees' -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName "card-$Issue" } | Where-Object { Test-Path $_ })) {
+  foreach ($wt in @(Get-ChildItem (Join-Path $Paths.SourceRoot '*\.worktrees') -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName "card-$Issue" } | Where-Object { Test-Path $_ })) {
     $sha = ([string](Invoke-Timed 'git' @('-C',$wt,'rev-parse','HEAD') 30)).Trim(); if ($global:TimedExit -ne 0 -or -not $sha) { Write-BoardLog "Get-CardHeads: rev-parse failed in $wt (exit $global:TimedExit): $global:TimedErr"; continue }   # no sha = no baseline = no progress counted
     $ahead = ([string](Invoke-Timed 'git' @('-C',$wt,'rev-list','--count','HEAD','--not','main') 30)).Trim(); if ($global:TimedExit -ne 0 -or $ahead -notmatch '^\d+$') { Write-BoardLog "Get-CardHeads: rev-list failed in $wt (exit $global:TimedExit): $global:TimedErr"; $ahead = 0 }
     $h[$wt] = @{ sha = [string]$sha; ahead = [int]$ahead }
@@ -302,7 +303,7 @@ function Get-VerifyLines([string]$Body) {
   }
 }
 function Get-RequestStatus([string]$Id) {   # request.ps1 files: new, doing, done (state\requests); anything else is lost
-  $r = 'C:\Users\thele\source\_claude\state\requests'
+  $r = (Join-Path $Paths.LegacyState 'requests')
   if (Test-Path (Join-Path $r "done\$Id.json")) { return 'done' }
   if ((Test-Path (Join-Path $r "new\$Id.json")) -or (Test-Path (Join-Path $r "doing\$Id.json")) -or (Test-Path (Join-Path $r "orchestrator\$Id.json"))) { return 'pending' }
   'lost'

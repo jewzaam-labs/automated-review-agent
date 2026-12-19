@@ -3,7 +3,10 @@
 # usage: python -I pr-origin.py <pr-url> [<createdAt ISO>]   -> one JSON line {session, thread, name} (thread null when the session has none)
 import glob, json, os, re, sys
 from datetime import datetime
-H = r'C:\Users\thele'; R = r'C:\Users\thele\source\discord-router\state\router'; CACHE = r'C:\Users\thele\source\_claude\state\pr-origin.json'
+# Paths (same env names and defaults as tools/paths.ps1): AUTOREVIEW_SOURCE_ROOT (<home>\source), AUTOREVIEW_LEGACY_STATE (<source>\_claude\state), AUTOREVIEW_ROUTER_STATE (<source>\discord-router\state\router)
+H = os.path.expanduser('~'); SRC = os.environ.get('AUTOREVIEW_SOURCE_ROOT') or os.path.join(H, 'source')
+R = os.environ.get('AUTOREVIEW_ROUTER_STATE') or os.path.join(SRC, 'discord-router', 'state', 'router')
+CACHE = os.path.join(os.environ.get('AUTOREVIEW_LEGACY_STATE') or os.path.join(SRC, '_claude', 'state'), 'pr-origin.json')
 url = sys.argv[1]
 if not re.fullmatch(r'https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+', url): sys.exit('pr-origin: unexpected PR url')
 created = datetime.fromisoformat(sys.argv[2].replace('Z', '+00:00')).timestamp() if len(sys.argv) > 2 else 0

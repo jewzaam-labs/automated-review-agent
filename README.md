@@ -22,7 +22,21 @@ This is an **initial import** of the scripts that run today from `C:\Users\thele
 - Scripts resolve their root as the parent of `tools/` and keep state in `<root>\state\` (git-ignored). Run them from a checkout laid out like this repo.
 - `pr-review-notify.ps1` calls `discord/notify.js` and reads `discord/config.json` from the old tree; it should post through the hub instead.
 - `board-lib.ps1` carries work-board helpers (`Limit-Active`) from the old board system.
-- Paths such as `C:\Users\thele\source` and the reviewer account are hard-coded in places.
+- The reviewer account is hard-coded in places.
+
+## Paths
+
+Machine paths live in `tools/paths.ps1` (`$Paths`, `Get-ClaudeExe`); `tools/pr-origin.py` reads the same environment variables. Defaults resolve under the user profile.
+
+| Env override | Default |
+|---|---|
+| `AUTOREVIEW_SOURCE_ROOT` | `<USERPROFILE>\source` |
+| `AUTOREVIEW_LEGACY_STATE` | `<SourceRoot>\_claude\state` (old orchestrator: board, pr-review, requests, limit-until.txt) |
+| `AUTOREVIEW_ROUTER_STATE` | `<SourceRoot>\discord-router\state\router` |
+| `AUTOREVIEW_NODE_EXE` | `<ProgramFiles>\nodejs\node.exe` |
+| `AUTOREVIEW_CLAUDE_EXE` | `claude.exe` on PATH, else newest `%LOCALAPPDATA%\Microsoft\WinGet\Packages\Anthropic.ClaudeCode_*\claude.exe` |
+
+Plugin, marketplace and standards paths derive from the user profile and source root. `tests/lint.ps1` fails on a literal `Users\thele` in `tools/`.
 
 ## Quality gate
 

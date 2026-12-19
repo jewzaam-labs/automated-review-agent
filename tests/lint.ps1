@@ -20,5 +20,10 @@ foreach ($f in Get-ChildItem -Path (Join-Path $PSScriptRoot '..\tools') -Filter 
         if ($name -in $native -and -not (& $skip $cmd)) { $bad++; Write-Host "FAIL $($f.Name):$($cmd.Extent.StartLineNumber) unbounded native call '$name' (use Invoke-Timed / Invoke-TimedJson)" }
     }
 }
+#  3. literal machine path: every path comes from tools/paths.ps1 (or the same env names in pr-origin.py); plain text search, comment lines excluded
+foreach ($f in Get-ChildItem -Path (Join-Path $PSScriptRoot '..\tools') -Include *.ps1, *.py -Recurse) {
+    $n = 0
+    foreach ($line in Get-Content $f.FullName) { $n++; if ($line -notmatch '^\s*#' -and $line -match 'Users[\\/]thele') { $bad++; Write-Host "FAIL $($f.Name):$n literal machine path (use tools/paths.ps1)" } }
+}
 if ($bad) { Write-Host "$bad violation(s)"; exit 1 }
 Write-Host 'lint ok'

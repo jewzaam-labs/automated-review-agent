@@ -5,6 +5,7 @@ param([switch]$DryRun, [string]$Since = "", [string]$Only = "")
 $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot -Parent; $sf = Join-Path $root 'state\pr-review-notify.json'
 . (Join-Path $PSScriptRoot 'git-lib.ps1')
+. (Join-Path $PSScriptRoot 'paths.ps1')
 $script:hadFail = $false
 function Log-Notify([string]$m) { try { Add-Content (Join-Path $root 'state\pr-review-notify.log') ("{0} {1}" -f (Get-Date -Format s), $m) } catch { [Console]::Error.WriteLine("log write failed: $($_.Exception.Message): $m") } }   # the log itself is unwritable: stderr is all that is left
 # Model-/author-written text (check names, branch names, session ids) goes into posts only after this: no links, mentions, fences or markup, length-capped.
@@ -38,14 +39,14 @@ function Send-To([string]$text, [string]$target, [switch]$Ping) {
   if ($DryRun) { Write-Output "DRY -> $target : $text"; $script:SendOk = $true; return }
   $f = Join-Path $env:TEMP ("prn-{0}.json" -f [guid]::NewGuid().ToString('N'))
   try { @{ cwd = 'pr-review'; last_assistant_message = $text; target = $target; mention = [bool]$Ping } | ConvertTo-Json | Set-Content $f -Encoding utf8 -ErrorAction Stop } catch { $script:SendOk = $false; Log-Notify "notify payload write failed: $($_.Exception.Message)"; return }
-  $null = Invoke-Timed 'C:\Program Files\nodejs\node.exe' @((Join-Path $root 'discord\notify.js'), 'answer', $f) 60
+  $null = Invoke-Timed $Paths.NodeExe @((Join-Path $root 'discord\notify.js'), 'answer', $f) 60
   $script:SendOk = ($global:TimedExit -eq 0)   # notify.js exits non-zero when the post failed
   if (-not $script:SendOk) { Log-Notify "notify.js failed (exit $global:TimedExit) -> ${target}: $global:TimedErr" }
   Remove-Item $f -Force -ErrorAction SilentlyContinue   # best-effort temp cleanup
 }
 function Send-Inject([string]$text, [string]$thread) {
   if ($DryRun) { Write-Output "DRY inject -> $thread : $text"; $script:SendOk = $true; return }
-  $dir = 'C:\Users\thele\source\discord-router\state\router\inject'
+  $dir = (Join-Path $Paths.RouterState 'inject')
   $id = [guid]::NewGuid().ToString('N'); $tmp = Join-Path $dir "$id.tmp"
   try { New-Item -ItemType Directory -Force $dir -ErrorAction Stop | Out-Null; [IO.File]::WriteAllText($tmp, (@{ threadId = $thread; text = $text; from = 'pr-review' } | ConvertTo-Json), (New-Object Text.UTF8Encoding $false)); Move-Item $tmp (Join-Path $dir "$id.json") -ErrorAction Stop; $script:SendOk = $true } catch { $script:SendOk = $false; Log-Notify "inject write/move failed: $($_.Exception.Message)" }
 }
@@ -118,9 +119,9 @@ foreach ($pr in $prs) {
     # Still a draft with no reviewer after 3 hours: tell the authoring session AND the user (main channel), once per head commit. The user's note says it also went to the session.
     $ck3 = "health:$($pr.url)@$($h.headRefOid):draftnag3h"
     if ($draftNoReviewer -and -not $st.notified[$ck3] -and $idle -ge 180 -and ($o = Get-Origin $pr)) {
-      $known = $false; try { $known = [bool]((Get-Content 'C:\Users\thele\source\discord-router\state\router\sessions.json' -Raw -Encoding utf8 -ErrorAction Stop | ConvertFrom-Json).PSObject.Properties[[string]$o.thread]) } catch { Log-Notify "sessions.json unreadable, treating the origin thread as not live: $($_.Exception.Message)" }
+      $known = $false; try { $known = [bool]((Get-Content (Join-Path $Paths.RouterState 'sessions.json') -Raw -Encoding utf8 -ErrorAction Stop | ConvertFrom-Json).PSObject.Properties[[string]$o.thread]) } catch { Log-Notify "sessions.json unreadable, treating the origin thread as not live: $($_.Exception.Message)" }
       $link = "[$($m.Groups[2].Value)#$($m.Groups[3].Value)](<$($pr.url)>)"
-      if ($o.thread -and $known -and (Test-Path 'C:\Users\thele\source\discord-router\state\router\inject-ready')) {
+      if ($o.thread -and $known -and (Test-Path (Join-Path $Paths.RouterState 'inject-ready'))) {
         Send-Inject "$($pr.url) is STILL a draft with no reviewer requested, $([int]($idle / 60)) hours after its last update. Nobody reviews a draft. If your work on it is finished, mark it ready (gh pr ready <pr>) and request jewzaam's review (gh pr edit <pr> --add-reviewer jewzaam) now. If you are not finished, finish and do both. If you are abandoning it, say so here." $o.thread
         $to = "This reminder was ALSO sent to the session that opened it, in <#$($o.thread)>."
       } else { $to = "No live Discord thread for the session that opened it, so no agent was told." }
