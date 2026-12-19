@@ -141,6 +141,16 @@ Alerts (`PrometheusRule`, shipped with the Application): token expires in under 
 
 A Grafana dashboard ships as a ConfigMap in `setup-k3s`, following `docs/standards/dashboards.md` there (`grafana_dashboard: "1"`, a `grafana_folder` annotation): PRs by state, throughput and failures by step, queue wait, review duration, in-flight against `max_parallel`, rate limit, token expiry.
 
+## Logging
+
+Logs go to stdout as one JSON object per line (collected by the cluster's log pipeline). They are a second egress path for the same secrets the posting path protects, so they get the same rules:
+
+- **Fields on every line:** `ts`, `level`, `msg`, and where they apply `repo`, `pr`, `head_sha` (short), `attempt` (the per-attempt token) and `step`. A failure line carries `step` and `reason`, the same values as the failure metric.
+- **Levels:** `info` for state changes (candidate found, label changed, attempt started and finished, review posted); `warning` for recoverable problems (gateway unreachable, rate limited); `error` for a failed attempt; `debug` off by default.
+- **No raw tool output.** Output of the `openshell` CLI, `git`, `gh` and the sandbox's `recipe.log` is never logged verbatim. At most the last 15 lines are logged on a failure, truncated to a fixed length, and passed through the same secret scan as posted text (the GitHub token value, the Claude credential value, token-shaped strings such as `sk-ant-`, high-entropy strings above a length threshold); a hit replaces the line with `[redacted]`.
+- **Command lines are logged without arguments that carry credentials**, and the HTTP `extraheader` form of the token is never part of a logged command.
+- PR titles, bodies, branch names and finding text come from untrusted authors: they are logged only as quoted, length-capped values, never interpolated into a message format.
+
 ## Resources
 
 Per `docs/standards/kubernetes-resources.md` in `setup-k3s`: CPU **requests only, never a CPU limit**; memory requests and limits. That applies to the orchestrator pod and, where OpenShell allows setting it, to sandbox pods. Values come from the Phase 0 measurement of a real review. How per-sandbox resources are set through OpenShell is unverified.
@@ -149,7 +159,7 @@ Per `docs/standards/kubernetes-resources.md` in `setup-k3s`: CPU **requests only
 
 0. **Spike (viability gate).** One sandbox in `openshell-sandboxes` with a custom image runs `claude -p` against a trivial prompt with the OAuth token attached as a provider and an egress policy that allows only the Anthropic API. Pass: a completion comes back, a request to any other host is denied, and a scan of the sandbox filesystem and environment finds no GitHub token. Also measures cold start, CPU and memory per review. Everything below depends on this.
 1. **Image and recipe.** Sandbox image built in CI; `recipe.sh` (review, adjudicate, apply, copy out) ported from `tools/pr-autoreview-recipe.ps1` and the existing `jewzaam-review.sh`; run by hand on one real PR.
-2. **Orchestrator one-shot.** `orchestrator --pr <url>`: clone, upload, run detached, collect, validate, post. The runner mechanics above, ported.
+2. **Orchestrator one-shot.** `orchestrator --pr <url>`: clone, upload, run detached, collect, validate, post. The runner mechanics above, ported. Tests: a run with a known fake token in the clone environment and in the sandbox output never writes that value to the log (the log is scanned for it, for its base64 form, and for the `extraheader` string), and a seeded failing recipe logs at most the capped, scanned tail.
 3. **Loop and state.** Detect, decide, parallelism, labels, lease, reaper, the `error` rule, `/metrics`.
 4. **Deploy.** `setup-k3s` Application, SealedSecret for the token, NetworkPolicy, `ServiceMonitor`, `PrometheusRule`, dashboard, runbook (rotation, recovery).
 5. **Hub.** Chips read the labels (change in the hub repo).
