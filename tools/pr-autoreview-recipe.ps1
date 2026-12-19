@@ -57,7 +57,10 @@ $adjOk = Run-Claude 'step 2 (adjudicate)' $prompt (Join-Path $Out '02-adjudicate
 if (-not (Test-Path $adj)) { Write-Output "adjudication wrote no verdict file$(if (-not $adjOk) { " ($script:StepWhy)" })"; exit 1 }
 # 3. apply + verify, no model (a mismatch fails the recipe)
 $rr = if (Test-Path (Join-Path $Clone '.tmp-review\20-findings')) { $orch } else { '-' }
-$null = Invoke-Timed python @('-I', (Join-Path $PSScriptRoot 'pr-autoreview-apply.py'), $Clone, (Find-Findings).FullName, $base, $adj, $rr, (Join-Path $Out '03-apply.json')) 600
+# apply.py prints the EVIDENCE FAILED lines (a finding whose removal did not verify is kept and posted) and the removed / evidence-failed counts: keep them
+$applyOut = Invoke-Timed python @('-I', (Join-Path $PSScriptRoot 'pr-autoreview-apply.py'), $Clone, (Find-Findings).FullName, $base, $adj, $rr, (Join-Path $Out '03-apply.json')) 600
+$applyOut | Out-File (Join-Path $Out '03-apply.out') -Encoding utf8
+if ($applyOut) { Write-Output ('step 3 (apply/verify): ' + (($applyOut -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 1))) }
 if ($global:TimedExit -ne 0) { Write-Output "step 3 (apply/verify) failed (exit $global:TimedExit): $global:TimedErr"; exit 1 }
 # 3b. open finding threads from earlier reviews (-Prior): tie new findings to them so they are not posted again (the host filters; no model decides who posts)
 if ($Prior -and (Test-Path $Prior)) {
