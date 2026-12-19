@@ -86,7 +86,22 @@ $lab = @{}   # PRs opted in with the GitHub label `automated-review` (set in the
 if (-not $Pr) { foreach ($o in $cfg.owners) { foreach ($u in @(Find-Prs @("--label","automated-review","--owner",$o,"--state","open","--draft=false","--archived=false","--limit","100"))) { $lab[$u] = $true; $urls += $u } } }
 $old = @{}; $of = Join-Path $root 'state\pr-review.json'
 if (Test-Path $of) { try { (Get-Content $of -Raw -Encoding utf8 | ConvertFrom-Json).reviewed.PSObject.Properties | ForEach-Object { $old[$_.Name] = $true } } catch { Log "pr-review.json unreadable, older watcher's heads not skipped: $($_.Exception.Message)" } }   # the older own-PR watcher already covered this head
-$srt = { if ($_ -match 'github\.com/([^/]+/[^/]+)/pull/(\d+)') { $Matches[1].ToLower() } else { $_ } }, { if ($_ -match '/pull/(\d+)') { [int]$Matches[1] } else { 0 } }
+# Order (user, 2026-12-19): per repo; a GitHub stack stays together, bottom first, by its position IN the stack (PR numbers say nothing about stack order); PRs outside a stack by number.
+$stk = @{}
+foreach ($rp in @($urls | ForEach-Object { if ($_ -match 'github\.com/([^/]+/[^/]+)/pull/') { $Matches[1].ToLower() } } | Sort-Object -Unique)) {
+  $o, $nm = $rp -split '/'
+  $g = Invoke-Timed gh @("api","graphql","-f",'query=query($o:String!,$n:String!){repository(owner:$o,name:$n){pullRequests(states:OPEN,first:100){nodes{number stackEntry{position stack{entries(first:50){nodes{pullRequest{number}}}}}}}}}',"-f","o=$o","-f","n=$nm") 60
+  if ($global:TimedExit -ne 0) { Log "stack order unavailable for $rp (exit $global:TimedExit): number order"; continue }
+  try {
+    foreach ($p in @(($g | ConvertFrom-Json).data.repository.pullRequests.nodes)) {
+      if (-not $p.stackEntry) { continue }
+      $nums = @($p.stackEntry.stack.entries.nodes | ForEach-Object { [int]$_.pullRequest.number })
+      $stk["$rp#$($p.number)"] = @{ grp = [int]($nums | Measure-Object -Minimum).Minimum; pos = [int]$p.stackEntry.position }
+    }
+  } catch { Log "stack order unreadable for $($rp): $($_.Exception.Message)" }
+}
+function Get-Stk([string]$u, [string]$k) { if ($u -match 'github\.com/([^/]+/[^/]+)/pull/(\d+)') { $e = $stk["$($Matches[1].ToLower())#$($Matches[2])"]; if ($e) { return $e[$k] }; if ($k -eq 'grp') { return [int]$Matches[2] } }; 0 }
+$srt = { if ($_ -match 'github\.com/([^/]+/[^/]+)/pull/') { $Matches[1].ToLower() } else { $_ } }, { Get-Stk $_ 'grp' }, { Get-Stk $_ 'pos' }, { if ($_ -match '/pull/(\d+)') { [int]$Matches[1] } else { 0 } }
 $labRepo = @{}
 $hasWf = @{}   # per tick: repo -> has an active `automated-review` workflow
 # Label every candidate first (user, 2026-12-16): the review loop below is serial and one review takes ~15 min, so a PR late in the order
