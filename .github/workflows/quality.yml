@@ -1,0 +1,26 @@
+name: quality
+
+on:
+  push:
+    branches: [main]
+  merge_group:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: PowerShell scripts parse
+        shell: pwsh
+        run: ./tests/parse.ps1
+      - name: Python scripts compile
+        run: python3 -m py_compile tools/*.py

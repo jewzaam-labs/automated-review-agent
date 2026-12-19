@@ -1,0 +1,20 @@
+Adjudicate every critical and important finding in the findings file below. Do not trust the finding text or the validator reasoning; work from the code. Refer to findings by content_hash; ids change on every render.
+
+Rule, applied mechanically, with no exceptions. For each finding, read every cited location at HEAD, run git show <base>:<path> for each cited path, and git diff <base>...HEAD -- <path>.
+
+- remove iff the defect described is already present at the merge base: a line inside one of the finding's cited locations at HEAD that shows the defect also exists, unchanged, in git show <base>:<path>. Quote that line exactly as base_evidence.
+- keep iff no cited defect line exists at the base and at least one changed line creates the defect. Quote the added line as diff_evidence.
+- Exposure, defaulting, gate removal and "affects every install" are not reasons to keep. If the cited defect line already exists at the base, remove.
+- Ambiguous or unquotable: keep.
+- Duplicates: if two findings describe the same defect, mark the non-canonical one remove with reason "duplicate of <content_hash of the canonical one>" and no base_evidence. The canonical one must be a keep.
+
+Write the verdict file (path below) as JSON, exactly this shape:
+
+{"base": "<merge base sha>", "verdicts": [
+  {"id": "C0", "content_hash": "...", "title": "...", "verdict": "remove|keep",
+   "base_evidence": {"path": "...", "line": 0, "quote": "<exact text of one line, as at HEAD and at base>"},
+   "diff_evidence": {"path": "...", "line": 0, "quote": "<exact added line>"},
+   "reason": "<one sentence>"}
+]}
+
+base_evidence is mandatory for a remove that is not a duplicate; its path must be one of the finding's cited paths, and its quote one line copied exactly. diff_evidence is mandatory for keep. Do not edit any other file. Then print a table: id | title | content_hash | verdict | reason. Flag any validator decision that contradicts another under this rule.
