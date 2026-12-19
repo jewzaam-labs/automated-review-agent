@@ -4,6 +4,8 @@ The machine that automatically reviews pull requests for the owner: finds PRs th
 
 This is an **initial import** of the scripts that run today from `C:\Users\thele\source\_claude\tools` (repo `thelenorith/claude-orchestrator`). Nothing runs from this repo yet. The scheduled tasks `PrAutoReview`, `PrReviewNotify` and `PrSnapshot` still point at the old location; cutover is a separate change.
 
+Next: a Python orchestrator on k3s in OpenShell sandboxes, state as `automated-review/<state>` labels: see [docs/design-k3s-orchestrator.md](docs/design-k3s-orchestrator.md).
+
 ## Contents (`tools/`)
 
 | File | Role |
