@@ -86,14 +86,19 @@ The review at the head commit is the source of truth (that is what the merge gat
 ### Sandbox and trust boundary
 
 - The orchestrator holds the only GitHub credential. It clones the PR head itself into an `emptyDir` and uploads the tree to the sandbox. The PR is untrusted: the orchestrator never executes anything from it, strips the PR's agent configuration before upload (the behaviour of `Clear-UntrustedAgentConfig`), and refuses to start the review if that fails.
+- **No credential in the uploaded tree.** The clone passes the token per command (`git -c http.extraheader=...` from an in-memory value, or a `GIT_ASKPASS` helper), never in the remote URL and never written to `.git/config`. The upload includes `.git` (the review needs history and the merge base) only after the orchestrator has checked that no config file under it contains the token or an `extraheader`/`url` entry with credentials, and set `remote.origin.url` to the credential-free URL; the review does not start if the check fails. The pass criteria of Phases 0 and 1 include a scan of the uploaded tree for the token value.
 - The sandbox has no GitHub credential and a network policy that allows only the Anthropic API (OpenShell's policy is default-deny; sandbox policies are YAML, [policy schema](https://docs.nvidia.com/openshell/latest/how-it-works/policies/schema.md)).
 - The recipe runs `/jewzaam-reviews:review`, the adjudication session and the apply step inside the sandbox and writes `Findings-review*.json` and `03-apply.json` to an output directory. Only that directory comes back.
+- **The sandbox's output is untrusted input to the privileged side.** It is extracted into a fresh empty directory with `tarfile` filter `data` (no absolute paths, `..`, links leaving the tree, or device files) after the declared member sizes are summed and checked against the cap; symlinks are refused outright; only the expected filenames are read, and everything else is deleted unread; each file is size-capped and parsed as JSON against the expected shape before any field is used. No path, URL or command taken from the output is ever followed.
 - Anything posted publicly is built from the structured findings and sanitised by `sanitize` in `pr-autoreview-threads.py`.
 - Sandbox image: Claude Code (version pinned), Python, git, the `jewzaam-reviews` plugin (version pinned), the recipe. Built and pushed to GHCR by CI in this repo; referenced by digest.
 
 ### Claude credential
 
-OpenShell attaches a *provider* to a sandbox: the credential lives in the gateway, the sandbox receives a placeholder, and the proxy swaps the real value in when the request leaves for an allowed host ([providers](https://docs.nvidia.com/openshell/latest/how-it-works/providers/overview.md)). The documented, example path is an API key. **Whether a subscription OAuth token (`CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`) works through that mechanism is unverified**; Phase 0 tests it. Fallbacks if it does not: inject the token into the sandbox environment as a gateway secret (the sandbox then sees it, which is acceptable only because egress is limited to the Anthropic API), or an API key.
+OpenShell attaches a *provider* to a sandbox: the credential lives in the gateway, the sandbox receives a placeholder, and the proxy swaps the real value in when the request leaves for an allowed host ([providers](https://docs.nvidia.com/openshell/latest/how-it-works/providers/overview.md)). The documented, example path is an API key. **Whether a subscription OAuth token (`CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`) works through that mechanism is unverified**; Phase 0 tests it. Fallbacks, in order, if it does not:
+
+1. An API key attached as a provider (the documented path; the sandbox still only sees a placeholder).
+2. The OAuth token in the sandbox environment. This is the weakest option: the sandbox reads attacker-controlled PR content with an account-level credential in reach, and egress limits alone do not cover the review text that is posted publicly. It is used only with the owner's explicit sign-off and only together with a secret scan of everything the orchestrator posts (the exact token value and token-shaped strings such as `sk-ant-`, the GitHub token value, high-entropy strings above a length threshold), failing the review instead of posting when the scan hits; and the token is present only for the recipe's process, not the sandbox image or its files.
 
 ### GitHub token
 
@@ -142,7 +147,7 @@ Per `docs/standards/kubernetes-resources.md` in `setup-k3s`: CPU **requests only
 
 ## Phases
 
-0. **Spike (viability gate).** One sandbox in `openshell-sandboxes` with a custom image runs `claude -p` against a trivial prompt with the OAuth token attached as a provider and an egress policy that allows only the Anthropic API. Pass: a completion comes back and a request to any other host is denied. Also measures cold start, CPU and memory per review. Everything below depends on this.
+0. **Spike (viability gate).** One sandbox in `openshell-sandboxes` with a custom image runs `claude -p` against a trivial prompt with the OAuth token attached as a provider and an egress policy that allows only the Anthropic API. Pass: a completion comes back, a request to any other host is denied, and a scan of the sandbox filesystem and environment finds no GitHub token. Also measures cold start, CPU and memory per review. Everything below depends on this.
 1. **Image and recipe.** Sandbox image built in CI; `recipe.sh` (review, adjudicate, apply, copy out) ported from `tools/pr-autoreview-recipe.ps1` and the existing `jewzaam-review.sh`; run by hand on one real PR.
 2. **Orchestrator one-shot.** `orchestrator --pr <url>`: clone, upload, run detached, collect, validate, post. The runner mechanics above, ported.
 3. **Loop and state.** Detect, decide, parallelism, labels, lease, reaper, the `error` rule, `/metrics`.
