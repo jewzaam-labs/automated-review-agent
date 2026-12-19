@@ -2,7 +2,7 @@
 
 # Review orchestrator on k3s (design)
 
-Status: proposed 2026-12-19. Nothing here is built. The PowerShell tools in `tools/` still run only from the old location; cutover stays on hold until the owner says (see "Not in scope").
+Status: proposed 2026-12-19, revised after review. Nothing here is built. The PowerShell tools in `tools/` still run only from the old location; cutover stays on hold until the owner says (see "Not in scope").
 
 ## Goal
 
@@ -14,27 +14,41 @@ Pull request reviews run on the k3s cluster instead of one laptop: many reviews 
 - Review sandboxes authenticate to Claude with a **subscription OAuth token** (not an API key).
 - Review state lives on GitHub as labels `automated-review/<state>`, not on the orchestrator's disk.
 - Sandboxes run in OpenShell's `openshell-sandboxes` workspace (gateway, Agent Sandbox controller and workspace are already deployed and smoke-tested, [setup-k3s#164](https://github.com/jewzaam-labs/setup-k3s/pull/164)).
+- The orchestrator is observable from day one: a `/metrics` endpoint scraped by the cluster's Prometheus, alerts, and a shipped Grafana dashboard.
 
 ## What exists, and what this takes from it
 
 | Source | Use |
 |---|---|
-| `tools/*.ps1` here | Not reused as code: they depend on a Windows laptop (scheduled tasks, `claude.exe`, git worktrees, the Discord router, `board-lib.ps1`). Reused as a specification of behaviour: candidate selection, per-PR lock, backoff 15 m / 1 h / 4 h / 24 h, stack-aware ordering, review posted only when GitHub shows it at the head commit. |
+| `jewzaam/openshell-sandbox` `scripts/pr-autoreview.py` | **The base.** It has run 24/7 for two weeks and works well. Its mechanics are ported, not redesigned: see "Runner mechanics taken from `pr-autoreview.py`". |
+| `tools/*.ps1` here | Not reused as code: they depend on a Windows laptop (scheduled tasks, `claude.exe`, git worktrees, the Discord router, `board-lib.ps1`). Reused as a specification of behaviour: candidate selection, per-PR lock, stack-aware ordering, review posted only when GitHub shows it at the head commit. |
 | `tools/pr-autoreview-apply.py`, `pr-autoreview-threads.py`, `pr-origin.py`, `pr-autoreview-adjudicate.txt`, `pr-autoreview-match.txt` | Reused as is (already Python and text): evidence-checked adjudication, thread matching, `sanitize` for anything posted publicly. |
 | `.github/workflows/automated-review.yml` | Unchanged: the merge gate keys on the review at the head commit and unresolved finding threads, not on labels. |
-| `jewzaam/openshell-sandbox` `scripts/pr-autoreview.py` + `docs/pr-autoreview.md` | Prior art for the same split (recipe in a sandbox with no GitHub credentials, post on the host) and for per-head state and crash recovery. Not reused as code: it drives a local Podman gateway through `sandbox.sh`, and its own doc says it was never run against real `gh` or `openshell`. |
 | `jewzaam-reviews` plugin (`review`, `post-review.py`) | The review itself and the post step, unchanged, pinned by version in the sandbox image and in the orchestrator image. |
 
-Decision: a **new, small Python orchestrator** in this repo, built from the pieces above. A port of the PowerShell would carry the laptop assumptions along; adapting `pr-autoreview.py` would carry the `sandbox.sh` assumptions.
+Decision: the orchestrator is the `pr-autoreview.py` runner **moved onto the cluster**, in this repo, with three changes: the gateway is the in-cluster OpenShell gateway, state moves from per-head lock files to GitHub labels, and it gains metrics. A port of the PowerShell would carry the laptop assumptions along.
+
+### Runner mechanics taken from `pr-autoreview.py`
+
+These are solved there and are not redesigned here:
+
+- **Everything goes through the `openshell` CLI** (`sandbox exec`, `sandbox upload`, `sandbox delete`), selected with `OPENSHELL_GATEWAY`, each call bounded by a timeout with the process tree killed on expiry. The orchestrator image therefore carries the CLI, at a version the gateway accepts (0.1.9 or newer; the gateway is 0.1.13). The OpenShell Python SDK is not used.
+- **Recipe delivery by upload**, as a directory merged into the sandbox (`sandbox exec` rejects any argument over 32768 bytes).
+- **The recipe runs detached** (`setsid`) with a per-attempt token, `pid`, `rc` and `recipe.log` files, polled with a status script (`done <rc>` / `running` / `dead` / `absent`). Stopping or restarting the orchestrator does not stop a review; the next start reattaches to it.
+- **Outputs come back as a size-capped tar** streamed through `exec` (`tar | head -c CAP | base64`), extracted with `tarfile` filter `data` after checking the declared sizes. The contents are untrusted data.
+- **Per-attempt slots** bound parallelism; a deadline stops a hung attempt by stopping the sandbox.
+- **A review counts as done only when GitHub shows it** at the head commit, not when the post command exits 0. `claude -p` exits 0 even when the review inside failed, so the recipe proves success by its output files.
+
+What changes: `sandbox.sh --ensure` (which builds a Podman sandbox and clones over SSH) is replaced by the orchestrator cloning the PR head itself and uploading it, the lock directory per head is replaced by labels, and the retry backoff is dropped (below).
 
 ## Architecture
 
 ```text
 GitHub  <-- PAT -->  orchestrator (Deployment, namespace automated-review)
                         |  detect -> label -> clone PR head (read-only, untrusted)
-                        |  create sandbox (OpenShell Python SDK, in-cluster gateway)
-                        |  upload checkout + recipe, run, download out/
-                        |  validate findings, post review, label result
+                        |  create sandbox, upload checkout + recipe, run detached
+                        |  poll, collect size-capped outputs, validate findings
+                        |  post review, label result      /metrics --> Prometheus
                         v
                 OpenShell gateway --> sandbox pod (workspace openshell-sandboxes)
                                        claude + jewzaam-reviews, no GitHub token,
@@ -43,17 +57,17 @@ GitHub  <-- PAT -->  orchestrator (Deployment, namespace automated-review)
 
 ### Orchestrator
 
-One Python process, one replica, a loop (poll interval, default 5 minutes; webhooks later). No local database: everything it needs is on GitHub or in the cluster.
+One Python process, one replica, a loop (poll interval, default 5 minutes; webhooks later). No local database: everything it needs is on GitHub or in the cluster (the sandbox's own `token`/`rc` files carry the state of a running attempt).
 
 1. **Detect**: open, non-draft PRs in the allowlisted owners where the reviewer's review is requested, or the bot account authored the PR, or dependabot authored it, or the PR carries the `automated-review` label; minus PRs labelled `review-dismissed`. Same candidate rules as `tools/pr-autoreview.ps1`.
-2. **Decide**: a head commit is done when the reviewer account has an automated review (marker in the body) at that `commit_id` (the existing `Test-Reviewed` rule). Everything else is due. Order due PRs bottom-first within a stack, then never-attempted before retries, as in commit `c77f34d`.
-3. **Run** at most `max_parallel` reviews, each in its own sandbox (below).
+2. **Decide**: a head commit is done when the reviewer account has an automated review (marker in the body) at that `commit_id`. Everything else is due, except heads in the `error` state (below). Order due PRs bottom-first within a stack.
+3. **Run** at most `max_parallel` reviews, each in its own sandbox.
 4. **Post and label** from the orchestrator only, using the GitHub token.
-5. **Reap**: delete the sandbox after a review ends; delete sandboxes for PRs that closed or moved on; clear stale `reviewing` labels (see lease).
+5. **Reap**: delete the sandbox when a review ends; delete sandboxes for PRs that closed or moved on; clear stale `reviewing` labels (lease, below).
 
 ### State on GitHub
 
-The review at the head commit is the source of truth (that is what the merge gate reads). Labels are a projection of it, plus commit-status data for exactness:
+The review at the head commit is the source of truth (that is what the merge gate reads). Labels are a projection of it:
 
 | Label | Meaning |
 |---|---|
@@ -61,17 +75,19 @@ The review at the head commit is the source of truth (that is what the merge gat
 | `automated-review/reviewing` | A sandbox is running a review of the current head |
 | `automated-review/ready` | Reviewed at the current head, no unresolved findings |
 | `automated-review/findings` | Reviewed at the current head, findings need work |
+| `automated-review/error` | The review of the current head failed; needs a person or a new push |
 
 - Exactly one state label per PR; the orchestrator swaps them. The existing opt-in label `automated-review` and the `review-dismissed` label keep their meaning.
-- **A label is per PR, a review is per head commit.** On a new push the head no longer matches the reviewed commit, so the next tick sets `pending` regardless of the old label; a stale `ready` is never trusted.
-- **Lease for `reviewing`**: the orchestrator also sets commit status `automated-review/running` on the head (existing behaviour the hub already reads: pending at start, success or error at the end). A `reviewing` label whose status is older than 2 hours, or whose head moved, is reaped back to `pending`.
-- The hub's PR chips (Pending, Reviewing, Ready) map one to one onto these labels; Editing stays "draft or changes requested".
+- **A label is per PR, a review is per head commit.** On a new push the head no longer matches the reviewed commit, so the next tick sets `pending` regardless of the old label; a stale `ready` or `error` is never trusted.
+- **Lease for `reviewing`**: there is no separate status. The time a PR entered `reviewing` is the `created_at` of its `labeled` event in the issue events API (`GET /repos/{owner}/{repo}/issues/{n}/events`). A `reviewing` label older than the review deadline, or whose head moved, is reaped: the sandbox is deleted and the PR goes to `pending` (or `error`, below).
+- **Failure and retry.** There is no timed backoff. A review that fails (recipe exit non-zero, missing or unusable outputs, post that does not show up on GitHub, deadline exceeded) puts the PR in `error` with `error` counted in the metrics below. The orchestrator does not retry that head. It is retried when the author pushes, or when a person removes the `error` label (the next tick sets `pending`). A failure that is the platform's fault (gateway down, no capacity) is retried on the next tick without entering `error`: the orchestrator checks gateway reachability before it starts an attempt and does not start one it cannot run. The reason for an `error` is in the orchestrator log and the `reason` label on the failure metric; it is not posted to the PR.
+- The hub's PR chips (Pending, Reviewing, Ready) map onto these labels; `findings` and `error` surface as needing work. The change in the hub repo is Phase 5.
 
 ### Sandbox and trust boundary
 
 - The orchestrator holds the only GitHub credential. It clones the PR head itself into an `emptyDir` and uploads the tree to the sandbox. The PR is untrusted: the orchestrator never executes anything from it, strips the PR's agent configuration before upload (the behaviour of `Clear-UntrustedAgentConfig`), and refuses to start the review if that fails.
 - The sandbox has no GitHub credential and a network policy that allows only the Anthropic API (OpenShell's policy is default-deny; sandbox policies are YAML, [policy schema](https://docs.nvidia.com/openshell/latest/how-it-works/policies/schema.md)).
-- The recipe runs `/jewzaam-reviews:review`, the adjudication session and the apply step inside the sandbox and writes `Findings-review*.json` and `03-apply.json` to an output directory. Only that directory comes back. Everything else about the sandbox is discarded.
+- The recipe runs `/jewzaam-reviews:review`, the adjudication session and the apply step inside the sandbox and writes `Findings-review*.json` and `03-apply.json` to an output directory. Only that directory comes back.
 - Anything posted publicly is built from the structured findings and sanitised by `sanitize` in `pr-autoreview-threads.py`.
 - Sandbox image: Claude Code (version pinned), Python, git, the `jewzaam-reviews` plugin (version pinned), the recipe. Built and pushed to GHCR by CI in this repo; referenced by digest.
 
@@ -87,32 +103,59 @@ One fine-grained personal access token, owned by the bot account, restricted to 
 |---|---|
 | Contents: read | clone the PR head |
 | Pull requests: read and write | read reviews and threads, post the review, reply, resolve threads the bot opened |
-| Issues: write | labels |
-| Commit statuses: write | `automated-review/running` |
+| Issues: write | labels and label events |
 
-It expires and must be rotated; the runbook records the date and the procedure, and the orchestrator logs a warning before expiry when GitHub returns the token's expiry in its response headers (unverified). A GitHub App would remove rotation and is the later upgrade.
+It expires and must be rotated. Expiry is a metric with an alert (below), not a log line.
 
 ### Orchestrator identity at the gateway
 
 The gateway currently accepts one generated mTLS client certificate (`openshell-client-tls`, in the `openshell` namespace). Handing that Secret to a pod in another namespace shares the gateway's own client key. Preferred: the orchestrator gets its own certificate (an `OU=operator` certificate with `mtls_auth.operator_enabled`, [authentication](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/authentication.md#mtls-operators), issued by cert-manager). Open item; not verified against chart 0.1.13.
 
+## Observability
+
+The orchestrator serves `/metrics` (Prometheus text format) on its own port, scraped through a `ServiceMonitor`. Behaviour must be visible without reading logs.
+
+| Metric | Type | Labels |
+|---|---|---|
+| `autoreview_prs` | gauge | `state` (pending, reviewing, ready, findings, error), `repo` |
+| `autoreview_reviews_total` | counter | `repo`, `result` (posted, failed, cancelled) |
+| `autoreview_review_failures_total` | counter | `repo`, `step` (clone, strip, create, upload, run, collect, validate, post, deadline), `reason` |
+| `autoreview_review_duration_seconds` | histogram | `repo`, `step` |
+| `autoreview_reviews_in_flight` | gauge | |
+| `autoreview_queue_wait_seconds` | histogram | time from `pending` to `reviewing` |
+| `autoreview_findings_total` | counter | `repo`, `severity` |
+| `autoreview_sandbox_create_seconds` | histogram | |
+| `autoreview_last_poll_success_timestamp_seconds` | gauge | |
+| `autoreview_gateway_up` | gauge | |
+| `autoreview_github_rate_limit_remaining` | gauge | `resource` |
+| `autoreview_github_token_expiry_timestamp_seconds` | gauge | |
+
+The token expiry gauge comes from the `github-authentication-token-expiration` response header when GitHub returns it (unverified), and otherwise from an expiry date kept next to the SealedSecret in the Application's config. Either way the metric exists.
+
+Alerts (`PrometheusRule`, shipped with the Application): token expires in under 14 days (warning) and under 3 days (critical); no successful poll for 15 minutes; gateway unreachable for 10 minutes; any PR in `error` for over an hour; a review in flight longer than the deadline; failure rate above a threshold.
+
+A Grafana dashboard ships as a ConfigMap in `setup-k3s`, following `docs/standards/dashboards.md` there (`grafana_dashboard: "1"`, a `grafana_folder` annotation): PRs by state, throughput and failures by step, queue wait, review duration, in-flight against `max_parallel`, rate limit, token expiry.
+
+## Resources
+
+Per `docs/standards/kubernetes-resources.md` in `setup-k3s`: CPU **requests only, never a CPU limit**; memory requests and limits. That applies to the orchestrator pod and, where OpenShell allows setting it, to sandbox pods. Values come from the Phase 0 measurement of a real review. How per-sandbox resources are set through OpenShell is unverified.
+
 ## Phases
 
-0. **Spike (viability gate).** One sandbox in `openshell-sandboxes` with a custom image runs `claude -p` against a trivial prompt with the OAuth token attached as a provider and an egress policy that allows only the Anthropic API. Pass: a completion comes back and a request to any other host is denied. Also measures cold start and memory per review. Everything below depends on this.
-1. **Image and recipe.** Sandbox image built in CI; `recipe.sh` (review, adjudicate, apply, copy out) ported from `tools/pr-autoreview-recipe.ps1`; run by hand on one real PR.
-2. **Orchestrator one-shot.** `orchestrator --pr <url>`: clone, upload, run, download, validate, post. Reuses the Python helpers.
-3. **Loop and state.** Detect, decide, parallelism, backoff, labels, lease, reaper.
-4. **Deploy.** `setup-k3s` Application, SealedSecret for the token, NetworkPolicy, runbook (rotation, recovery).
+0. **Spike (viability gate).** One sandbox in `openshell-sandboxes` with a custom image runs `claude -p` against a trivial prompt with the OAuth token attached as a provider and an egress policy that allows only the Anthropic API. Pass: a completion comes back and a request to any other host is denied. Also measures cold start, CPU and memory per review. Everything below depends on this.
+1. **Image and recipe.** Sandbox image built in CI; `recipe.sh` (review, adjudicate, apply, copy out) ported from `tools/pr-autoreview-recipe.ps1` and the existing `jewzaam-review.sh`; run by hand on one real PR.
+2. **Orchestrator one-shot.** `orchestrator --pr <url>`: clone, upload, run detached, collect, validate, post. The runner mechanics above, ported.
+3. **Loop and state.** Detect, decide, parallelism, labels, lease, reaper, the `error` rule, `/metrics`.
+4. **Deploy.** `setup-k3s` Application, SealedSecret for the token, NetworkPolicy, `ServiceMonitor`, `PrometheusRule`, dashboard, runbook (rotation, recovery).
 5. **Hub.** Chips read the labels (change in the hub repo).
 
 ## Open items (not verified)
 
 - OAuth token through the provider proxy (Phase 0).
-- Upload and download of directories through the OpenShell Python SDK. The CLI documents `openshell sandbox upload`; the SDK surface is unchecked.
-- A custom workload image on the Kubernetes driver (the chart has `sandbox.image`); per-sandbox network policy from the SDK.
+- A custom workload image on the Kubernetes driver (the chart has `sandbox.image`); per-sandbox network policy and resources.
 - Gateway identity for the orchestrator (above).
 - Sandbox pod shape under Pod Security (the `openshell-sandboxes` namespace is warn and audit only until the first runs show what the pod needs).
-- Limits: CPU and memory a review needs, and the cluster's headroom for `max_parallel`.
+- The `github-authentication-token-expiration` header on fine-grained tokens.
 
 ## Not in scope
 
