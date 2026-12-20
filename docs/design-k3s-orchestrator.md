@@ -80,7 +80,7 @@ The review at the head commit is the source of truth (that is what the merge gat
 - Exactly one state label per PR; the orchestrator swaps them. The existing opt-in label `automated-review` and the `review-dismissed` label keep their meaning.
 - **A label is per PR, a review is per head commit.** On a new push the head no longer matches the reviewed commit, so the next tick sets `pending` regardless of the old label; a stale `ready` or `error` is never trusted.
 - **Lease for `reviewing`**: there is no separate status. The time a PR entered `reviewing` is the `created_at` of its `labeled` event in the issue events API (`GET /repos/{owner}/{repo}/issues/{n}/events`). A `reviewing` label older than the review deadline, or whose head moved, is reaped: the sandbox is deleted and the PR goes to `pending` (or `error`, below).
-- **Failure and retry.** There is no timed backoff. A review that fails (recipe exit non-zero, missing or unusable outputs, post that does not show up on GitHub, deadline exceeded) puts the PR in `error` with `error` counted in the metrics below. The orchestrator does not retry that head. It is retried when the author pushes, or when a person removes the `error` label (the next tick sets `pending`). A failure that is the platform's fault (gateway down, no capacity) is retried on the next tick without entering `error`: the orchestrator checks gateway reachability before it starts an attempt and does not start one it cannot run. The reason for an `error` is in the orchestrator log and the `reason` label on the failure metric; it is not posted to the PR.
+- **Failure and retry.** There is no timed backoff. A review that fails (recipe exit non-zero, missing or unusable outputs, post that does not show up on GitHub, deadline exceeded) puts the PR in `error` with `error` counted in the metrics below. The orchestrator does not retry that head. It is retried when the author pushes, or when a person removes the `error` label (the next tick sets `pending`). A failure that is the platform's fault (gateway down, no capacity) is retried on the next tick without entering `error`: the orchestrator checks gateway reachability before it starts an attempt and does not start one it cannot run. The reason for an `error` is in the orchestrator log and, as one value of a closed set, the `reason` label on the failure metric; it is not posted to the PR.
 - The hub's PR chips (Pending, Reviewing, Ready) map onto these labels; `findings` and `error` surface as needing work. The change in the hub repo is Phase 5.
 
 ### Sandbox and trust boundary
@@ -124,7 +124,7 @@ The orchestrator serves `/metrics` (Prometheus text format) on its own port, scr
 |---|---|---|
 | `autoreview_prs` | gauge | `state` (pending, reviewing, ready, findings, error), `repo` |
 | `autoreview_reviews_total` | counter | `repo`, `result` (posted, failed, cancelled) |
-| `autoreview_review_failures_total` | counter | `repo`, `step` (clone, strip, create, upload, run, collect, validate, post, deadline), `reason` |
+| `autoreview_review_failures_total` | counter | `repo`, `step` (clone, strip, create, upload, run, collect, validate, post, deadline), `reason` (closed set below) |
 | `autoreview_review_duration_seconds` | histogram | `repo`, `step` |
 | `autoreview_reviews_in_flight` | gauge | |
 | `autoreview_queue_wait_seconds` | histogram | time from `pending` to `reviewing` |
@@ -134,6 +134,12 @@ The orchestrator serves `/metrics` (Prometheus text format) on its own port, scr
 | `autoreview_gateway_up` | gauge | |
 | `autoreview_github_rate_limit_remaining` | gauge | `resource` |
 | `autoreview_github_token_expiry_timestamp_seconds` | gauge | |
+
+**Label cardinality is bounded.** Every label value is from a closed set; each distinct value is a separate time series. `repo` is the allowlist (a fixed, small set); `state`, `result`, `severity`, `step` and `resource` are fixed enums; `reason` is one of exactly these values, chosen by the code that raised the failure:
+
+`clone_failed`, `agent_config_strip_failed`, `credential_in_tree`, `sandbox_create_failed`, `upload_failed`, `recipe_nonzero_exit`, `recipe_process_dead`, `deadline_exceeded`, `outputs_missing`, `outputs_invalid`, `outputs_over_cap`, `secret_scan_hit`, `post_not_visible`, `gateway_unreachable`, `github_api_error`, `other`.
+
+Anything else (error text, exception messages, PR numbers, branch names, SHAs, attempt tokens) is never a label value; it goes in the log line only (see Logging). An unrecognised failure is counted as `other` and logged in full detail, and a recurring `other` is the signal to add a reason to the set. A test in Phase 3 fails if a failure path emits a label value outside the set.
 
 The token expiry gauge comes from the `github-authentication-token-expiration` response header when GitHub returns it (unverified), and otherwise from an expiry date kept next to the SealedSecret in the Application's config. Either way the metric exists.
 
@@ -160,7 +166,7 @@ Per `docs/standards/kubernetes-resources.md` in `setup-k3s`: CPU **requests only
 0. **Spike (viability gate).** One sandbox in `openshell-sandboxes` with a custom image runs `claude -p` against a trivial prompt with the OAuth token attached as a provider and an egress policy that allows only the Anthropic API. Pass: a completion comes back, a request to any other host is denied, and a scan of the sandbox filesystem and environment finds no GitHub token. Also measures cold start, CPU and memory per review. Everything below depends on this.
 1. **Image and recipe.** Sandbox image built in CI; `recipe.sh` (review, adjudicate, apply, copy out) ported from `tools/pr-autoreview-recipe.ps1` and the existing `jewzaam-review.sh`; run by hand on one real PR.
 2. **Orchestrator one-shot.** `orchestrator --pr <url>`: clone, upload, run detached, collect, validate, post. The runner mechanics above, ported. Tests: a run with a known fake token in the clone environment and in the sandbox output never writes that value to the log (the log is scanned for it, for its base64 form, and for the `extraheader` string), and a seeded failing recipe logs at most the capped, scanned tail.
-3. **Loop and state.** Detect, decide, parallelism, labels, lease, reaper, the `error` rule, `/metrics`.
+3. **Loop and state.** Detect, decide, parallelism, labels, lease, reaper, the `error` rule, `/metrics` (with the closed label sets and the test that enforces them).
 4. **Deploy.** `setup-k3s` Application, SealedSecret for the token, NetworkPolicy, `ServiceMonitor`, `PrometheusRule`, dashboard, runbook (rotation, recovery).
 5. **Hub.** Chips read the labels (change in the hub repo).
 
