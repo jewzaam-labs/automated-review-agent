@@ -114,7 +114,7 @@ It expires and must be rotated. Expiry is a metric with an alert (below), not a 
 
 ### Orchestrator identity at the gateway
 
-The gateway currently accepts one generated mTLS client certificate (`openshell-client-tls`, in the `openshell` namespace). Handing that Secret to a pod in another namespace shares the gateway's own client key. Preferred: the orchestrator gets its own certificate (an `OU=operator` certificate with `mtls_auth.operator_enabled`, [authentication](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/authentication.md#mtls-operators), issued by cert-manager). Open item; not verified against chart 0.1.13.
+The gateway currently accepts one generated mTLS client certificate (`openshell-client-tls`, in the `openshell` namespace). Handing that Secret to a pod in another namespace shares the gateway's own client key. Required: the orchestrator gets its own certificate (an `OU=operator` certificate with `mtls_auth.operator_enabled`, [authentication](https://docs.nvidia.com/openshell/latest/how-it-works/gateways/authentication.md#mtls-operators), issued by cert-manager), not a copy of the gateway's. Not verified against chart 0.1.13, so it is a **gate**: Phase 4 (deploy) does not start until a dedicated certificate is shown to work against the deployed gateway and the orchestrator pod mounts only that certificate. The one exception is the owner's explicit sign-off, recorded in the deploy PR, to mount the shared `openshell-client-tls` Secret instead; the PR must state the added risk: the orchestrator, which handles untrusted PR-derived data, would then hold the key the gateway itself uses as its client identity, so compromising it is compromising the gateway's own trust. Phase 0 and 1 run by hand with the owner's own credentials and do not need this.
 
 ## Observability
 
@@ -167,14 +167,14 @@ Per `docs/standards/kubernetes-resources.md` in `setup-k3s`: CPU **requests only
 1. **Image and recipe.** Sandbox image built in CI; `recipe.sh` (review, adjudicate, apply, copy out) ported from `tools/pr-autoreview-recipe.ps1` and the existing `jewzaam-review.sh`; run by hand on one real PR.
 2. **Orchestrator one-shot.** `orchestrator --pr <url>`: clone, upload, run detached, collect, validate, post. The runner mechanics above, ported. Tests: a run with a known fake token in the clone environment and in the sandbox output never writes that value to the log (the log is scanned for it, for its base64 form, and for the `extraheader` string), and a seeded failing recipe logs at most the capped, scanned tail.
 3. **Loop and state.** Detect, decide, parallelism, labels, lease, reaper, the `error` rule, `/metrics` (with the closed label sets and the test that enforces them).
-4. **Deploy.** `setup-k3s` Application, SealedSecret for the token, NetworkPolicy, `ServiceMonitor`, `PrometheusRule`, dashboard, runbook (rotation, recovery).
+4. **Deploy.** Gated on the dedicated gateway certificate (see "Orchestrator identity at the gateway"). `setup-k3s` Application, SealedSecret for the token, NetworkPolicy, `ServiceMonitor`, `PrometheusRule`, dashboard, runbook (rotation, recovery).
 5. **Hub.** Chips read the labels (change in the hub repo).
 
 ## Open items (not verified)
 
 - OAuth token through the provider proxy (Phase 0).
 - A custom workload image on the Kubernetes driver (the chart has `sandbox.image`); per-sandbox network policy and resources.
-- Gateway identity for the orchestrator (above).
+- Gateway identity for the orchestrator: a dedicated operator certificate is a Phase 4 gate (above); whether chart 0.1.13 accepts it is unverified.
 - Sandbox pod shape under Pod Security (the `openshell-sandboxes` namespace is warn and audit only until the first runs show what the pod needs).
 - The `github-authentication-token-expiration` header on fine-grained tokens.
 
