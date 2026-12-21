@@ -29,14 +29,15 @@ pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
 measure() { echo "MEASURE $*"; }
 
-# The token must not survive in any captured file.
+# The token must not survive in any captured file, at any depth (the fetched out/ tree included). The checkout in work/ is the uploaded clone, not output:
+# it is deleted instead of rewritten, since a rewrite would corrupt git objects.
 redact_out() {
   [ -d "$OUT" ] || return 0
+  rm -rf "$OUT/work"
   local f
-  for f in "$OUT"/*; do
-    [ -f "$f" ] || continue
+  while IFS= read -r -d '' f; do
     awk 'BEGIN { t = ENVIRON["CLAUDE_CODE_OAUTH_TOKEN"] } { while ((i = index($0, t)) > 0) $0 = substr($0, 1, i - 1) "[REDACTED]" substr($0, i + length(t)); print }' "$f" > "$f.red" && mv "$f.red" "$f"
-  done
+  done < <(find "$OUT" -type f -print0)
 }
 # del <label> cmd...: "not found" is fine; any other failure leaves an object (the provider holds the real token) and fails the run.
 del() {
