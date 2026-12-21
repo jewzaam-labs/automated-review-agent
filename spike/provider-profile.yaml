@@ -8,7 +8,7 @@
 # Differences from the upstream profile: credential env name and placement, no
 # statsig/sentry endpoints (telemetry is switched off by env instead), binaries
 # match spike/Containerfile (claude is a node script/package under /opt/claude).
-id: claude-code-oauth
+id: claude-code-oauth-spike
 display_name: Claude Code (subscription OAuth token)
 description: Phase 0 spike, OAuth token held by the gateway
 category: agent

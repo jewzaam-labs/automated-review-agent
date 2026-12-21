@@ -76,7 +76,7 @@ openshell gateway list          # k3s is selected and reachable
 ```bash
 timeout 30 openshell profile lint -f spike/provider-profile.yaml
 timeout 60 openshell profile import -f spike/provider-profile.yaml
-timeout 30 openshell profile describe claude-code-oauth
+timeout 30 openshell profile describe claude-code-oauth-spike
 ```
 
 Pass: lint exits 0, import exits 0, `describe` shows one credential and one endpoint. Fail: any error text (paste it). Imports at workspace scope; `--global` needs Platform Admin and is not needed.
@@ -84,7 +84,7 @@ Pass: lint exits 0, import exits 0, `describe` shows one credential and one endp
 **2. Create the provider from your exported variable** (the value is read from the environment, not argv; the docs warn that `--credential NAME=value` leaks to history and the process table):
 
 ```bash
-timeout 60 openshell provider create --name claude-oauth --type claude-code-oauth --credential CLAUDE_CODE_OAUTH_TOKEN
+timeout 60 openshell provider create --name claude-oauth --type claude-code-oauth-spike --credential CLAUDE_CODE_OAUTH_TOKEN
 timeout 30 openshell provider get claude-oauth
 ```
 
@@ -135,7 +135,7 @@ Pass: output contains `ok`, exit 0. Fail and what it means:
 - Connection refused or timeout with a `deny` line in `openshell logs "$SBX" --since 5m`: a binary or host is not in the policy. Paste the deny line (host and binary only).
 - HTTP 403 `credential_endpoint_mismatch` in the logs: the profile endpoint did not match the request host, port or path.
 
-Paste back: the pass/fail, `time` real, and (on failure) the last 20 lines of `openshell logs "$SBX" --since 5m` with any token-looking text removed.
+Paste back: the pass/fail, `time` real, and (on failure) the last 20 lines of `openshell logs "$SBX" --since 5m`. `run.sh` writes raw tool output to a temp directory (`$OUT`, printed at the end); it holds **unredacted output until the script's exit step runs**, which replaces the exact token value with `[REDACTED]` in every file and deletes the directory when the run passed (`KEEP_LOGS=1` keeps it). Run by hand, the commands print to your terminal: check what you paste.
 
 **7. The sandbox holds a placeholder, not the token.**
 
@@ -194,7 +194,7 @@ Expect denies for example.com and api.github.com, and `0` mismatches. A mismatch
 ```bash
 timeout 60 openshell sandbox delete "$SBX"
 timeout 60 openshell provider delete claude-oauth
-timeout 60 openshell profile delete claude-code-oauth
+timeout 60 openshell profile delete claude-code-oauth-spike
 openshell sandbox list; openshell provider list; openshell profile list
 unset CLAUDE_CODE_OAUTH_TOKEN IMAGE SBX
 ```
