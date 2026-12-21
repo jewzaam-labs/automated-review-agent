@@ -59,6 +59,17 @@ cleanup() {
   else echo "logs in $OUT, token value redacted (cleanup attempted; verify with the list commands in docs/phase0-spike.md)"; fi
 }
 
+# 0a. the cluster pulls anonymously: a private GHCR package or a digest that does not exist shows up in OpenShell only as "ConfigurationPending" for 300s, so check first.
+case "$IMAGE" in
+  ghcr.io/*@sha256:*)
+    repo="${IMAGE#ghcr.io/}"; repo="${repo%@*}"; dig="${IMAGE#*@}"
+    tok="$(t 20 curl -fsS "https://ghcr.io/token?scope=repository:${repo}:pull" 2>/dev/null | jq -r '.token // empty' || true)"
+    code="$(t 30 curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${tok}"       -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'       "https://ghcr.io/v2/${repo}/manifests/${dig}" 2>/dev/null || true)"
+    if [ "$code" = 200 ]; then pass "image is anonymously pullable"
+    else fail "image not anonymously pullable (http ${code:-none}): the package is private, or ${dig:0:19}... does not exist (rebuild, push, use the new digest)"; exit 1; fi ;;
+  *) echo "SKIP image pull check (not a ghcr.io digest reference)" ;;
+esac
+
 # 0. preflight: gateway, CLI shape
 t 30 openshell gateway select "$GATEWAY" >"$OUT/gateway.log" 2>&1 && pass "gateway $GATEWAY selected" || { fail "gateway $GATEWAY not selectable"; exit 1; }
 if t 20 openshell profile --help >/dev/null 2>&1; then PROFILE_CMD=(profile); else PROFILE_CMD=(provider profile); fi
@@ -91,7 +102,10 @@ if t 600 openshell sandbox create --name "$SBX" --from "$IMAGE" --provider "$PRO
   pass "sandbox create"
   measure "cold_start_seconds=$(awk -v a="$START" -v b="$END" 'BEGIN{printf "%.1f", b-a}')"
 else
-  fail "sandbox create (see $OUT/create.log)"; exit 1
+  fail "sandbox create (see $OUT/create.log)"
+  echo "--- pod events for $SBX (read-only):"
+  t 30 kubectl -n "$NS" get events --sort-by=.lastTimestamp 2>/dev/null | grep -F "$SBX" | tail -8 || true
+  exit 1
 fi
 
 # resource sampling in the background while claude runs
