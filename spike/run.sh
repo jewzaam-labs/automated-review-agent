@@ -13,7 +13,7 @@ export OPENSHELL_WORKSPACE="${OPENSHELL_WORKSPACE:-openshell-sandboxes}"
 NS="${NS:-openshell-sandboxes}"
 GATEWAY="${GATEWAY:-k3s}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ID="spike-$(date +%s)"
+ID="spike"   # fixed names: a run that was interrupted leaves objects the next run can find and remove
 SBX="$ID"
 PROV="claude-oauth-$ID"
 PROFILE="claude-code-oauth"
@@ -47,6 +47,11 @@ cleanup() {
   echo "logs in $OUT (cleanup attempted; verify with the list commands in docs/phase0-spike.md)"
 }
 trap cleanup EXIT
+
+# Pre-clean: remove anything an earlier (failed or interrupted) run left, so import and create do not fail on "already exists" and the profile is not "in use".
+t 60 openshell sandbox delete "$SBX" >/dev/null 2>&1 || true
+for p in $(t 60 openshell provider list 2>/dev/null | awk '{print $1}' | grep -E '^claude-oauth-' || true); do t 60 openshell provider delete "$p" >/dev/null 2>&1 || true; done
+t 60 openshell "${PROFILE_CMD[@]}" delete "$PROFILE" >/dev/null 2>&1 || true
 
 # 0. preflight: gateway, CLI shape
 t 30 openshell gateway select "$GATEWAY" >"$OUT/gateway.log" 2>&1 && pass "gateway $GATEWAY selected" || { fail "gateway $GATEWAY not selectable"; exit 1; }
