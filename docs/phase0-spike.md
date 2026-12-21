@@ -84,8 +84,9 @@ Pass: lint exits 0, import exits 0, `describe` shows one credential and one endp
 **2. Create the provider from your exported variable** (the value is read from the environment, not argv; the docs warn that `--credential NAME=value` leaks to history and the process table):
 
 ```bash
-timeout 60 openshell provider create --name claude-oauth --type claude-code-oauth-spike --credential CLAUDE_CODE_OAUTH_TOKEN
-timeout 30 openshell provider get claude-oauth
+export PROV=claude-oauth-by-hand   # one name for create, attach and cleanup
+timeout 60 openshell provider create --name "$PROV" --type claude-code-oauth-spike --credential CLAUDE_CODE_OAUTH_TOKEN
+timeout 30 openshell provider get "$PROV"
 ```
 
 Pass: created; `get` lists the key name `CLAUDE_CODE_OAUTH_TOKEN` and no value. Fail: "unknown profile" means step 1 did not import into this workspace.
@@ -103,7 +104,7 @@ Pass: exit 0.
 ```bash
 export SBX=spike-$(date +%s)
 time timeout 600 openshell sandbox create --name "$SBX" --from "$IMAGE" \
-  --provider claude-oauth --policy spike/policy.yaml --detach -- sleep 1800
+  --provider "$PROV" --policy spike/policy.yaml --detach -- sleep 1800
 openshell sandbox get "$SBX"
 ```
 
@@ -193,10 +194,10 @@ Expect denies for example.com and api.github.com, and `0` mismatches. A mismatch
 
 ```bash
 timeout 60 openshell sandbox delete "$SBX"
-timeout 60 openshell provider delete "claude-oauth-$SBX"
+timeout 60 openshell provider delete "$PROV"
 timeout 60 openshell profile delete claude-code-oauth-spike
 openshell sandbox list; openshell provider list; openshell profile list
-unset CLAUDE_CODE_OAUTH_TOKEN IMAGE SBX
+unset CLAUDE_CODE_OAUTH_TOKEN IMAGE SBX PROV
 ```
 
 `run.sh` does this itself and prints `FAIL cleanup incomplete: <object> remains` (exit 1, logs kept) for any object it could not delete; a provider left behind holds the real token, so delete it by hand. Pass: the three lists no longer show the spike objects. Optionally delete the GHCR package version, and revoke the OAuth token (claude.ai settings) if it was ever echoed anywhere.
