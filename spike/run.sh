@@ -16,7 +16,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ID="spike"   # fixed names: a run that was interrupted leaves objects the next run can find and remove
 SBX="$ID"
 PROV="claude-oauth-$ID"
-PROFILE="claude-code-oauth"
+PROFILE="claude-code-oauth-spike"   # spike-unique id: deleting it can never hit a real profile
 OUT="$(mktemp -d)"
 FAILS=0
 PROFILE_CMD=(profile)
@@ -39,24 +39,36 @@ sx() {
     --env DISABLE_AUTOUPDATER=1 -- "$@"
 }
 
+# Every captured file may contain raw tool output. Replace the exact token value (a literal match, not a regex) with [REDACTED] before the run ends.
+redact_out() {
+  [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && [ -d "$OUT" ] || return 0
+  local f
+  for f in "$OUT"/*; do
+    [ -f "$f" ] || continue
+    awk 'BEGIN { t = ENVIRON["CLAUDE_CODE_OAUTH_TOKEN"] } { while ((i = index($0, t)) > 0) $0 = substr($0, 1, i - 1) "[REDACTED]" substr($0, i + length(t)); print }' "$f" > "$f.red" && mv "$f.red" "$f"
+  done
+}
+
 cleanup() {
-  if [ "${KEEP:-0}" = 1 ]; then echo "KEEP=1: left $SBX, $PROV, $PROFILE in place; logs in $OUT"; return; fi
+  if [ "${KEEP:-0}" = 1 ]; then redact_out; echo "KEEP=1: left $SBX, $PROV, $PROFILE in place; logs in $OUT (token value redacted)"; return; fi
   t 60 openshell sandbox delete "$SBX" >>"$OUT/cleanup.log" 2>&1 || true
   t 60 openshell provider delete "$PROV" >>"$OUT/cleanup.log" 2>&1 || true
   t 60 openshell "${PROFILE_CMD[@]}" delete "$PROFILE" >>"$OUT/cleanup.log" 2>&1 || true
-  echo "logs in $OUT (cleanup attempted; verify with the list commands in docs/phase0-spike.md)"
+  redact_out
+  if [ "$FAILS" -eq 0 ] && [ "${KEEP_LOGS:-0}" != 1 ]; then rm -rf "$OUT"; echo "run passed: $OUT removed (KEEP_LOGS=1 keeps it)"
+  else echo "logs in $OUT, token value redacted (cleanup attempted; verify with the list commands in docs/phase0-spike.md)"; fi
 }
-trap cleanup EXIT
-
-# Pre-clean: remove anything an earlier (failed or interrupted) run left, so import and create do not fail on "already exists" and the profile is not "in use".
-t 60 openshell sandbox delete "$SBX" >/dev/null 2>&1 || true
-for p in $(t 60 openshell provider list 2>/dev/null | awk '{print $1}' | grep -E '^claude-oauth-' || true); do t 60 openshell provider delete "$p" >/dev/null 2>&1 || true; done
-t 60 openshell "${PROFILE_CMD[@]}" delete "$PROFILE" >/dev/null 2>&1 || true
 
 # 0. preflight: gateway, CLI shape
 t 30 openshell gateway select "$GATEWAY" >"$OUT/gateway.log" 2>&1 && pass "gateway $GATEWAY selected" || { fail "gateway $GATEWAY not selectable"; exit 1; }
 if t 20 openshell profile --help >/dev/null 2>&1; then PROFILE_CMD=(profile); else PROFILE_CMD=(provider profile); fi
 measure "cli=$(t 20 openshell --version 2>&1 | head -1) profile_cmd=${PROFILE_CMD[*]}"
+
+# Clean up only after the gateway is selected and the profile command is known, and only this spike's own fixed-name objects.
+trap cleanup EXIT
+t 60 openshell sandbox delete "$SBX" >/dev/null 2>&1 || true
+t 60 openshell provider delete "$PROV" >/dev/null 2>&1 || true
+t 60 openshell "${PROFILE_CMD[@]}" delete "$PROFILE" >/dev/null 2>&1 || true
 
 # 1. profile
 t 30 openshell "${PROFILE_CMD[@]}" lint -f "$HERE/provider-profile.yaml" >"$OUT/profile-lint.log" 2>&1 && pass "profile lint" || { fail "profile lint (see $OUT/profile-lint.log)"; exit 1; }
