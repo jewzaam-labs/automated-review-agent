@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Phase 1 by-hand run: one real PR through the production image and recipe. Run from the WSL box that can reach the gateway.
+# Prints PASS/FAIL/MEASURE lines only; command output goes to $OUT. The token is read from the environment and never printed.
+#
+#   export IMAGE=ghcr.io/<owner>/automated-review-agent-sandbox@sha256:<digest>   (from the sandbox-image job summary)
+#   export REPO_URL=https://github.com/<owner>/<repo>.git PR=<number> BASE=<base branch, default main>
+#   read -rs CLAUDE_CODE_OAUTH_TOKEN; export CLAUDE_CODE_OAUTH_TOKEN
+#   bash sandbox/run-by-hand.sh
+# Optional: KEEP=1 keeps the sandbox, provider and profile. The output directory is always kept.
+# Needs the Phase 0 objects gone (spike/run.sh cleans its own); reuses spike/provider-profile.yaml and spike/policy.yaml.
+set -euo pipefail
+
+: "${IMAGE:?set IMAGE to the sandbox-image digest reference}"
+: "${REPO_URL:?set REPO_URL to the repository clone URL}"
+: "${PR:?set PR to the pull request number}"
+: "${CLAUDE_CODE_OAUTH_TOKEN:?export CLAUDE_CODE_OAUTH_TOKEN in this shell (read -rs)}"
+BASE="${BASE:-main}"
+export OPENSHELL_WORKSPACE="${OPENSHELL_WORKSPACE:-openshell-sandboxes}"
+NS="${NS:-openshell-sandboxes}"
+GATEWAY="${GATEWAY:-k3s}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SPIKE="$HERE/../spike"
+ID="ra-phase1-byhand"
+SBX="$ID"; PROV="claude-oauth-$ID"; PROFILE="claude-code-oauth-spike"
+OUT="$(mktemp -d)"; FAILS=0; PROFILE_CMD=(profile)
+
+t() { local s=$1; shift; timeout --kill-after=5 "$s" "$@" </dev/null; }
+pass() { echo "PASS $*"; }
+fail() { echo "FAIL $*"; FAILS=$((FAILS + 1)); }
+measure() { echo "MEASURE $*"; }
+
+# The token must not survive in any captured file.
+redact_out() {
+  [ -d "$OUT" ] || return 0
+  local f
+  for f in "$OUT"/*; do
+    [ -f "$f" ] || continue
+    awk 'BEGIN { t = ENVIRON["CLAUDE_CODE_OAUTH_TOKEN"] } { while ((i = index($0, t)) > 0) $0 = substr($0, 1, i - 1) "[REDACTED]" substr($0, i + length(t)); print }' "$f" > "$f.red" && mv "$f.red" "$f"
+  done
+}
+# del <label> cmd...: "not found" is fine; any other failure leaves an object (the provider holds the real token) and fails the run.
+del() {
+  local label=$1; shift
+  if t 60 "$@" >"$OUT/cleanup.last" 2>&1; then return 0; fi
+  grep -qi 'not found\|notfound' "$OUT/cleanup.last" && return 0
+  fail "cleanup incomplete: $label remains (delete it by hand; the provider holds the real token)"
+}
+cleanup() {
+  local rc=$?
+  if [ "${KEEP:-0}" = 1 ]; then redact_out; echo "KEEP=1: left $SBX, $PROV, $PROFILE; logs in $OUT"; return; fi
+  del "sandbox $SBX" openshell sandbox delete "$SBX"
+  del "provider $PROV" openshell provider delete "$PROV"
+  del "profile $PROFILE" openshell "${PROFILE_CMD[@]}" delete "$PROFILE"
+  redact_out
+  # The findings are the product of this run: $OUT is always kept (the token is redacted from it).
+  echo "logs and findings in $OUT"; [ "$FAILS" -eq 0 ] || [ "$rc" -ne 0 ] || exit 1
+}
+
+# 0. image is anonymously pullable (a private package shows up only as ConfigurationPending for 300 s)
+case "$IMAGE" in
+  ghcr.io/*@sha256:*)
+    repo="${IMAGE#ghcr.io/}"; repo="${repo%@*}"; dig="${IMAGE#*@}"
+    tok="$(t 20 curl -fsS "https://ghcr.io/token?scope=repository:${repo}:pull" 2>/dev/null | jq -r '.token // empty' || true)"
+    code="$(t 30 curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${tok}" \
+      -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+      "https://ghcr.io/v2/${repo}/manifests/${dig}" 2>/dev/null || true)"
+    if [ "$code" = 200 ]; then pass "image is anonymously pullable"
+    else fail "image not anonymously pullable (http ${code:-none}): make the GHCR package public, or the digest does not exist"; exit 1; fi ;;
+  *) echo "SKIP image pull check (not a ghcr.io digest reference)" ;;
+esac
+t 30 openshell gateway select "$GATEWAY" >"$OUT/gateway.log" 2>&1 && pass "gateway $GATEWAY selected" || { fail "gateway $GATEWAY not selectable"; exit 1; }
+if t 20 openshell profile --help >/dev/null 2>&1; then PROFILE_CMD=(profile); else PROFILE_CMD=(provider profile); fi
+trap cleanup EXIT
+t 60 openshell sandbox delete "$SBX" >/dev/null 2>&1 || true
+t 60 openshell provider delete "$PROV" >/dev/null 2>&1 || true
+
+# 1. the PR head, with the base branch's history, in a throwaway directory
+W="$OUT/work"; mkdir -p "$W/repo"
+if t 300 git clone -q "$REPO_URL" "$W/repo" >"$OUT/clone.log" 2>&1 \
+   && t 300 git -C "$W/repo" fetch -q origin "pull/$PR/head" >>"$OUT/clone.log" 2>&1 \
+   && t 60 git -C "$W/repo" checkout -q FETCH_HEAD >>"$OUT/clone.log" 2>&1 \
+   && t 30 git -C "$W/repo" rev-parse --verify -q "origin/$BASE" >/dev/null 2>&1; then
+  pass "PR $PR checked out, origin/$BASE present"
+else fail "clone/fetch of PR $PR (see $OUT/clone.log; is BASE=$BASE right?)"; exit 1; fi
+
+# 2. profile, provider, sandbox (as spike/run.sh)
+t 60 openshell "${PROFILE_CMD[@]}" import -f "$SPIKE/provider-profile.yaml" >"$OUT/profile-import.log" 2>&1 && pass "profile import" || { fail "profile import (see $OUT/profile-import.log; a Phase 0 profile with the same id may exist: that is fine, then re-run with it removed)"; exit 1; }
+t 60 openshell provider create --name "$PROV" --type "$PROFILE" --credential CLAUDE_CODE_OAUTH_TOKEN >"$OUT/provider.log" 2>&1 && pass "provider create" || { fail "provider create (see $OUT/provider.log)"; exit 1; }
+START=$(date +%s.%N)
+if t 600 openshell sandbox create --name "$SBX" --from "$IMAGE" --provider "$PROV" --policy "$SPIKE/policy.yaml" --detach -- sleep 3600 >"$OUT/create.log" 2>&1; then
+  pass "sandbox create"; measure "cold_start_seconds=$(awk -v a="$START" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1f", b-a}')"
+else
+  fail "sandbox create (see $OUT/create.log)"; t 30 kubectl -n "$NS" get events --sort-by=.lastTimestamp 2>/dev/null | grep -F "$SBX" | tail -8 || true; exit 1
+fi
+
+# 3. upload the checkout to /sandbox/repo (the destination is the parent: the uploaded directory's name is the target name)
+if t 600 openshell sandbox upload "$SBX" --no-git-ignore "$W/repo" /sandbox >"$OUT/upload.log" 2>&1; then pass "upload"; else fail "upload (see $OUT/upload.log)"; exit 1; fi
+
+# resource sampling while the recipe runs
+POD="$(t 30 kubectl -n "$NS" get pods -o name 2>/dev/null | grep -F "$SBX" | head -1 | sed 's#^pod/##' || true)"
+: >"$OUT/top.log"
+if [ -n "$POD" ]; then ( for _ in $(seq 1 700); do timeout 15 kubectl -n "$NS" top pod "$POD" --no-headers >>"$OUT/top.log" 2>/dev/null </dev/null || true; sleep 5; done ) & SAMPLER=$!; else SAMPLER=""; fi
+
+# 4. the recipe
+RSTART=$(date +%s)
+if t 3400 openshell sandbox exec -n "$SBX" --no-tty --timeout 3300 \
+     --env HOME=/tmp/home --env CLAUDE_CONFIG_DIR=/tmp/home/.claude --env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 --env DISABLE_TELEMETRY=1 --env DISABLE_AUTOUPDATER=1 \
+     -- sh -c "mkdir -p /tmp/home /sandbox/out && recipe.sh '$PR' 'origin/$BASE' /sandbox/out" >"$OUT/recipe.log" 2>&1; then
+  pass "recipe exit 0"
+else fail "recipe failed (see $OUT/recipe.log)"; fi
+measure "recipe_wall_seconds=$(( $(date +%s) - RSTART ))"
+[ -n "$SAMPLER" ] && kill "$SAMPLER" 2>/dev/null || true
+
+# 5. bring the output home (size-capped: 50 MiB of tar, base64)
+mkdir -p "$OUT/out"
+if t 300 openshell sandbox exec -n "$SBX" --no-tty --timeout 280 -- sh -c 'cd /sandbox/out && tar -cf - . | head -c 52428801 | base64 -w0' 2>"$OUT/fetch.err" | base64 -d 2>/dev/null | tar -xf - -C "$OUT/out" --no-same-owner 2>>"$OUT/fetch.err"; then :; fi
+ls "$OUT"/out/Findings-review*.json >/dev/null 2>&1 && pass "Findings-review*.json copied out" || fail "no Findings-review*.json in the output"
+if [ -s "$OUT/out/03-apply.json" ] && [ "$(jq -r '.verify' "$OUT/out/03-apply.json" 2>/dev/null)" = PASS ]; then pass "03-apply.json verify PASS"; else fail "03-apply.json missing or verify not PASS"; fi
+
+# 6. token must not be in what came back
+if grep -rqF -- "$CLAUDE_CODE_OAUTH_TOKEN" "$OUT/out" 2>/dev/null; then fail "raw token found in the output"; else pass "raw token not in the output"; fi
+awk 'NF>=3 && $2 ~ /m$/ {gsub("m","",$2); if ($2+0>c) c=$2+0} NF>=3 && $3 ~ /Mi$/ {gsub("Mi","",$3); if ($3+0>m) m=$3+0} END{printf "MEASURE pod_peak_cpu_millicores=%d pod_peak_mem_Mi=%d\n", c, m}' "$OUT/top.log"
+echo "SUMMARY fails=$FAILS (read the findings in $OUT/out and compare them with a laptop run of the same PR)"
