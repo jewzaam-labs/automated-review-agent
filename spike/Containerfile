@@ -8,14 +8,16 @@ ARG CLAUDE_VERSION=2.1.352
 # Build stage: npm install happens here, on the host side. (Inside a sandbox the
 # proxy resets `%2f` paths, which breaks scoped npm packages; see
 # openshell-sandbox/Containerfile for the evidence.)
-FROM docker.io/library/node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS build   # node 22 bookworm-slim, index digest checked 2026-12-21
+# node 22 bookworm-slim, index digest checked 2026-12-21 (a Containerfile FROM line takes no trailing comment)
+FROM docker.io/library/node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS build
 ARG CLAUDE_VERSION
-# --ignore-scripts: no lifecycle script of the package or its dependencies runs at install. The build still runs `claude --version`, so it fails here if the CLI
-# needs a postinstall step to work (unverified; see docs/phase0-spike.md "Unverified").
+# --ignore-scripts: no lifecycle script of the package or of its dependencies runs at install. The Claude Code package needs its own install.cjs to put its
+# native binary in place (without it `claude --version` fails with "claude native binary not installed"), so that one script is run explicitly, after
+# the install and only for this package. Verified with the npm steps below on 2.1.352 (not with a container build: no container runtime was available).
 RUN npm install -g --ignore-scripts --prefix /opt/claude "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
+    && node "$(npm root -g --prefix /opt/claude)/@anthropic-ai/claude-code/install.cjs" \
     && /opt/claude/bin/claude --version
 
-# curl is kept on purpose: run.sh's denied-host test runs curl inside the sandbox. No git: the spike does not need it.
 # Runtime stage: the OpenShell default workload image (Ubuntu 24.04).
 FROM nvcr.io/nvidia/base/ubuntu:24.04@sha256:83f1b064a50512287718d82b40a56aa22f8bf79d3031aa966cc82ae863bfa01d
 RUN apt-get update \
