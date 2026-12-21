@@ -1,0 +1,30 @@
+# Phase 0 spike sandbox image: Claude Code CLI on the default OpenShell base.
+# Throwaway: the production image is built by CI in Phase 1.
+#
+# Build and push: see docs/phase0-spike.md "Build and push the image".
+
+ARG CLAUDE_VERSION=2.1.352
+
+# Build stage: npm install happens here, on the host side. (Inside a sandbox the
+# proxy resets `%2f` paths, which breaks scoped npm packages; see
+# openshell-sandbox/Containerfile for the evidence.)
+FROM docker.io/library/node:22-bookworm-slim AS build
+ARG CLAUDE_VERSION
+RUN npm install -g --prefix /opt/claude "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
+    && /opt/claude/bin/claude --version
+
+# Runtime stage: the OpenShell default workload image (Ubuntu 24.04).
+FROM nvcr.io/nvidia/base/ubuntu:24.04
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git jq procps \
+    && rm -rf /var/lib/apt/lists/*
+# Node 22 from the official image (a single binary); claude lives under /opt/claude.
+COPY --from=build /usr/local/bin/node /usr/local/bin/node
+COPY --from=build /opt/claude /opt/claude
+RUN ln -s /opt/claude/bin/claude /usr/local/bin/claude \
+    && node --version && claude --version
+# Non-root identity. The k8s driver picks its own uid (10001 observed); the
+# OpenShell docs ask for a non-root OCI USER and /sandbox as the workspace.
+RUN useradd -m -u 10001 -s /bin/bash -d /sandbox sandbox
+USER sandbox
+WORKDIR /sandbox

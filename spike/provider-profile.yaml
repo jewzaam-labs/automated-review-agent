@@ -1,0 +1,33 @@
+# Phase 0 provider profile: Claude subscription OAuth token (from `claude setup-token`).
+# Derived from providers/claude-code.yaml in ai-openshell/openshell (API key, x-api-key).
+# Claude Code is documented to send CLAUDE_CODE_OAUTH_TOKEN as a claude.ai OAuth
+# access token; the header it uses (assumed `Authorization: Bearer`) is the
+# UNVERIFIED part of the spike. If step 6 fails with 401 and the log shows no
+# credential rewrite, that assumption is the first suspect.
+#
+# Differences from the upstream profile: credential env name and placement, no
+# statsig/sentry endpoints (telemetry is switched off by env instead), binaries
+# match spike/Containerfile (claude is a node script/package under /opt/claude).
+id: claude-code-oauth
+display_name: Claude Code (subscription OAuth token)
+description: Phase 0 spike, OAuth token held by the gateway
+category: agent
+inference_capable: true
+credentials:
+  - name: oauth_token
+    description: Claude subscription OAuth token from `claude setup-token`
+    env_vars: [CLAUDE_CODE_OAUTH_TOKEN]
+    required: true
+    auth_style: bearer
+    header_name: Authorization
+discovery:
+  credentials: [oauth_token]
+endpoints:
+  - host: api.anthropic.com
+    port: 443
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+binaries:
+  - /opt/claude/**
+  - /usr/local/bin/node
