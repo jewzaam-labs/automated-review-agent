@@ -22,11 +22,15 @@ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
 mkdir -p "$out"
 cd "$clone"
 
+# The PR checkout is untrusted input. Remove every file that configures or instructs an agent before any claude run, and run claude with
+# project settings and project MCP servers off. (A finding that cites one of these files then fails apply.py's HEAD-evidence check and is kept, not dropped.)
+rm -rf .claude .mcp.json CLAUDE.md AGENTS.md .agents .codex .codex-plugin .cursor .github/copilot-instructions.md
+
 # t <seconds> cmd...: every call is bounded and never reads the terminal.
 t() { local s=$1; shift; timeout --kill-after=10 "$s" "$@" </dev/null; }
 # run_claude <seconds> <prompt> <outfile>: claude -p exits 0 even when the work inside failed, so callers check the files it must write.
 run_claude() {
-  t "$1" claude -p "$2" --model sonnet --plugin-dir "$plugin" --dangerously-skip-permissions --max-turns 60 >"$3" 2>"$3.err" || true
+  t "$1" claude -p "$2" --model sonnet --plugin-dir "$plugin" --setting-sources user --strict-mcp-config --dangerously-skip-permissions --max-turns 60 >"$3" 2>"$3.err" || true
 }
 find_findings() { find "$clone" -maxdepth 1 -name 'Findings-review*.json' ! -name '*supplementary*' | head -1; }
 die() { echo "$*" >&2; exit 1; }

@@ -33,3 +33,7 @@ Prerequisites: Phase 0 objects removed; the package public on GHCR (the cluster 
 - The review skill's Python orchestrator runs as the sandbox user from the read-only `/opt` and writes its stage files under the clone.
 - Whether the Findings file name is `Findings-review.json` or `Findings-review-pr-<n>.json`; the recipe accepts both.
 - The container build itself: no container runtime was available where this was written. The CI build is the first real test.
+
+## Untrusted checkout
+
+The PR checkout is untrusted input. `recipe.sh` deletes `.claude`, `.mcp.json`, `CLAUDE.md`, `AGENTS.md` and the other agent-config paths from the working tree before any model run, and runs claude with `--setting-sources user --strict-mcp-config`, so no project hook, MCP server or instruction file from the PR is loaded. Findings that cite a deleted file fail the apply step's evidence check and are kept. The sandbox itself (no GitHub credential, Anthropic-only egress) is the second boundary. Step 4 of the by-hand run also confirms `--setting-sources user` does not stop `--plugin-dir` from loading the plugin.
