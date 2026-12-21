@@ -49,14 +49,25 @@ redact_out() {
   done
 }
 
+# del <label> cmd...: delete one spike object. "not found" is fine (never created); any other failure is a leftover and fails the run.
+del() {
+  local label=$1; shift
+  : >"$OUT/cleanup.last"
+  if t 60 "$@" >"$OUT/cleanup.last" 2>&1; then cat "$OUT/cleanup.last" >>"$OUT/cleanup.log"; return 0; fi
+  cat "$OUT/cleanup.last" >>"$OUT/cleanup.log"
+  if grep -qi 'not found\|notfound' "$OUT/cleanup.last"; then return 0; fi
+  fail "cleanup incomplete: $label remains (delete it by hand; the provider holds the real token)"
+}
+
 cleanup() {
+  local rc=$?
   if [ "${KEEP:-0}" = 1 ]; then redact_out; echo "KEEP=1: left $SBX, $PROV, $PROFILE in place; logs in $OUT (token value redacted)"; return; fi
-  t 60 openshell sandbox delete "$SBX" >>"$OUT/cleanup.log" 2>&1 || true
-  t 60 openshell provider delete "$PROV" >>"$OUT/cleanup.log" 2>&1 || true
-  t 60 openshell "${PROFILE_CMD[@]}" delete "$PROFILE" >>"$OUT/cleanup.log" 2>&1 || true
+  del "sandbox $SBX" openshell sandbox delete "$SBX"
+  del "provider $PROV" openshell provider delete "$PROV"
+  del "profile $PROFILE" openshell "${PROFILE_CMD[@]}" delete "$PROFILE"
   redact_out
   if [ "$FAILS" -eq 0 ] && [ "${KEEP_LOGS:-0}" != 1 ]; then rm -rf "$OUT"; echo "run passed: $OUT removed (KEEP_LOGS=1 keeps it)"
-  else echo "logs in $OUT, token value redacted (cleanup attempted; verify with the list commands in docs/phase0-spike.md)"; fi
+  else echo "logs in $OUT kept, token value redacted (verify with the list commands in docs/phase0-spike.md)"; [ "$rc" -ne 0 ] || exit 1; fi
 }
 
 # 0a. the cluster pulls anonymously: a private GHCR package or a digest that does not exist shows up in OpenShell only as "ConfigurationPending" for 300s, so check first.

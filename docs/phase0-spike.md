@@ -193,13 +193,13 @@ Expect denies for example.com and api.github.com, and `0` mismatches. A mismatch
 
 ```bash
 timeout 60 openshell sandbox delete "$SBX"
-timeout 60 openshell provider delete claude-oauth
+timeout 60 openshell provider delete "claude-oauth-$SBX"
 timeout 60 openshell profile delete claude-code-oauth-spike
 openshell sandbox list; openshell provider list; openshell profile list
 unset CLAUDE_CODE_OAUTH_TOKEN IMAGE SBX
 ```
 
-Pass: the three lists no longer show the spike objects. Optionally delete the GHCR package version, and revoke the OAuth token (claude.ai settings) if it was ever echoed anywhere.
+`run.sh` does this itself and prints `FAIL cleanup incomplete: <object> remains` (exit 1, logs kept) for any object it could not delete; a provider left behind holds the real token, so delete it by hand. Pass: the three lists no longer show the spike objects. Optionally delete the GHCR package version, and revoke the OAuth token (claude.ai settings) if it was ever echoed anywhere.
 
 ## Reading the result
 
