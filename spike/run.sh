@@ -141,7 +141,7 @@ else
 fi
 
 # 5. placeholder, not the real token, is what the sandbox holds
-PH="$(sx 30 sh -c 'printenv CLAUDE_CODE_OAUTH_TOKEN | cut -c1-23' 2>/dev/null || true)"
+PH="$(sx 30 sh -c 'printenv CLAUDE_CODE_OAUTH_TOKEN | cut -c1-22' 2>/dev/null || true)"
 if [ "$PH" = "openshell:resolve:env:" ]; then pass "sandbox env holds a placeholder (proxy path active)"; else fail "sandbox env value is not a placeholder (prefix check)"; fi
 
 # 6. denied hosts: curl is not a permitted binary, node is; both must fail
