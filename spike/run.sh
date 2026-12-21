@@ -59,7 +59,12 @@ t 60 openshell "${PROFILE_CMD[@]}" import -f "$HERE/provider-profile.yaml" >"$OU
 
 # 2. provider: value is read from the exported variable, not argv
 t 60 openshell provider create --name "$PROV" --type "$PROFILE" --credential CLAUDE_CODE_OAUTH_TOKEN >"$OUT/provider.log" 2>&1 && pass "provider create" || { fail "provider create (see $OUT/provider.log)"; exit 1; }
-t 30 openshell policy lint "$HERE/policy.yaml" >"$OUT/policy-lint.log" 2>&1 && pass "policy lint" || fail "policy lint (see $OUT/policy-lint.log)"
+# `policy lint` is in the 0.1.13 docs but not in CLI 0.1.9: skip it when the installed CLI lacks it (the gateway validates the policy at sandbox create anyway)
+if t 20 openshell policy --help 2>&1 | grep -qw lint; then
+  t 30 openshell policy lint "$HERE/policy.yaml" >"$OUT/policy-lint.log" 2>&1 && pass "policy lint" || { fail "policy lint (see $OUT/policy-lint.log)"; exit 1; }
+else
+  echo "SKIP policy lint (not in this CLI; gateway validates at sandbox create)"
+fi
 
 # 3. sandbox: cold start = wall time until `create` returns (workload ready)
 START=$(date +%s.%N)
