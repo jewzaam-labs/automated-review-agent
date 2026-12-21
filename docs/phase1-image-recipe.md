@@ -27,7 +27,7 @@ read -rs CLAUDE_CODE_OAUTH_TOKEN; export CLAUDE_CODE_OAUTH_TOKEN
 bash sandbox/run-by-hand.sh
 ```
 
-`sandbox/run-by-hand.sh` checks the image is anonymously pullable, checks out the PR head with the base branch history, creates the profile, provider and sandbox as `spike/run.sh` does, uploads the checkout to `/sandbox/repo`, runs `recipe.sh`, brings `/sandbox/out` back, and deletes its own objects (`ra-phase1-byhand`). It prints PASS, FAIL and MEASURE lines, redacts the token from every captured file, and always keeps the output directory.
+`sandbox/run-by-hand.sh` checks the image is anonymously pullable, checks out the PR head with the base branch history, creates the profile, provider and sandbox as `spike/run.sh` does, uploads the checkout to `/sandbox/repo`, runs `recipe.sh`, brings `/sandbox/out` back, and deletes its own objects (`ra-phase1-byhand`). It prints PASS, FAIL and MEASURE lines, redacts the token from every captured file at any depth (it deletes the uploaded clone rather than rewriting it), and always keeps the output directory.
 
 Pass: no FAIL line, `Findings-review*.json` and `03-apply.json` (`"verify": "PASS"`) in the output directory, and findings that read like the laptop run for the same PR. Report the `recipe_wall_seconds` and pod peak lines: the Phase 0 numbers were for one trivial prompt, not a review. The upload and tar-retrieval forms are taken from `openshell-sandbox/scripts/pr-autoreview.py`; `sandbox upload` against this gateway is unverified.
 
