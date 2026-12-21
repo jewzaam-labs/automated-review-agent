@@ -18,16 +18,20 @@ Recipe inputs: `recipe.sh <pr> <base-ref> <out-dir> [prior-threads.json]`, with 
 
 ## Run it by hand on one real PR (owner, from Bob)
 
-Prerequisites: Phase 0 objects removed; the package public on GHCR (the cluster pulls anonymously; `spike/run.sh` shows the manifest check); an image digest from the `sandbox-image` job on `main`.
+Prerequisites: WSL box with `openshell`, `kubectl`, `git`, `jq`, `curl`; Phase 0 objects removed; the GHCR package public (the cluster pulls anonymously); an image digest from the `sandbox-image` job on `main`.
 
-1. Pick a PR in a repo you can clone and a base ref. Clone it with full history of the base: `git clone <url> /tmp/pr && cd /tmp/pr && git fetch origin pull/<n>/head && git checkout FETCH_HEAD`.
-2. Create the profile, provider and sandbox exactly as `spike/run.sh` does (same `spike/provider-profile.yaml`, same `spike/policy.yaml`), with the Phase 1 image digest as `--from`. Detached, `sleep 1800`.
-3. Upload the checkout to `/sandbox/repo` (`openshell sandbox upload --help` for the exact form; unverified).
-4. `openshell sandbox exec -n <name> --no-tty --timeout 3300 -- recipe.sh <n> origin/<base> /sandbox/out`
-5. Download `/sandbox/out` and look at it. Pass: `Findings-review*.json` and `03-apply.json` exist, `03-apply.json` says `"verify": "PASS"`, and the findings read like what the laptop run produced for the same PR.
-6. Record the wall time and `kubectl top pod` peak (the Phase 0 numbers were for one trivial prompt, not a review). Delete the sandbox, provider and profile.
+```bash
+export IMAGE=ghcr.io/<owner>/automated-review-agent-sandbox@sha256:<digest>
+export REPO_URL=https://github.com/<owner>/<repo>.git PR=<number> BASE=main
+read -rs CLAUDE_CODE_OAUTH_TOKEN; export CLAUDE_CODE_OAUTH_TOKEN
+bash sandbox/run-by-hand.sh
+```
 
-## Unverified until step 4
+`sandbox/run-by-hand.sh` checks the image is anonymously pullable, checks out the PR head with the base branch history, creates the profile, provider and sandbox as `spike/run.sh` does, uploads the checkout to `/sandbox/repo`, runs `recipe.sh`, brings `/sandbox/out` back, and deletes its own objects (`ra-phase1-byhand`). It prints PASS, FAIL and MEASURE lines, redacts the token from every captured file, and always keeps the output directory.
+
+Pass: no FAIL line, `Findings-review*.json` and `03-apply.json` (`"verify": "PASS"`) in the output directory, and findings that read like the laptop run for the same PR. Report the `recipe_wall_seconds` and pod peak lines: the Phase 0 numbers were for one trivial prompt, not a review. The upload and tar-retrieval forms are taken from `openshell-sandbox/scripts/pr-autoreview.py`; `sandbox upload` against this gateway is unverified.
+
+## Unverified until the by-hand run
 
 - `claude --plugin-dir /opt/jewzaam-reviews` exposes the skill as `/jewzaam-reviews:review` (the host recipe uses that name with the marketplace install).
 - The review skill's Python orchestrator runs as the sandbox user from the read-only `/opt` and writes its stage files under the clone.
@@ -36,4 +40,4 @@ Prerequisites: Phase 0 objects removed; the package public on GHCR (the cluster 
 
 ## Untrusted checkout
 
-The PR checkout is untrusted input. `recipe.sh` deletes `.claude`, `.mcp.json`, `CLAUDE.md`, `AGENTS.md` and the other agent-config paths from the working tree before any model run, and runs claude with `--setting-sources user --strict-mcp-config`, so no project hook, MCP server or instruction file from the PR is loaded. Findings that cite a deleted file fail the apply step's evidence check and are kept. The sandbox itself (no GitHub credential, Anthropic-only egress) is the second boundary. Step 4 of the by-hand run also confirms `--setting-sources user` does not stop `--plugin-dir` from loading the plugin.
+The PR checkout is untrusted input. `recipe.sh` deletes `.claude`, `.mcp.json`, `CLAUDE.md`, `AGENTS.md` and the other agent-config paths from the working tree before any model run, and runs claude with `--setting-sources user --strict-mcp-config`, so no project hook, MCP server or instruction file from the PR is loaded. Findings that cite a deleted file fail the apply step's evidence check and are kept. The sandbox itself (no GitHub credential, Anthropic-only egress) is the second boundary. The by-hand run also confirms `--setting-sources user` does not stop `--plugin-dir` from loading the plugin.
