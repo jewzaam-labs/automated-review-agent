@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Review recipe, runs INSIDE the sandbox. Port of tools/pr-autoreview-recipe.ps1 (and of
+# jewzaam/openshell-sandbox jewzaam-review.sh). It holds no GitHub credential and posts nothing:
+# the orchestrator reads $OUT and posts.
+#
+#   recipe.sh <pr-number> <base-ref> <out-dir> [prior-threads.json]
+#
+# CLONE (default /sandbox/repo) is the uploaded PR head checkout; <base-ref> must resolve in it
+# (for example origin/main). Exit 0 only when the Findings-review*.json files were copied to <out-dir>.
+set -euo pipefail
+
+pr="${1:?pr number}"; base_ref="${2:?base ref}"; out="${3:?out dir}"; prior="${4:-}"
+clone="${CLONE:-/sandbox/repo}"
+share="${RECIPE_SHARE:-/opt/recipe}"
+plugin="${PLUGIN_DIR:-/opt/jewzaam-reviews}"
+
+# sonnet and haiku only (owner rule 2026-11-26).
+export REVIEW_ORCHESTRATOR_HARNESS=claude REVIEW_ORCHESTRATOR_MODEL_DEEP=sonnet REVIEW_ORCHESTRATOR_MODEL_FOCUSED=haiku
+# The upload is owned by another uid than the sandbox user.
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
+
+mkdir -p "$out"
+cd "$clone"
+
+# t <seconds> cmd...: every call is bounded and never reads the terminal.
+t() { local s=$1; shift; timeout --kill-after=10 "$s" "$@" </dev/null; }
+# run_claude <seconds> <prompt> <outfile>: claude -p exits 0 even when the work inside failed, so callers check the files it must write.
+run_claude() {
+  t "$1" claude -p "$2" --model sonnet --plugin-dir "$plugin" --dangerously-skip-permissions --max-turns 60 >"$3" 2>"$3.err" || true
+}
+find_findings() { find "$clone" -maxdepth 1 -name 'Findings-review*.json' ! -name '*supplementary*' | head -1; }
+die() { echo "$*" >&2; exit 1; }
+
+# An earlier attempt's files must not stand in for this one.
+rm -f "$clone"/Findings-review*
+
+# 1. review. The skill detaches its python orchestrator and the host session can exit early: wait for the file, then for the process.
+run_claude 2400 "/jewzaam-reviews:review $pr --base $base_ref" "$out/01-review.out"
+deadline=$((SECONDS + 2400)); f="$(find_findings)"
+while [ -z "$f" ] && [ "$SECONDS" -lt "$deadline" ]; do
+  pgrep -f 'orchestrator/cli.py' >/dev/null || { sleep 5; f="$(find_findings)"; break; }
+  sleep 20; f="$(find_findings)"
+done
+[ -n "$f" ] || die "review wrote no Findings-review*.json"
+
+# 2. adjudicate in a fresh session: it does not grade its own review.
+base="$(git merge-base "$base_ref" HEAD)" || die "no merge base for $base_ref"
+adj="$out/review-adjudication.json"
+run_claude 1800 "$(cat "$share/adjudicate.txt")
+
+Repository (cited paths are relative to it; run git there): $clone
+Findings file: $f
+Merge base: $base
+Write the verdict file to: $adj" "$out/02-adjudicate.out"
+[ -s "$adj" ] || die "adjudication wrote no verdict file"
+
+# 3. apply and verify mechanically, no model (a mismatch fails the recipe).
+rr=-; [ -d "$clone/.tmp-review/20-findings" ] && rr="$plugin/orchestrator/cli.py"
+t 600 python3 -I "$share/apply.py" "$clone" "$f" "$base" "$adj" "$rr" "$out/03-apply.json" || die "apply/verify failed"
+
+# 3b. tie new findings to open threads from earlier reviews so the orchestrator does not post them again; no model decides who posts.
+if [ -n "$prior" ] && [ -s "$prior" ] && [ "$(jq 'length' "$prior")" -gt 0 ]; then
+  mj="$out/match.json"
+  run_claude 900 "$(cat "$share/match.txt")
+
+Repository: $clone
+New findings file: $(find_findings)
+Prior open threads file: $prior
+Write the JSON to: $mj" "$out/04-match.out"
+  [ -s "$mj" ] || die "thread matching wrote no match.json"   # fail rather than post repeats
+fi
+
+# 4. hand the findings to the orchestrator.
+find "$clone" -maxdepth 1 -name 'Findings-review*' ! -name '*supplementary*' -exec cp -f {} "$out/" \;
+ls "$out"/Findings-review*.json >/dev/null 2>&1 || die "no findings copied"

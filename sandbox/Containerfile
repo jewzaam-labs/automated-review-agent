@@ -1,0 +1,46 @@
+# Review sandbox image (Phase 1): Claude Code CLI, the jewzaam-reviews plugin at a pinned commit, git, python3, and the recipe.
+# Built by .github/workflows/sandbox-image.yml with the repository root as the build context; the cluster pulls it by digest.
+# The base layers match spike/Containerfile, proven in Phase 0 (docs/phase0-spike.md).
+
+ARG CLAUDE_VERSION=2.1.352
+# jewzaam/jewzaam-reviews at 0.12.20 (the version the owner's reviews ran with). Bump deliberately, in its own commit.
+ARG REVIEWS_SHA=c52d09d60f79eb7faef7ff12516848cef03a907b
+
+# node 22 bookworm-slim, index digest checked 2026-12-21 (a Containerfile FROM line takes no trailing comment)
+FROM docker.io/library/node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS build
+ARG CLAUDE_VERSION
+ARG REVIEWS_SHA
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git \
+    && rm -rf /var/lib/apt/lists/*
+# --ignore-scripts, then only the package's own install.cjs for the native binary (see spike/Containerfile).
+RUN npm install -g --ignore-scripts --prefix /opt/claude "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
+    && node "$(npm root -g --prefix /opt/claude)/@anthropic-ai/claude-code/install.cjs" \
+    && /opt/claude/bin/claude --version
+# The plugin is a plain checkout: no .git in the image, and the commit must be the one named above.
+RUN git init -q /opt/jewzaam-reviews && cd /opt/jewzaam-reviews \
+    && git fetch -q --depth 1 https://github.com/jewzaam/jewzaam-reviews.git "${REVIEWS_SHA}" \
+    && git checkout -q FETCH_HEAD \
+    && test "$(git rev-parse HEAD)" = "${REVIEWS_SHA}" \
+    && rm -rf .git
+
+# nvcr ubuntu:24.04, the OpenShell default workload base
+FROM nvcr.io/nvidia/base/ubuntu:24.04@sha256:83f1b064a50512287718d82b40a56aa22f8bf79d3031aa966cc82ae863bfa01d
+# python3-jsonschema is the plugin's only Python dependency (pyproject: jsonschema>=4.0; Ubuntu 24.04 ships 4.10).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git jq procps python3 python3-jsonschema \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /usr/local/bin/node /usr/local/bin/node
+COPY --from=build /opt/claude /opt/claude
+COPY --from=build /opt/jewzaam-reviews /opt/jewzaam-reviews
+RUN ln -s /opt/claude/bin/claude /usr/local/bin/claude
+COPY sandbox/recipe.sh /usr/local/bin/recipe.sh
+COPY tools/pr-autoreview-adjudicate.txt /opt/recipe/adjudicate.txt
+COPY tools/pr-autoreview-match.txt /opt/recipe/match.txt
+COPY tools/pr-autoreview-apply.py /opt/recipe/apply.py
+RUN chmod 0755 /usr/local/bin/recipe.sh \
+    && node --version && claude --version && git --version && python3 -c 'import jsonschema' \
+    && test -f /opt/jewzaam-reviews/orchestrator/cli.py
+# Non-root identity, as in the spike (the k8s driver picks its own uid; 10001 observed).
+RUN useradd -m -u 10001 -s /bin/bash -d /sandbox sandbox
+USER sandbox
+WORKDIR /sandbox
