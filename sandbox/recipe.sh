@@ -24,7 +24,8 @@ cd "$clone"
 
 # The PR checkout is untrusted input. Remove every file that configures or instructs an agent before any claude run, and run claude with
 # project settings and project MCP servers off. (A finding that cites one of these files then fails apply.py's HEAD-evidence check and is kept, not dropped.)
-rm -rf .claude .mcp.json CLAUDE.md AGENTS.md .agents .codex .codex-plugin .cursor .github/copilot-instructions.md
+# At any depth, not only the root. A failed delete must stop the run: a surviving file is exactly what this step exists to prevent.
+find . -path ./.git -prune -o \( -name CLAUDE.md -o -name CLAUDE.local.md -o -name AGENTS.md -o -name .claude -o -name .mcp.json -o -name .agents -o -name .codex -o -name .codex-plugin -o -name .cursor -o -name copilot-instructions.md \) -exec rm -rf {} + || { echo "could not scrub agent config from the checkout" >&2; exit 1; }
 
 # t <seconds> cmd...: every call is bounded and never reads the terminal.
 t() { local s=$1; shift; timeout --kill-after=10 "$s" "$@" </dev/null; }
