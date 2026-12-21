@@ -140,7 +140,7 @@ Paste back: the pass/fail, `time` real, and (on failure) the last 20 lines of `o
 **7. The sandbox holds a placeholder, not the token.**
 
 ```bash
-openshell sandbox exec -n "$SBX" --no-tty -- sh -c 'printenv CLAUDE_CODE_OAUTH_TOKEN | cut -c1-23'
+openshell sandbox exec -n "$SBX" --no-tty -- sh -c 'printenv CLAUDE_CODE_OAUTH_TOKEN | cut -c1-22'
 ```
 
 Pass: prints `openshell:resolve:env:` (the documented placeholder prefix) and step 6 passed: the proxy path works. If the variable is missing, the provider was not attached or the profile credential was withheld (binding); if it prints something else, stop and paste only its length (`| wc -c`).
@@ -235,3 +235,7 @@ Not checked against `--help` or docs; confirm at the first failure rather than a
 - `shellcheck` was not run (not installed where this was written): `bash -n` only. Run `shellcheck spike/run.sh` before use.
 - The `claude -p` flags `--max-turns` and `--no-session-persistence` were checked against the Claude Code CLI reference; model choice is left to the default.
 - Node 22 and the base image digests are tags, not digests; pin them in Phase 1.
+
+## Result (run 2026-12-21)
+
+Pass: `claude -p` completion returned through the provider proxy with the subscription OAuth token (1.9 s run, 39.8 s cold start, peak 85 millicores and 7 Mi in the pod). `example.com` and `api.github.com` denied for curl and node. Neither the raw token nor a GitHub token appears in the sandbox environment or filesystem. The sandbox variable holds a 66-character `openshell:resolve:env:...` placeholder. The one FAIL in that run was the prefix check comparing 23 characters against a 22-character string (fixed). OAuth through the provider proxy therefore works; the API-key fallback is not needed.
