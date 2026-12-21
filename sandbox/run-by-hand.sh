@@ -112,9 +112,14 @@ else fail "recipe failed (see $OUT/recipe.log)"; fi
 measure "recipe_wall_seconds=$(( $(date +%s) - RSTART ))"
 [ -n "$SAMPLER" ] && kill "$SAMPLER" 2>/dev/null || true
 
-# 5. bring the output home (size-capped: 50 MiB of tar, base64)
+# 5. bring the output home (size-capped: 50 MiB of tar, base64). The archive is built by the agent, so it is untrusted: it is saved, listed, and extracted
+# only when every member is a regular file or directory with a plain relative name (no symlink or hardlink, no absolute path, no "..").
 mkdir -p "$OUT/out"
-if t 300 openshell sandbox exec -n "$SBX" --no-tty --timeout 280 -- sh -c 'cd /sandbox/out && tar -cf - . | head -c 52428801 | base64 -w0' 2>"$OUT/fetch.err" | base64 -d 2>/dev/null | tar -xf - -C "$OUT/out" --no-same-owner 2>>"$OUT/fetch.err"; then :; fi
+t 300 openshell sandbox exec -n "$SBX" --no-tty --timeout 280 -- sh -c 'cd /sandbox/out && tar -cf - . | head -c 52428801 | base64 -w0' 2>"$OUT/fetch.err" | base64 -d 2>/dev/null >"$OUT/out.tar" || true
+if [ -s "$OUT/out.tar" ] && t 60 tar -tvf "$OUT/out.tar" >"$OUT/out.list" 2>>"$OUT/fetch.err"    && ! awk '{ if ($1 !~ /^[-d]/) bad = 1 } END { exit !bad }' "$OUT/out.list"    && ! t 60 tar -tf "$OUT/out.tar" | grep -Eq '(^|/)..(/|$)|^/'; then
+  t 120 tar -xf "$OUT/out.tar" -C "$OUT/out" --no-same-owner --no-same-permissions --no-overwrite-dir 2>>"$OUT/fetch.err" && pass "output archive vetted and extracted" || fail "output archive extract (see $OUT/fetch.err)"
+else fail "output archive missing or rejected (a member that is not a plain file or directory, or an unsafe name; see $OUT/out.list)"; fi
+rm -f "$OUT/out.tar"
 ls "$OUT"/out/Findings-review*.json >/dev/null 2>&1 && pass "Findings-review*.json copied out" || fail "no Findings-review*.json in the output"
 if [ -s "$OUT/out/03-apply.json" ] && [ "$(jq -r '.verify' "$OUT/out/03-apply.json" 2>/dev/null)" = PASS ]; then pass "03-apply.json verify PASS"; else fail "03-apply.json missing or verify not PASS"; fi
 
