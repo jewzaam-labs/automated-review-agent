@@ -94,7 +94,7 @@ pass "PR $PR checked out, origin/$BASE present"
 
 # The PR title, description and base, the way openshell-sandbox's sandbox.sh leaves them in the clone (pr-context.md). The review skill has no gh in the sandbox, so this is its only source of intent.
 if command -v gh >/dev/null 2>&1 && t 60 gh pr view "$PR" --repo "$SLUG" --json title,body,baseRefName >"$OUT/pr.json" 2>>"$OUT/clone.log"; then
-  { echo "# $(jq -r .title "$OUT/pr.json")"; echo; echo "**Base:** $(jq -r .baseRefName "$OUT/pr.json")"; echo; jq -r .body "$OUT/pr.json"; } >"$C/pr-context.md"
+  { echo "# $(jq -r .title "$OUT/pr.json")"; echo; echo "**Base:** $(jq -r .baseRefName "$OUT/pr.json")"; echo; jq -r .body "$OUT/pr.json" | head -c 20000; } >"$C/pr-context.md"
   pass "pr-context.md written (title, base, description)"
 else
   printf '# PR %s\n\n**Base:** %s\n' "$PR" "$BASE" >"$C/pr-context.md"; echo "SKIP PR description (no gh on this host, or gh could not read the PR): the review runs with no stated intent"
