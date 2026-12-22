@@ -22,7 +22,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SPIKE="$HERE/../spike"
 ID="ra-phase1-byhand"
 SBX="$ID"; PROV="claude-oauth-$ID"; PROFILE="claude-code-oauth-spike"
-OUT="$(mktemp -d)"; FAILS=0; PROFILE_CMD=(profile)
+# Under $HOME, not /tmp: a snap-packaged openshell CLI has its own private /tmp and cannot see the checkout it must upload ("local path does not exist"). Set RUN_DIR to move it.
+mkdir -p "${RUN_DIR:-$HOME}"; OUT="$(mktemp -d "${RUN_DIR:-$HOME}/ra-byhand.XXXXXX")"; FAILS=0; PROFILE_CMD=(profile)
 
 t() { local s=$1; shift; timeout --kill-after=5 "$s" "$@" </dev/null; }
 pass() { echo "PASS $*"; }
