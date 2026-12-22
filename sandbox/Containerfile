@@ -38,6 +38,7 @@ COPY --from=build /opt/claude /opt/claude
 COPY --from=build /opt/jewzaam-reviews /opt/jewzaam-reviews
 RUN ln -s /opt/claude/bin/claude /usr/local/bin/claude
 COPY sandbox/recipe.sh /usr/local/bin/recipe.sh
+COPY sandbox/claude-user.md /opt/recipe/claude-user.md
 COPY tools/pr-autoreview-adjudicate.txt /opt/recipe/adjudicate.txt
 COPY tools/pr-autoreview-match.txt /opt/recipe/match.txt
 COPY tools/pr-autoreview-apply.py /opt/recipe/apply.py

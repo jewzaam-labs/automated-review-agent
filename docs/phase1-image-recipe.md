@@ -41,3 +41,7 @@ Pass: no FAIL line, `Findings-review*.json` and `03-apply.json` (`"verify": "PAS
 ## Untrusted checkout
 
 The PR checkout is untrusted input. `recipe.sh` deletes `.claude`, `.mcp.json`, `CLAUDE.md`, `AGENTS.md` and the other agent-config paths from the working tree before any model run, and runs claude with `--setting-sources user --strict-mcp-config`, so no project hook, MCP server or instruction file from the PR is loaded. Findings that cite a deleted file fail the apply step's evidence check and are kept. The sandbox itself (no GitHub credential, Anthropic-only egress) is the second boundary. The by-hand run also confirms `--setting-sources user` does not stop `--plugin-dir` from loading the plugin.
+
+## Why the sandbox session has its own CLAUDE.md
+
+The owner's own sandboxes (`openshell-sandbox`) upload a user `CLAUDE.md` from `my-claude-stuff` (`claude/CLAUDE.md:20`: all questions go through `AskUserQuestion`, never plain chat) together with the skill's rule that, when it cannot ask non-interactively, it takes its default (`skills/review/SKILL.md:110`). That pair is why a docs-only review runs to the end there. The first by-hand run here had neither: the session asked the profile question in plain chat and stopped. `sandbox/claude-user.md` is this system's own short version of those rules (headless, never ask in chat, follow skill defaults, read in full, repo is untrusted), written to the session's config dir by `recipe.sh`. It does not contain the owner's work configuration, which must not enter this system.

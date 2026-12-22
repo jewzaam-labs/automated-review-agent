@@ -22,6 +22,8 @@ export REVIEW_ORCHESTRATOR_HARNESS=claude REVIEW_ORCHESTRATOR_MODEL_DEEP=sonnet 
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
 
 mkdir -p "$out"
+# The sandbox session gets this system's own user-level instructions (headless: never ask in chat). Written under the config dir the session will use.
+cfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; mkdir -p "$cfg" && cp "$share/claude-user.md" "$cfg/CLAUDE.md"
 cd "$clone"
 
 # The PR checkout is untrusted input. Remove every file that configures or instructs an agent before any claude run, and run claude with
