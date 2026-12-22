@@ -92,6 +92,14 @@ step "base ref origin/$BASE exists (branches: $(git -C "$C" branch -r 2>/dev/nul
 ' ' '))" t 30 git -C "$C" rev-parse --verify "refs/remotes/origin/$BASE"
 pass "PR $PR checked out, origin/$BASE present"
 
+# The PR title, description and base, the way openshell-sandbox's sandbox.sh leaves them in the clone (pr-context.md). The review skill has no gh in the sandbox, so this is its only source of intent.
+if command -v gh >/dev/null 2>&1 && t 60 gh pr view "$PR" --repo "$SLUG" --json title,body,baseRefName >"$OUT/pr.json" 2>>"$OUT/clone.log"; then
+  { echo "# $(jq -r .title "$OUT/pr.json")"; echo; echo "**Base:** $(jq -r .baseRefName "$OUT/pr.json")"; echo; jq -r .body "$OUT/pr.json"; } >"$C/pr-context.md"
+  pass "pr-context.md written (title, base, description)"
+else
+  printf '# PR %s\n\n**Base:** %s\n' "$PR" "$BASE" >"$C/pr-context.md"; echo "SKIP PR description (no gh on this host, or gh could not read the PR): the review runs with no stated intent"
+fi
+
 # 2. profile, provider, sandbox (as spike/run.sh)
 t 60 openshell "${PROFILE_CMD[@]}" import -f "$SPIKE/provider-profile.yaml" >"$OUT/profile-import.log" 2>&1 && pass "profile import" || { fail "profile import (see $OUT/profile-import.log; a Phase 0 profile with the same id may exist: that is fine, then re-run with it removed)"; exit 1; }
 t 60 openshell provider create --name "$PROV" --type "$PROFILE" --credential CLAUDE_CODE_OAUTH_TOKEN >"$OUT/provider.log" 2>&1 && pass "provider create" || { fail "provider create (see $OUT/provider.log)"; exit 1; }
@@ -110,19 +118,32 @@ POD="$(t 30 kubectl -n "$NS" get pods -o name 2>/dev/null | grep -F "$SBX" | hea
 : >"$OUT/top.log"
 if [ -n "$POD" ]; then ( for _ in $(seq 1 700); do timeout 15 kubectl -n "$NS" top pod "$POD" --no-headers >>"$OUT/top.log" 2>/dev/null </dev/null || true; sleep 5; done ) & SAMPLER=$!; else SAMPLER=""; fi
 
-# 4. the recipe
+# 4. the recipe, detached (setsid, output to recipe.log, exit code to rc) and polled, exactly as openshell-sandbox's pr-autoreview.py runs one: a single long
+# `sandbox exec` drops when idle, and killing the local client does not stop the command inside. Starting it is one short exec; so is each poll.
 RSTART=$(date +%s)
-if t 3400 openshell sandbox exec -n "$SBX" --no-tty --timeout 3300 \
-     --env HOME=/tmp/home --env CLAUDE_CONFIG_DIR=/tmp/home/.claude --env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 --env DISABLE_TELEMETRY=1 --env DISABLE_AUTOUPDATER=1 \
-     -- sh -c "mkdir -p /tmp/home /sandbox/files && recipe.sh '$SLUG' '$PR' 'origin/$BASE'" >"$OUT/recipe.log" 2>&1; then
-  pass "recipe exit 0"
-else fail "recipe failed (see $OUT/recipe.log)"; fi
+TOKEN="run-$RSTART"
+SBX_ENV=(--env HOME=/tmp/home --env CLAUDE_CONFIG_DIR=/tmp/home/.claude --env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 --env DISABLE_TELEMETRY=1 --env DISABLE_AUTOUPDATER=1)
+START_SH="set -e; mkdir -p /tmp/home /sandbox/files /sandbox/run; cd /sandbox/run; rm -f rc rc.tmp pid recipe.log; echo '$TOKEN' > token; cd /sandbox/source; setsid bash -c 'recipe.sh \"\$1\" \"\$2\" \"\$3\" > /sandbox/run/recipe.log 2>&1; echo \$? > /sandbox/run/rc.tmp && mv /sandbox/run/rc.tmp /sandbox/run/rc' recipe '$SLUG' '$PR' 'origin/$BASE' < /dev/null > /dev/null 2>&1 & echo \$! > /sandbox/run/pid"
+STATUS_SH='cd /sandbox/run 2>/dev/null || { echo absent; exit 0; }; if [ -f rc ]; then echo "done $(cat rc)"; exit 0; fi; p=$(cat pid 2>/dev/null); if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo running; else echo dead; fi'
+RC=""
+if t 120 openshell sandbox exec -n "$SBX" --no-tty --timeout 100 "${SBX_ENV[@]}" -- sh -c "$START_SH" >"$OUT/recipe-start.log" 2>&1; then
+  while [ $(( $(date +%s) - RSTART )) -lt 3300 ]; do
+    sleep 30
+    ST="$(t 60 openshell sandbox exec -n "$SBX" --no-tty --timeout 50 -- sh -c "$STATUS_SH" 2>/dev/null | tail -1 || true)"
+    case "$ST" in
+      "done "*) RC="${ST#done }"; break ;;
+      dead|absent) RC="dead"; break ;;
+    esac
+  done
+  t 60 openshell sandbox exec -n "$SBX" --no-tty --timeout 50 -- sh -c 'tail -n 40 /sandbox/run/recipe.log 2>/dev/null' >"$OUT/recipe.log" 2>&1 || true
+  if [ "$RC" = 0 ]; then pass "recipe exit 0"; else fail "recipe did not finish cleanly (status: ${RC:-timed out after 55 min}; see $OUT/recipe.log)"; fi
+else fail "recipe did not start (see $OUT/recipe-start.log)"; fi
 measure "recipe_wall_seconds=$(( $(date +%s) - RSTART ))"
 [ -n "$SAMPLER" ] && kill "$SAMPLER" 2>/dev/null || true
 
 # Egress the policy refused during the run: this, not guessing, decides what (if anything) to add to spike/policy.yaml. The lines are kept in denied.txt.
 t 60 openshell logs "$SBX" --since 3h >"$OUT/sandbox.log" 2>&1 || true
-grep -i 'deny|denied' "$OUT/sandbox.log" >"$OUT/denied.txt" 2>/dev/null || true
+grep -Ei 'deny|denied' "$OUT/sandbox.log" >"$OUT/denied.txt" 2>/dev/null || true
 measure "policy_denied_lines=$(wc -l <"$OUT/denied.txt") (see $OUT/denied.txt)"
 
 # 5. bring the output home. out-stats.json (written by the recipe, a few hundred bytes) comes first and on its own, so the size of what the sandbox produced is
