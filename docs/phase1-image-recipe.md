@@ -22,7 +22,7 @@ Prerequisites: WSL box with `openshell`, `kubectl`, `git`, `jq`, `curl`; Phase 0
 
 ```bash
 export IMAGE=ghcr.io/<owner>/automated-review-agent-sandbox@sha256:<digest>
-export REPO_URL=https://github.com/<owner>/<repo>.git PR=<number> BASE=main
+export REPO_URL=git@github.com:<owner>/<repo>.git PR=<number> BASE=main   # an SSH URL: the clone must never prompt for a password
 read -rs CLAUDE_CODE_OAUTH_TOKEN; export CLAUDE_CODE_OAUTH_TOKEN
 bash sandbox/run-by-hand.sh
 ```

@@ -76,6 +76,9 @@ t 60 openshell sandbox delete "$SBX" >/dev/null 2>&1 || true
 t 60 openshell provider delete "$PROV" >/dev/null 2>&1 || true
 
 # 1. the PR head, with the base branch's history, in a throwaway directory
+# The clone runs on this machine with your own git credentials; it must never stop to ask for a username or password. Use an SSH URL (git@github.com:<owner>/<repo>.git) or a
+# credential helper you already set up (gh auth setup-git). A prompt-free failure is reported below.
+export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/true SSH_ASKPASS=/bin/true GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes}"
 REPO_NAME="$(basename "${REPO_URL%.git}")"; SLUG="$(basename "$(dirname "${REPO_URL%.git}")")/$REPO_NAME"
 W="$OUT/work"; mkdir -p "$W/$REPO_NAME"
 if t 300 git clone -q "$REPO_URL" "$W/$REPO_NAME" >"$OUT/clone.log" 2>&1 \
@@ -83,7 +86,7 @@ if t 300 git clone -q "$REPO_URL" "$W/$REPO_NAME" >"$OUT/clone.log" 2>&1 \
    && t 60 git -C "$W/$REPO_NAME" checkout -q FETCH_HEAD >>"$OUT/clone.log" 2>&1 \
    && t 30 git -C "$W/$REPO_NAME" rev-parse --verify -q "origin/$BASE" >/dev/null 2>&1; then
   pass "PR $PR checked out, origin/$BASE present"
-else fail "clone/fetch of PR $PR (see $OUT/clone.log; is BASE=$BASE right?)"; exit 1; fi
+else fail "clone/fetch of PR $PR (see $OUT/clone.log): private repo? use REPO_URL=git@github.com:<owner>/<repo>.git or run gh auth setup-git; or is BASE=$BASE wrong?"; exit 1; fi
 
 # 2. profile, provider, sandbox (as spike/run.sh)
 t 60 openshell "${PROFILE_CMD[@]}" import -f "$SPIKE/provider-profile.yaml" >"$OUT/profile-import.log" 2>&1 && pass "profile import" || { fail "profile import (see $OUT/profile-import.log; a Phase 0 profile with the same id may exist: that is fine, then re-run with it removed)"; exit 1; }
