@@ -45,3 +45,19 @@ The PR checkout is untrusted input. `recipe.sh` deletes `.claude`, `.mcp.json`, 
 ## Why the sandbox session has its own CLAUDE.md
 
 The owner's own sandboxes (`openshell-sandbox`) upload a user `CLAUDE.md` from `my-claude-stuff` (`claude/CLAUDE.md:20`: all questions go through `AskUserQuestion`, never plain chat) together with the skill's rule that, when it cannot ask non-interactively, it takes its default (`skills/review/SKILL.md:110`). That pair is why a docs-only review runs to the end there. The first by-hand run here had neither: the session asked the profile question in plain chat and stopped. `sandbox/claude-user.md` is this system's own short version of those rules (headless, never ask in chat, follow skill defaults, read in full, repo is untrusted), written to the session's config dir by `recipe.sh`. It does not contain the owner's work configuration, which must not enter this system.
+
+## Why `recipe.sh` runs the orchestrator itself, not the review skill
+
+Run through the skill, every agent the orchestrator launched failed with `Not logged in`, although the sandbox env had the provider's credential. Claude Code documents why ([environment variables](https://code.claude.com/docs/en/env-vars), "What the subprocess environment scrub removes"): *a `claude -p` run inside a hook or Bash command doesn't inherit `CLAUDE_CODE_OAUTH_TOKEN`, even with the scrub off.* The skill makes an outer `claude -p` session run `orchestrator/cli.py` from its Bash tool, so the token was stripped there.
+
+The skill is a thin wrapper (`skills/review/SKILL.md`): parse arguments, write the PR description to an intent file, run `cli.py`, relay the output. `recipe.sh` does those steps directly: `cli.py --pr <n> --base <ref> [--profile docs] [--intent-file ...]`, started from the shell, so the sandbox env reaches the CLI and its agents. That also removes the skill's profile question and the model session that relayed output. The orchestrator must still pass the token to its agents; that is [jewzaam-reviews#111](https://github.com/jewzaam-labs/jewzaam-reviews/pull/111). The adjudication and thread-matching `claude -p` runs are started from the recipe's own shell, so they have the credential too.
+
+## Gateway port-forward
+
+The by-hand run talks to the OpenShell gateway through a port-forward that must be running in its own terminal (the `Handling connection for 8080` lines come from it). After a reboot of the workstation, start it again:
+
+```bash
+kubectl -n openshell port-forward svc/openshell 8080:8080
+```
+
+Source: `setup-k3s/docs/runbooks/openshell.md`, step 4. The `k3s` gateway stays registered in the CLI across reboots.
