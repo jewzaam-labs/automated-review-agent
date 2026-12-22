@@ -61,3 +61,7 @@ kubectl -n openshell port-forward svc/openshell 8080:8080
 ```
 
 Source: `setup-k3s/docs/runbooks/openshell.md`, step 4. The `k3s` gateway stays registered in the CLI across reboots.
+
+## First build
+
+`sandbox-image` built `main` at `c6566f4` successfully and the package is public. Digest: `ghcr.io/jewzaam-labs/automated-review-agent-sandbox@sha256:caf4633a239baf656b750aab3b7ee6e9696fa3b9c522ee394cb1c0f2b713943d`. Use it as `IMAGE` for the by-hand run.
