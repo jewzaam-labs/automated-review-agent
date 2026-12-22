@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # Review recipe, runs INSIDE the sandbox. Port of tools/pr-autoreview-recipe.ps1 (and of
 # jewzaam/openshell-sandbox jewzaam-review.sh). It holds no GitHub credential and posts nothing:
-# the orchestrator reads $OUT and posts.
+# the orchestrator reads the files directory and posts.
 #
-#   recipe.sh <pr-number> <base-ref> <out-dir> [prior-threads.json]
+#   recipe.sh <owner/repo> <pr-number> <base-ref> [prior-threads.json]
 #
-# CLONE (default /sandbox/repo) is the uploaded PR head checkout; <base-ref> must resolve in it
-# (for example origin/main). Exit 0 only when the Findings-review*.json files were copied to <out-dir>.
+# The PR head is checked out at /sandbox/source/<repo> (same layout as the other sandbox tooling; override CLONE) and <base-ref> must resolve in it
+# (for example origin/main). Output goes to /sandbox/files (override FILES_DIR), with out-stats.json listing every file and size so a cut-off
+# transfer is never silent. Exit 0 only when the Findings-review*.json files were copied there.
 set -euo pipefail
 
-pr="${1:?pr number}"; base_ref="${2:?base ref}"; out="${3:?out dir}"; prior="${4:-}"
-clone="${CLONE:-/sandbox/repo}"
+repo="${1:?owner/repo}"; pr="${2:?pr number}"; base_ref="${3:?base ref}"; prior="${4:-}"
+clone="${CLONE:-/sandbox/source/${repo#*/}}"
+out="${FILES_DIR:-/sandbox/files}"
 share="${RECIPE_SHARE:-/opt/recipe}"
 plugin="${PLUGIN_DIR:-/opt/jewzaam-reviews}"
 
@@ -78,3 +80,5 @@ fi
 # 4. hand the findings to the orchestrator.
 find "$clone" -maxdepth 1 -name 'Findings-review*' ! -name '*supplementary*' -exec cp -f {} "$out/" \;
 ls "$out"/Findings-review*.json >/dev/null 2>&1 || die "no findings copied"
+# 5. what is in the files directory, written last so it lists everything: the host reports it even if its transfer of the files is capped.
+find "$out" -type f ! -name out-stats.json -printf '%s %P\n' | jq -Rn '[inputs | capture("^(?<bytes>[0-9]+) (?<name>.*)$") | .bytes |= tonumber] | {files: length, bytes: (map(.bytes) | add // 0), list: .}' >"$out/out-stats.json"
