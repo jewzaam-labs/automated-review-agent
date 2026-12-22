@@ -120,6 +120,11 @@ else fail "recipe failed (see $OUT/recipe.log)"; fi
 measure "recipe_wall_seconds=$(( $(date +%s) - RSTART ))"
 [ -n "$SAMPLER" ] && kill "$SAMPLER" 2>/dev/null || true
 
+# Egress the policy refused during the run: this, not guessing, decides what (if anything) to add to spike/policy.yaml. The lines are kept in denied.txt.
+t 60 openshell logs "$SBX" --since 3h >"$OUT/sandbox.log" 2>&1 || true
+grep -i 'deny|denied' "$OUT/sandbox.log" >"$OUT/denied.txt" 2>/dev/null || true
+measure "policy_denied_lines=$(wc -l <"$OUT/denied.txt") (see $OUT/denied.txt)"
+
 # 5. bring the output home. out-stats.json (written by the recipe, a few hundred bytes) comes first and on its own, so the size of what the sandbox produced is
 # reported even when the archive is cut off. The archive is capped at MAX_OUT_BYTES: a cap with no report would silently drop findings, so exceeding it is a FAIL
 # that names the numbers. The archive is built by the agent, so it is untrusted: it is saved, listed, and extracted only when every member is a regular file or
