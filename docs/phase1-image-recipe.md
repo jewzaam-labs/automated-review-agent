@@ -14,7 +14,7 @@ Design: [design-k3s-orchestrator.md](design-k3s-orchestrator.md) (Phase 1). Phas
 
 The adjudication and thread-matching prompts and `pr-autoreview-apply.py` are copied from `tools/` at build, so the host-side and sandbox-side versions cannot drift.
 
-Recipe inputs: `recipe.sh <pr> <base-ref> <out-dir> [prior-threads.json]`, with the PR head checked out in `/sandbox/repo` (override `CLONE`) and `<base-ref>` resolving there (for example `origin/main`). The review gets the base through `--base`, so it never needs `gh`.
+Recipe inputs: `recipe.sh <owner/repo> <pr> <base-ref> [prior-threads.json]`, with the PR head checked out in `/sandbox/source/<repo>` (override `CLONE`; the same layout the other sandbox tooling uses, so more repos can sit beside it later) and output in `/sandbox/files` (override `FILES_DIR`) and `<base-ref>` resolving there (for example `origin/main`). The review gets the base through `--base`, so it never needs `gh`.
 
 ## Run it by hand on one real PR (owner, from Bob)
 
@@ -27,7 +27,7 @@ read -rs CLAUDE_CODE_OAUTH_TOKEN; export CLAUDE_CODE_OAUTH_TOKEN
 bash sandbox/run-by-hand.sh
 ```
 
-`sandbox/run-by-hand.sh` checks the image is anonymously pullable, checks out the PR head with the base branch history, creates the profile, provider and sandbox as `spike/run.sh` does, uploads the checkout to `/sandbox/repo`, runs `recipe.sh`, brings `/sandbox/out` back, and deletes its own objects (`ra-phase1-byhand`). It prints PASS, FAIL and MEASURE lines, redacts the token from every captured file at any depth (it deletes the uploaded clone rather than rewriting it), and always keeps the output directory.
+`sandbox/run-by-hand.sh` checks the image is anonymously pullable, checks out the PR head with the base branch history, creates the profile, provider and sandbox as `spike/run.sh` does, uploads the checkout to `/sandbox/source/<repo>`, runs `recipe.sh`, brings `/sandbox/files` back (capped at `MAX_OUT_BYTES`, default 50 MiB; the recipe's `out-stats.json` lists every file and size and is fetched first, so exceeding the cap is a reported FAIL, never a silent truncation), and deletes its own objects (`ra-phase1-byhand`). It prints PASS, FAIL and MEASURE lines, redacts the token from every captured file at any depth (it deletes the uploaded clone rather than rewriting it), and always keeps the output directory.
 
 Pass: no FAIL line, `Findings-review*.json` and `03-apply.json` (`"verify": "PASS"`) in the output directory, and findings that read like the laptop run for the same PR. Report the `recipe_wall_seconds` and pod peak lines: the Phase 0 numbers were for one trivial prompt, not a review. The upload and tar-retrieval forms are taken from `openshell-sandbox/scripts/pr-autoreview.py`; `sandbox upload` against this gateway is unverified.
 

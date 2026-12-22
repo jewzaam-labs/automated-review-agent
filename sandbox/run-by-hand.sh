@@ -76,11 +76,12 @@ t 60 openshell sandbox delete "$SBX" >/dev/null 2>&1 || true
 t 60 openshell provider delete "$PROV" >/dev/null 2>&1 || true
 
 # 1. the PR head, with the base branch's history, in a throwaway directory
-W="$OUT/work"; mkdir -p "$W/repo"
-if t 300 git clone -q "$REPO_URL" "$W/repo" >"$OUT/clone.log" 2>&1 \
-   && t 300 git -C "$W/repo" fetch -q origin "pull/$PR/head" >>"$OUT/clone.log" 2>&1 \
-   && t 60 git -C "$W/repo" checkout -q FETCH_HEAD >>"$OUT/clone.log" 2>&1 \
-   && t 30 git -C "$W/repo" rev-parse --verify -q "origin/$BASE" >/dev/null 2>&1; then
+REPO_NAME="$(basename "${REPO_URL%.git}")"; SLUG="$(basename "$(dirname "${REPO_URL%.git}")")/$REPO_NAME"
+W="$OUT/work"; mkdir -p "$W/$REPO_NAME"
+if t 300 git clone -q "$REPO_URL" "$W/$REPO_NAME" >"$OUT/clone.log" 2>&1 \
+   && t 300 git -C "$W/$REPO_NAME" fetch -q origin "pull/$PR/head" >>"$OUT/clone.log" 2>&1 \
+   && t 60 git -C "$W/$REPO_NAME" checkout -q FETCH_HEAD >>"$OUT/clone.log" 2>&1 \
+   && t 30 git -C "$W/$REPO_NAME" rev-parse --verify -q "origin/$BASE" >/dev/null 2>&1; then
   pass "PR $PR checked out, origin/$BASE present"
 else fail "clone/fetch of PR $PR (see $OUT/clone.log; is BASE=$BASE right?)"; exit 1; fi
 
@@ -94,8 +95,8 @@ else
   fail "sandbox create (see $OUT/create.log)"; t 30 kubectl -n "$NS" get events --sort-by=.lastTimestamp 2>/dev/null | grep -F "$SBX" | tail -8 || true; exit 1
 fi
 
-# 3. upload the checkout to /sandbox/repo (the destination is the parent: the uploaded directory's name is the target name)
-if t 600 openshell sandbox upload "$SBX" --no-git-ignore "$W/repo" /sandbox >"$OUT/upload.log" 2>&1; then pass "upload"; else fail "upload (see $OUT/upload.log)"; exit 1; fi
+# 3. upload the checkout to /sandbox/source/<repo> (the destination is the parent: the uploaded directory's name is the target name)
+if t 600 openshell sandbox upload "$SBX" --no-git-ignore "$W/$REPO_NAME" /sandbox/source >"$OUT/upload.log" 2>&1; then pass "upload"; else fail "upload (see $OUT/upload.log)"; exit 1; fi
 
 # resource sampling while the recipe runs
 POD="$(t 30 kubectl -n "$NS" get pods -o name 2>/dev/null | grep -F "$SBX" | head -1 | sed 's#^pod/##' || true)"
@@ -106,17 +107,27 @@ if [ -n "$POD" ]; then ( for _ in $(seq 1 700); do timeout 15 kubectl -n "$NS" t
 RSTART=$(date +%s)
 if t 3400 openshell sandbox exec -n "$SBX" --no-tty --timeout 3300 \
      --env HOME=/tmp/home --env CLAUDE_CONFIG_DIR=/tmp/home/.claude --env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 --env DISABLE_TELEMETRY=1 --env DISABLE_AUTOUPDATER=1 \
-     -- sh -c "mkdir -p /tmp/home /sandbox/out && recipe.sh '$PR' 'origin/$BASE' /sandbox/out" >"$OUT/recipe.log" 2>&1; then
+     -- sh -c "mkdir -p /tmp/home /sandbox/files && recipe.sh '$SLUG' '$PR' 'origin/$BASE'" >"$OUT/recipe.log" 2>&1; then
   pass "recipe exit 0"
 else fail "recipe failed (see $OUT/recipe.log)"; fi
 measure "recipe_wall_seconds=$(( $(date +%s) - RSTART ))"
 [ -n "$SAMPLER" ] && kill "$SAMPLER" 2>/dev/null || true
 
-# 5. bring the output home (size-capped: 50 MiB of tar, base64). The archive is built by the agent, so it is untrusted: it is saved, listed, and extracted
-# only when every member is a regular file or directory with a plain relative name (no symlink or hardlink, no absolute path, no "..").
+# 5. bring the output home. out-stats.json (written by the recipe, a few hundred bytes) comes first and on its own, so the size of what the sandbox produced is
+# reported even when the archive is cut off. The archive is capped at MAX_OUT_BYTES: a cap with no report would silently drop findings, so exceeding it is a FAIL
+# that names the numbers. The archive is built by the agent, so it is untrusted: it is saved, listed, and extracted only when every member is a regular file or
+# directory with a plain relative name (no symlink or hardlink, no absolute path, no "..").
+MAX_OUT_BYTES="${MAX_OUT_BYTES:-52428800}"
 mkdir -p "$OUT/out"
-t 300 openshell sandbox exec -n "$SBX" --no-tty --timeout 280 -- sh -c 'cd /sandbox/out && tar -cf - . | head -c 52428801 | base64 -w0' 2>"$OUT/fetch.err" | base64 -d 2>/dev/null >"$OUT/out.tar" || true
-if [ -s "$OUT/out.tar" ] && t 60 tar -tvf "$OUT/out.tar" >"$OUT/out.list" 2>>"$OUT/fetch.err"    && ! awk '{ if ($1 !~ /^[-d]/) bad = 1 } END { exit !bad }' "$OUT/out.list"    && ! t 60 tar -tf "$OUT/out.tar" | grep -Eq '(^|/)..(/|$)|^/'; then
+t 60 openshell sandbox exec -n "$SBX" --no-tty --timeout 50 -- sh -c 'head -c 65536 /sandbox/files/out-stats.json' >"$OUT/out-stats.json" 2>>"$OUT/fetch.err" || true
+if jq -e . "$OUT/out-stats.json" >/dev/null 2>&1; then measure "out_files=$(jq -r .files "$OUT/out-stats.json") out_bytes=$(jq -r .bytes "$OUT/out-stats.json") cap_bytes=$MAX_OUT_BYTES"
+else fail "no out-stats.json from the sandbox (the recipe did not finish; see $OUT/recipe.log)"; fi
+t 300 openshell sandbox exec -n "$SBX" --no-tty --timeout 280 -- sh -c "cd /sandbox/files && tar -cf - . | head -c $((MAX_OUT_BYTES + 1)) | base64 -w0" 2>>"$OUT/fetch.err" | base64 -d 2>/dev/null >"$OUT/out.tar" || true
+if [ "$(stat -c %s "$OUT/out.tar" 2>/dev/null || echo 0)" -gt "$MAX_OUT_BYTES" ]; then
+  fail "output truncated: the archive exceeds MAX_OUT_BYTES=$MAX_OUT_BYTES (the sandbox's own sizes are in $OUT/out-stats.json); nothing extracted, raise MAX_OUT_BYTES and re-run"
+elif [ -s "$OUT/out.tar" ] && t 60 tar -tvf "$OUT/out.tar" >"$OUT/out.list" 2>>"$OUT/fetch.err" \
+   && ! awk '{ if ($1 !~ /^[-d]/) bad = 1 } END { exit !bad }' "$OUT/out.list" \
+   && ! t 60 tar -tf "$OUT/out.tar" | grep -Eq '(^|/)\.\.(/|$)|^/'; then
   t 120 tar -xf "$OUT/out.tar" -C "$OUT/out" --no-same-owner --no-same-permissions --no-overwrite-dir 2>>"$OUT/fetch.err" && pass "output archive vetted and extracted" || fail "output archive extract (see $OUT/fetch.err)"
 else fail "output archive missing or rejected (a member that is not a plain file or directory, or an unsafe name; see $OUT/out.list)"; fi
 rm -f "$OUT/out.tar"
