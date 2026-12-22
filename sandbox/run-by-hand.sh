@@ -125,6 +125,20 @@ TOKEN="run-$RSTART"
 SBX_ENV=(--env HOME=/tmp/home --env CLAUDE_CONFIG_DIR=/tmp/home/.claude --env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 --env DISABLE_TELEMETRY=1 --env DISABLE_AUTOUPDATER=1)
 START_SH="set -e; mkdir -p /tmp/home /sandbox/files /sandbox/run; cd /sandbox/run; rm -f rc rc.tmp pid recipe.log; echo '$TOKEN' > token; cd /sandbox/source; setsid bash -c 'recipe.sh \"\$1\" \"\$2\" \"\$3\" > /sandbox/run/recipe.log 2>&1; echo \$? > /sandbox/run/rc.tmp && mv /sandbox/run/rc.tmp /sandbox/run/rc' recipe '$SLUG' '$PR' 'origin/$BASE' < /dev/null > /dev/null 2>&1 & echo \$! > /sandbox/run/pid"
 STATUS_SH='cd /sandbox/run 2>/dev/null || { echo absent; exit 0; }; if [ -f rc ]; then echo "done $(cat rc)"; exit 0; fi; p=$(cat pid 2>/dev/null); if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo running; else echo dead; fi'
+
+# Preflight, before a review is paid for: does a headless agent that the ORCHESTRATOR spawns authenticate? It calls the plugin's own run_agent (the code that launches
+# every selector, lens and validator agent, with the env it builds for them), so a credential lost between the sandbox env and those children fails here, in seconds.
+PROBE_PY='import sys
+sys.path.insert(0, "/opt/jewzaam-reviews")
+from orchestrator import backend
+r = backend.run_agent("Reply with the single word: ok", schema=None, model="focused", allowed_tools=[], cwd="/tmp")
+print("PROBE error=%s category=%s cost_usd=%s" % (r.error, r.error_category, r.cost_usd))
+sys.exit(1 if r.error else 0)'
+if t 240 openshell sandbox exec -n "$SBX" --no-tty --timeout 200 "${SBX_ENV[@]}" --env REVIEW_ORCHESTRATOR_HARNESS=claude --env REVIEW_ORCHESTRATOR_MODEL_FOCUSED=haiku -- python3 -c "$PROBE_PY" >"$OUT/agent-probe.log" 2>&1; then
+  pass "an orchestrator-spawned agent authenticates"
+else
+  fail "an orchestrator-spawned agent does not authenticate (see $OUT/agent-probe.log): not starting the review"; exit 1
+fi
 RC=""
 if t 120 openshell sandbox exec -n "$SBX" --no-tty --timeout 100 "${SBX_ENV[@]}" -- sh -c "$START_SH" >"$OUT/recipe-start.log" 2>&1; then
   while [ $(( $(date +%s) - RSTART )) -lt 3300 ]; do
