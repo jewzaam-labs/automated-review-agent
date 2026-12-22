@@ -3,8 +3,8 @@
 # The base layers match spike/Containerfile, proven in Phase 0 (docs/phase0-spike.md).
 
 ARG CLAUDE_VERSION=2.1.352
-# jewzaam/jewzaam-reviews at 0.12.20 (the version the owner's reviews ran with). Bump deliberately, in its own commit.
-ARG REVIEWS_SHA=c52d09d60f79eb7faef7ff12516848cef03a907b
+# jewzaam/jewzaam-reviews at 0.12.21: the first version whose review agents inherit CLAUDE_CODE_OAUTH_TOKEN and CLAUDE_CONFIG_DIR (jewzaam-reviews#111). Bump deliberately, in its own commit.
+ARG REVIEWS_SHA=33148b0a6b7599df10ad8997d993ba86869dd306
 
 # node 22 bookworm-slim, index digest checked 2026-12-21 (a Containerfile FROM line takes no trailing comment)
 FROM docker.io/library/node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS build
