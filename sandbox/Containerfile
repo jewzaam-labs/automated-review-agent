@@ -25,10 +25,14 @@ RUN git init -q /opt/jewzaam-reviews && cd /opt/jewzaam-reviews \
 
 # nvcr ubuntu:24.04, the OpenShell default workload base
 FROM nvcr.io/nvidia/base/ubuntu:24.04@sha256:83f1b064a50512287718d82b40a56aa22f8bf79d3031aa966cc82ae863bfa01d
-# python3-jsonschema is the plugin's only Python dependency (pyproject: jsonschema>=4.0; Ubuntu 24.04 ships 4.10).
+# The plugin imports jsonschema (>= 4.18) and referencing; Ubuntu 24.04's apt python3-jsonschema is 4.10 and has neither. They come from PyPI as pinned,
+# hash-checked wheels (sandbox/requirements.txt) into the system Python, and pip itself is purged afterwards. (openshell-sandbox's image does a plain `pip install jsonschema`.)
+COPY sandbox/requirements.txt /tmp/requirements.txt
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git jq procps python3 python3-jsonschema \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get install -y --no-install-recommends ca-certificates curl git jq procps python3 python3-pip \
+    && pip install --no-cache-dir --break-system-packages --require-hashes --only-binary=:all: -r /tmp/requirements.txt \
+    && apt-get purge -y --auto-remove python3-pip \
+    && rm -rf /var/lib/apt/lists/* /tmp/requirements.txt
 COPY --from=build /usr/local/bin/node /usr/local/bin/node
 COPY --from=build /opt/claude /opt/claude
 COPY --from=build /opt/jewzaam-reviews /opt/jewzaam-reviews
@@ -38,7 +42,7 @@ COPY tools/pr-autoreview-adjudicate.txt /opt/recipe/adjudicate.txt
 COPY tools/pr-autoreview-match.txt /opt/recipe/match.txt
 COPY tools/pr-autoreview-apply.py /opt/recipe/apply.py
 RUN chmod 0755 /usr/local/bin/recipe.sh \
-    && node --version && claude --version && git --version && python3 -c 'import jsonschema' \
+    && node --version && claude --version && git --version && python3 -c 'import jsonschema, referencing; from referencing.jsonschema import DRAFT202012' \
     && test -f /opt/jewzaam-reviews/orchestrator/cli.py
 # Non-root identity, as in the spike (the k8s driver picks its own uid; 10001 observed).
 RUN useradd -m -u 10001 -s /bin/bash -d /sandbox sandbox
