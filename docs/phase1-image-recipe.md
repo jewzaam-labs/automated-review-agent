@@ -8,7 +8,7 @@ Design: [design-k3s-orchestrator.md](design-k3s-orchestrator.md) (Phase 1). Phas
 
 | File | Purpose |
 |---|---|
-| `sandbox/Containerfile` | Image: Claude Code CLI 2.1.352, `jewzaam/jewzaam-reviews` at commit `c52d09d` (0.12.20) as a plain checkout in `/opt/jewzaam-reviews`, git, python3 with `python3-jsonschema`, jq, and the recipe. Same base layers as the Phase 0 image. |
+| `sandbox/Containerfile` | Image: Claude Code CLI 2.1.352, `jewzaam/jewzaam-reviews` at commit `c52d09d` (0.12.20) as a plain checkout in `/opt/jewzaam-reviews`, git, python3 with the plugin's `jsonschema` and `referencing` (pinned, hash-checked wheels in `sandbox/requirements.txt`), jq, and the recipe. Same base layers as the Phase 0 image. |
 | `sandbox/recipe.sh` | Runs inside the sandbox: review, adjudicate in a fresh session, apply and verify mechanically, optional thread matching, copy the `Findings-review*` files out. Holds no GitHub credential and posts nothing. Port of `tools/pr-autoreview-recipe.ps1`. |
 | `.github/workflows/sandbox-image.yml` | A pull request builds the image (a broken `Containerfile` fails in CI, not on the cluster); a push to `main` also pushes it to `ghcr.io/<owner>/automated-review-agent-sandbox:<sha>` and prints the digest in the job summary. |
 
