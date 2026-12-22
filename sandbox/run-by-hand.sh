@@ -81,12 +81,15 @@ t 60 openshell provider delete "$PROV" >/dev/null 2>&1 || true
 export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/true SSH_ASKPASS=/bin/true GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes}"
 REPO_NAME="$(basename "${REPO_URL%.git}")"; SLUG="$(basename "$(dirname "${REPO_URL%.git}")")/$REPO_NAME"
 W="$OUT/work"; mkdir -p "$W/$REPO_NAME"
-if t 300 git clone -q "$REPO_URL" "$W/$REPO_NAME" >"$OUT/clone.log" 2>&1 \
-   && t 300 git -C "$W/$REPO_NAME" fetch -q origin "pull/$PR/head" >>"$OUT/clone.log" 2>&1 \
-   && t 60 git -C "$W/$REPO_NAME" checkout -q FETCH_HEAD >>"$OUT/clone.log" 2>&1 \
-   && t 30 git -C "$W/$REPO_NAME" rev-parse --verify -q "origin/$BASE" >/dev/null 2>&1; then
-  pass "PR $PR checked out, origin/$BASE present"
-else fail "clone/fetch of PR $PR (see $OUT/clone.log): private repo? use REPO_URL=git@github.com:<owner>/<repo>.git or run gh auth setup-git; or is BASE=$BASE wrong?"; exit 1; fi
+# Each step is logged by name, so a failure says which one (an empty log used to hide it).
+C="$W/$REPO_NAME"; : >"$OUT/clone.log"
+step() { local name=$1; shift; echo "== $name" >>"$OUT/clone.log"; "$@" >>"$OUT/clone.log" 2>&1 || { fail "$name failed (see $OUT/clone.log; private repo? use REPO_URL=git@github.com:<owner>/<repo>.git or run gh auth setup-git)"; exit 1; }; }
+step "git clone $REPO_URL" t 300 git clone -q --origin origin "$REPO_URL" "$C"
+step "git fetch origin pull/$PR/head" t 300 git -C "$C" fetch -q origin "pull/$PR/head"
+step "git checkout FETCH_HEAD" t 60 git -C "$C" checkout -q FETCH_HEAD
+step "base ref origin/$BASE exists (branches: $(git -C "$C" branch -r 2>/dev/null | tr -d ' ' | tr '
+' ' '))" t 30 git -C "$C" rev-parse --verify "refs/remotes/origin/$BASE"
+pass "PR $PR checked out, origin/$BASE present"
 
 # 2. profile, provider, sandbox (as spike/run.sh)
 t 60 openshell "${PROFILE_CMD[@]}" import -f "$SPIKE/provider-profile.yaml" >"$OUT/profile-import.log" 2>&1 && pass "profile import" || { fail "profile import (see $OUT/profile-import.log; a Phase 0 profile with the same id may exist: that is fine, then re-run with it removed)"; exit 1; }
