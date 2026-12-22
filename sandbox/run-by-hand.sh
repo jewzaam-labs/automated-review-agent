@@ -143,7 +143,7 @@ measure "recipe_wall_seconds=$(( $(date +%s) - RSTART ))"
 
 # Egress the policy refused during the run: this, not guessing, decides what (if anything) to add to spike/policy.yaml. The lines are kept in denied.txt.
 t 60 openshell logs "$SBX" --since 3h >"$OUT/sandbox.log" 2>&1 || true
-grep -Ei 'deny|denied' "$OUT/sandbox.log" >"$OUT/denied.txt" 2>/dev/null || true
+grep -Ei 'deny|denied' "$OUT/sandbox.log" 2>/dev/null | grep -v 'denied_action_count=0' >"$OUT/denied.txt" || true   # the supervisor's activity summaries carry denied_action_count=0 when nothing was denied: not a denial
 measure "policy_denied_lines=$(wc -l <"$OUT/denied.txt") (see $OUT/denied.txt)"
 
 # 5. bring the output home. out-stats.json (written by the recipe, a few hundred bytes) comes first and on its own, so the size of what the sandbox produced is
