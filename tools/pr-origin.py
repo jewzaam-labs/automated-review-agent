@@ -1,5 +1,6 @@
 # Which session created a PR? Deterministic, from facts on disk: the EARLIEST top-level (or sub-agent, mapped to its parent) Claude transcript
 # that mentions the PR URL, excluding review sessions (router review threads, review worktrees). The creator prints the URL when it opens the PR.
+# Windows-only: the transcript and state paths are built with backslashes.
 # usage: python -I pr-origin.py <pr-url> [<createdAt ISO>]   -> one JSON line {session, thread, name} (thread null when the session has none)
 import glob, json, os, re, sys
 from datetime import datetime
@@ -26,6 +27,7 @@ else:
     # jewzaam-labs repos are the owner's own and PRs keep their old URL after a move between the two orgs: match the PR under either owner
     _m = re.match(r'https://github\.com/([^/]+)/([^/]+)/pull/(\d+)', url)
     needles = [url.encode()] + ([f'https://github.com/{o}/{_m.group(2)}/pull/{_m.group(3)}'.encode() for o in ('jewzaam', 'jewzaam-labs') if o != _m.group(1)] if _m and _m.group(1) in ('jewzaam', 'jewzaam-labs') else [])
+    pats = [re.compile(re.escape(n) + rb'(?!\d)') for n in needles]   # pull/12 must not match pull/123
     best = None
     for f in glob.glob(H + r'\.claude\projects\*\**\*.jsonl', recursive=True):
         if 'autoreview' in f or '--worktrees-review-' in f or 'pr-review' in f or os.path.getmtime(f) < created: continue
@@ -35,7 +37,7 @@ else:
             with open(f, 'rb') as fh: data = fh.read()
         except OSError as e:   # a transcript being rotated or locked: skip it, say so
             print(f'pr-origin: skipped {f}: {e}', file=sys.stderr); continue
-        hits = [h for h in (data.find(n) for n in needles) if h >= 0]
+        hits = [m.start() for m in (p.search(data) for p in pats) if m]
         if not hits: continue
         i = min(hits)
         ls = data.rfind(b'\n', 0, i) + 1; m = re.search(rb'"timestamp":"([^"]+)"', data[ls:data.find(b'\n', i)] if True else b'')

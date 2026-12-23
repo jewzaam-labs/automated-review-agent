@@ -65,7 +65,7 @@ if ($applyOut) { Write-Output ('step 3 (apply/verify): ' + (($applyOut -split "`
 if ($global:TimedExit -ne 0) { Write-Output "step 3 (apply/verify) failed (exit $global:TimedExit): $global:TimedErr"; exit 1 }
 # 3b. open finding threads from earlier reviews (-Prior): tie new findings to them so they are not posted again (the host filters; no model decides who posts)
 if ($Prior -and (Test-Path $Prior)) {
-  try { $priorCount = @(Get-Content $Prior -Raw -Encoding utf8 -ErrorAction Stop | ConvertFrom-Json).Count } catch { Write-Output "cannot read the prior threads file $Prior (a review without it would post repeats): $($_.Exception.Message)"; exit 1 }
+  try { $priorCount = @((Get-Content $Prior -Raw -Encoding utf8 -ErrorAction Stop | ConvertFrom-Json) | ForEach-Object { $_ }).Count } catch { Write-Output "cannot read the prior threads file $Prior (a review without it would post repeats): $($_.Exception.Message)"; exit 1 }
   if ($priorCount) {
     $mj = Join-Path $Out 'match.json'
     $mp = (Get-Content (Join-Path $PSScriptRoot 'pr-autoreview-match.txt') -Raw -Encoding utf8) + "`n`nRepository: $Clone`nNew findings file: $((Find-Findings).FullName)`nPrior open threads file: $Prior`nWrite the JSON to: $mj"

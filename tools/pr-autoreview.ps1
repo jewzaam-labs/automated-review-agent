@@ -6,11 +6,14 @@
 # Only repos with an active workflow named `automated-review`, or PRs carrying the label `automated-review`, are picked up. -Pr <url> reviews one PR now (ignores the request/backoff and the workflow gate, still needs the allowlist); -DryRun lists what would run.
 param([string]$Pr = '', [switch]$DryRun)
 $ErrorActionPreference = 'Continue'
-$root = Split-Path $PSScriptRoot -Parent; $dir = Join-Path $root 'state\pr-autoreview'; New-Item -ItemType Directory -Force $dir | Out-Null
+$root = Split-Path $PSScriptRoot -Parent; $dir = Join-Path $root 'state\pr-autoreview'; if (-not $DryRun) { New-Item -ItemType Directory -Force $dir | Out-Null }   # a dry run creates nothing
 . (Join-Path $PSScriptRoot 'board-lib.ps1'); if (-not $DryRun -and (Limit-Active)) { exit 0 }
 . (Join-Path $PSScriptRoot 'git-lib.ps1')
 . (Join-Path $PSScriptRoot 'paths.ps1')
-function Log([string]$m) { Add-Content (Join-Path $dir 'tick.log') ("{0} {1}" -f (Get-Date -Format s), $m); Write-Host $m }   # Write-Host, not Write-Output: functions that log must not return the message
+function Log([string]$m) { if (-not $DryRun) { Add-Content (Join-Path $dir 'tick.log') ("{0} {1}" -f (Get-Date -Format s), $m) }; Write-Host $m }   # Write-Host, not Write-Output: functions that log must not return the message
+# every PR url, from -Pr or from a search, must match this anchored, character-restricted form before any part of it is joined into a path (repo '..' is refused)
+$urlRx = '^https://github\.com/([A-Za-z0-9_.-]+)/(?!\.+/)([A-Za-z0-9_.-]+)/pull/(\d+)$'
+if ($Pr -and $Pr -notmatch $urlRx) { Write-Host "bad -Pr url: $Pr"; exit 2 }
 $cfg = @{ reviewer = 'jewzaam'; owners = @('jewzaam', 'jewzaam-labs') }
 # owners is the allowlist of whose PR content may reach an agent: a config that exists but cannot be read stops the tick, it never falls back to the defaults
 $cf = Join-Path $dir 'config.json'; if (Test-Path $cf) { try { $j = Get-Content $cf -Raw -Encoding utf8 | ConvertFrom-Json; if ($j.reviewer) { $cfg.reviewer = $j.reviewer }; if ($j.owners) { $cfg.owners = @($j.owners) } } catch { Log "config.json unreadable, tick stopped: $($_.Exception.Message)"; exit 1 } }
@@ -19,7 +22,7 @@ $cf = Join-Path $dir 'config.json'; if (Test-Path $cf) { try { $j = Get-Content 
 # A tick that finds every slot taken exits at once. The per-PR lock below keeps two ticks off the same PR. -Pr runs beside them, unlimited.
 $MaxParallel = 3
 $lock = $null
-if (-not $Pr) {
+if (-not $Pr -and -not $DryRun) {
   foreach ($i in 1..$MaxParallel) { try { $lock = [IO.File]::Open((Join-Path $dir "slot-$i"), 'OpenOrCreate', 'ReadWrite', 'None'); break } catch [IO.IOException] { } }   # lint-ok: a held slot is the normal busy case; any other error propagates
   if (-not $lock) { exit 0 }
 }
@@ -32,7 +35,7 @@ function Save-State([string]$key, $val) {
   if (-not $readOk) { return }
   if (Test-Path $sf) { Copy-Item $sf "$sf.bak" -Force -ErrorAction SilentlyContinue }
   if ($null -eq $val) { $cur.Remove($key) } else { $cur[$key] = $val }
-  $cur | ConvertTo-Json -Depth 4 | Set-Content $sf -Encoding utf8
+  [IO.File]::WriteAllText($sf, ($cur | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding $false))
 }
 $me = (Invoke-Timed gh @("api","user","-q",".login") 60).Trim()
 if (-not $me) { Log 'no gh login'; exit 1 }
@@ -108,7 +111,7 @@ $hasWf = @{}   # per tick: repo -> has an active `automated-review` workflow
 # (setup-k3s#145 behind two hub PRs) stayed unlabelled, and the owner could not tell whether a review was coming. Labelling is cheap and idempotent.
 if (-not $Pr -and -not $DryRun) {
   foreach ($url in ($urls | Sort-Object -Unique)) {
-    $m = [regex]::Match($url, 'github\.com/([^/]+)/([^/]+)/pull/(\d+)'); if (-not $m.Success -or $lab[$url]) { continue }
+    $m = [regex]::Match($url, $urlRx); if (-not $m.Success -or $lab[$url]) { continue }
     $owner = $m.Groups[1].Value; $repo = $m.Groups[2].Value; $n = $m.Groups[3].Value; $rk = "$owner/$repo".ToLower()
     if ($cfg.owners -notcontains $owner -or $dis[$url]) { continue }
     if (-not $hasWf.ContainsKey($rk)) {
@@ -119,7 +122,7 @@ if (-not $Pr -and -not $DryRun) {
   }
 }
 foreach ($url in ($urls | Sort-Object -Unique | Sort-Object $srt)) {   # per repo, lowest PR number first (user, 2026-12-15); plain string sort put pull/10 before pull/9
-  $m = [regex]::Match($url, 'github\.com/([^/]+)/([^/]+)/pull/(\d+)'); if (-not $m.Success) { continue }
+  $m = [regex]::Match($url, $urlRx); if (-not $m.Success) { continue }
   $owner = $m.Groups[1].Value; $repo = $m.Groups[2].Value; $n = $m.Groups[3].Value
   if ($dis[$url]) { continue }   # dismissed with the review-dismissed label
   if ($cfg.owners -notcontains $owner) { Log "skip $url (owner not in allowlist)"; continue }   # the allowlist bounds what PR content reaches an agent
@@ -211,7 +214,7 @@ foreach ($url in ($urls | Sort-Object -Unique | Sort-Object $srt)) {   # per rep
         Invoke-Timed python @("-I",$pp,"--pr",$url,"--commit",$sha,"--findings",$fj.FullName,"--automated","--submit") 300 | Out-File "$out.post" -Encoding utf8
         if ($global:TimedErr) { Add-Content "$out.post" "stderr: $global:TimedErr" -Encoding utf8 }   # why post-review failed
         if ((Test-Path $rj) -and (Test-Reviewed $url $sha) -eq $true) {
-          $rep = @(Get-Content $rj -Raw -Encoding utf8 | ConvertFrom-Json)
+          $rep = @((Get-Content $rj -Raw -Encoding utf8 | ConvertFrom-Json) | ForEach-Object { $_ })   # 5.1 hands an empty JSON array over as one object
           if ($rep.Count) {
             Invoke-Timed python @('-I',(Join-Path $PSScriptRoot 'pr-autoreview-threads.py'),'reply',$url,$rj) 180 | Out-File "$out.reply" -Encoding utf8
             if ($global:TimedExit -eq 0) { Log "rebuttal on $url ($($rep.Count) thread(s)): code owner decides, no further agent reply" } else { Log "rebuttal on $url FAILED (exit $global:TimedExit): $global:TimedErr" }
