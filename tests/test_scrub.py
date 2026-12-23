@@ -25,6 +25,13 @@ class Scrub(unittest.TestCase):
     def test_host_and_sandbox_lists_match(self):
         self.assertEqual(ps_names(), sh_names())
 
+    def test_orchestrator_list_matches(self):
+        import sys
+        sys.path.insert(0, str(ROOT))
+        from orchestrator.clone import AGENT_CONFIG_NAMES
+        self.assertEqual(set(AGENT_CONFIG_NAMES), ps_names())
+        self.assertEqual(set(AGENT_CONFIG_NAMES), sh_names())
+
     @unittest.skipUnless(POWERSHELL, "needs Windows PowerShell")
     def test_nested_config_removed_git_kept(self):
         with tempfile.TemporaryDirectory() as d:

@@ -14,7 +14,7 @@ test-lint:  ## Lint the PowerShell scripts (empty catch, unbounded native calls,
 
 # compileall, not py_compile with a glob: cmd.exe does not expand tools/*.py, so py_compile got the literal pattern on Windows
 test-compile:  ## Compile every Python script
-	$(PYTHON) -m compileall -q tools
+	$(PYTHON) -m compileall -q tools orchestrator
 
 test-py:  ## Run the Python unit tests
 	$(PYTHON) -m unittest discover -s tests -p "test_*.py"
