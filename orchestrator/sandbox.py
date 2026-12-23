@@ -13,12 +13,12 @@ from .scan import tail_lines
 # The recipe's environment, as run-by-hand.sh sets it for the start exec.
 SBX_ENV = ("HOME=/tmp/home", "CLAUDE_CONFIG_DIR=/tmp/home/.claude", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
            "DISABLE_TELEMETRY=1", "DISABLE_AUTOUPDATER=1")
-# $1 token, $2 owner/repo, $3 pr, $4 base ref. A per-attempt token so an old rc is never read as this attempt's.
+# $1 token, $2 owner/repo, $3 pr, $4 base ref, $5 prior-threads json path (empty: none). A per-attempt token so an old rc is never read as this attempt's.
 START_SH = (
     "set -e; mkdir -p /tmp/home /sandbox/files /sandbox/run; cd /sandbox/run; rm -f rc rc.tmp pid recipe.log; "
     "printf '%s' \"$1\" > token; cd /sandbox/source; "
-    "setsid bash -c 'recipe.sh \"$1\" \"$2\" \"$3\" > /sandbox/run/recipe.log 2>&1; "
-    "echo $? > /sandbox/run/rc.tmp && mv /sandbox/run/rc.tmp /sandbox/run/rc' recipe \"$2\" \"$3\" \"$4\" "
+    "setsid bash -c 'recipe.sh \"$1\" \"$2\" \"$3\" \"$4\" > /sandbox/run/recipe.log 2>&1; "
+    "echo $? > /sandbox/run/rc.tmp && mv /sandbox/run/rc.tmp /sandbox/run/rc' recipe \"$2\" \"$3\" \"$4\" \"$5\" "
     "< /dev/null > /dev/null 2>&1 & echo $! > /sandbox/run/pid"
 )
 # $1 token. Prints done <rc> | running | dead | absent.
@@ -30,6 +30,7 @@ STATUS_SH = (
 )
 TAIL_SH = "tail -n 15 /sandbox/run/recipe.log 2>/dev/null || true"
 MAX_STATUS_FAILURES = 10
+HEARTBEAT_S = 300
 
 
 class Sandbox:
@@ -63,7 +64,8 @@ class Sandbox:
         self._run("create", "gateway_unreachable", ["sandbox", "list"], 30, "gateway check")
 
     def create(self) -> None:
-        self.runner.run(["openshell", "sandbox", "delete", self.name], timeout=self.deadline.cap(60), env=self.env)  # a leftover of an earlier attempt
+        left = self.runner.run(["openshell", "sandbox", "delete", self.name], timeout=self.deadline.cap(60), env=self.env)  # a leftover of an earlier attempt
+        self.log.info("leftover sandbox cleanup", sandbox=self.name, rc=left.rc, timed_out=left.timed_out or None)  # rc != 0 is the normal "none there"
         t0 = time.monotonic()
         self.created = True  # delete even if create half-succeeded
         self._run("create", "sandbox_create_failed",
@@ -75,8 +77,13 @@ class Sandbox:
         # destination is the PARENT: the uploaded directory's name is the target name (gotcha 11); --no-git-ignore keeps pr-context.md.
         self._run("upload", "upload_failed", ["sandbox", "upload", self.name, "--no-git-ignore", str(repo_dir), "/sandbox/source"], 600, "upload")
 
-    def start_recipe(self, token: str, slug: str, pr: int, base_ref: str) -> None:
-        self._exec("run", "recipe_process_dead", START_SH, (token, slug, str(pr), f"origin/{base_ref}"), SBX_ENV, 120, "recipe start")
+    def upload_prior(self, prior_dir) -> str:
+        """Upload <prior_dir> (holding prior.json) beside the checkout; returns the path of prior.json inside the sandbox."""
+        self._run("upload", "upload_failed", ["sandbox", "upload", self.name, "--no-git-ignore", str(prior_dir), "/sandbox/source"], 300, "prior upload")
+        return f"/sandbox/source/{os.path.basename(str(prior_dir))}/prior.json"
+
+    def start_recipe(self, token: str, slug: str, pr: int, base_ref: str, prior: str = "") -> None:
+        self._exec("run", "recipe_process_dead", START_SH, (token, slug, str(pr), f"origin/{base_ref}", prior), SBX_ENV, 120, "recipe start")
 
     def status(self, token: str) -> str:
         out = self._exec("run", "gateway_unreachable", STATUS_SH, (token,), (), 60, "recipe status")
@@ -92,6 +99,7 @@ class Sandbox:
     def wait(self, token: str) -> None:
         """Poll until the recipe ends. A failed status call is retried (one dropped exec must not abandon a running review)."""
         failures = 0
+        t0 = last_beat = self.deadline.clock()
         while True:
             try:
                 st = self.status(token)
@@ -113,6 +121,10 @@ class Sandbox:
                 raise StepError("run", "recipe_process_dead", f"recipe is {st}: no exit code (killed, or the sandbox restarted)", self.log_tail())
             if self.deadline.expired():
                 raise StepError("deadline", "deadline_exceeded", "recipe still running at the deadline", self.log_tail())
+            now = self.deadline.clock()
+            if now - last_beat >= HEARTBEAT_S:  # a long review is otherwise silent between "recipe started" and its end
+                last_beat = now
+                self.log.info("recipe running", step="run", elapsed_s=round(now - t0), status=st or "unknown")
             self.sleep(min(self.poll_s, max(self.deadline.remaining(), 0.0)))
 
     def read_stats(self, cap: int):
@@ -146,5 +158,5 @@ class Sandbox:
         r = self.runner.run(["openshell", "sandbox", "delete", self.name], timeout=60, env=self.env)
         ok = r.rc == 0 and not r.timed_out
         if not ok:
-            self.log.warning("sandbox delete failed", cmd=describe(["openshell", "sandbox", "delete"]), tail=tail_lines(r.stderr, self.scanner, 3))
+            self.log.warning("sandbox delete failed", sandbox=self.name, cmd=describe(["openshell", "sandbox", "delete"]), tail=tail_lines(r.stderr, self.scanner, 3))
         return ok

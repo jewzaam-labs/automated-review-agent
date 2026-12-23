@@ -4,8 +4,10 @@ import math
 import re
 
 SHAPES = re.compile(r"sk-ant-|ghp_|github_pat_|gho_|ghs_|ghu_|ghr_", re.I)
-# '/', '-' and '.' split a candidate, so paths and hyphenated ids are not read as one long secret.
+# Two readings of the same text: split at '/', '-' and '.' (so a long secret cannot hide behind a short path prefix), and unsplit with '-' and '/'
+# kept (a url-safe or '/'-bearing secret is one run). Unsplit runs that look like paths (two or more '/') are not read as secrets.
 CANDIDATE = re.compile(r"[A-Za-z0-9+_=]{32,}")
+CANDIDATE_WHOLE = re.compile(r"[A-Za-z0-9+_=/-]{32,}")
 PLAIN_ID = re.compile(r"^[0-9a-fA-F]+$")
 MIN_SECRET_LEN = 8
 ENTROPY_BITS = 4.2  # per char; random base64 is ~5.5, English identifiers ~3.5, a git sha is hex and skipped
@@ -57,6 +59,10 @@ class Scanner:
             tok = m.group(0)
             if not PLAIN_ID.match(tok) and entropy(tok) >= ENTROPY_BITS:
                 return "high entropy"
+        for m in CANDIDATE_WHOLE.finditer(text):
+            tok = m.group(0)
+            if tok.count("/") < 2 and not PLAIN_ID.match(tok.replace("-", "")) and entropy(tok) >= ENTROPY_BITS:
+                return "high entropy"
         return None
 
     def line(self, text: str) -> str:
@@ -64,6 +70,6 @@ class Scanner:
 
 
 def tail_lines(text: str, scanner: Scanner, n: int = 15, width: int = 300) -> list:
-    """The last n lines of tool output, each cut to width chars and scanned (a hit replaces the line)."""
+    """The last n lines of tool output, each scanned whole (a hit replaces the line), then cut to width chars."""
     lines = (text or "").strip().splitlines()[-n:]
-    return [scanner.line(ln[:width]) for ln in lines]
+    return [scanner.line(ln)[:width] for ln in lines]  # scan the whole line, then cut: a secret straddling the cut must not leave a prefix

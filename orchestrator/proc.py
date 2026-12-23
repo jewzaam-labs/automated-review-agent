@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+DRAIN_S = 5.0  # how long to wait for the pipes after the tree was killed
 SECRET_ENV = ("GITHUB_TOKEN", "GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
 
 
@@ -54,7 +55,10 @@ def _tree(pid: int) -> list:
 def kill_tree(pid: int) -> None:
     """Walk /proc (killpg can be refused with EPERM, openshell-sandbox gotcha 27); taskkill /T on Windows."""
     if os.name == "nt":
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=30)
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=30)
+        except (subprocess.TimeoutExpired, OSError):
+            pass  # the caller kills the direct child too
         return
     for sig, grace in ((signal.SIGTERM, 3.0), (signal.SIGKILL, 0.0)):
         pids = _tree(pid)
@@ -77,6 +81,15 @@ class Runner:
             out, err = proc.communicate(timeout=max(timeout, 0.1))
         except subprocess.TimeoutExpired:
             kill_tree(proc.pid)
-            out, err = proc.communicate()
+            proc.kill()
+            try:
+                out, err = proc.communicate(timeout=DRAIN_S)
+            except subprocess.TimeoutExpired:  # a detached grandchild still holds the pipes: give up on the output, never wait forever
+                for pipe in (proc.stdout, proc.stderr):
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+                out = err = ""
             return Result(-1, out or "", err or "", True)
         return Result(proc.returncode, out, err)

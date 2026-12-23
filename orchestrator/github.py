@@ -9,6 +9,7 @@ from .errors import StepError
 
 PR_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/(?!\.+/)([A-Za-z0-9_.-]+)/pull/(\d+)$")
 DONE_STATES = ("COMMENTED", "CHANGES_REQUESTED", "APPROVED", "PENDING")
+ERROR_BODY_CAP = 2000
 MARKER = "jewzaam-reviews"  # in the body of every review the plugin posts
 
 
@@ -25,6 +26,7 @@ class PRMeta:
     draft: bool
     head_repo: str
     url: str
+    labels: tuple = ()
 
 
 def parse_pr_url(url: str):
@@ -40,7 +42,19 @@ def urllib_http(url, headers, timeout=60):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
-        return e.code, b""
+        try:
+            return e.code, e.read(ERROR_BODY_CAP)  # the message says rate limit, bad credentials or missing permission
+        except OSError:
+            return e.code, b""
+
+
+def _message(body) -> str:
+    """The `message` of a GitHub error body, whitespace-collapsed and capped; the logger scans the whole line, so a secret in it redacts it."""
+    try:
+        msg = json.loads(body).get("message")
+    except (ValueError, AttributeError, TypeError):
+        return ""
+    return ": " + " ".join(str(msg).split())[:200] if msg else ""
 
 
 class GitHub:
@@ -48,12 +62,13 @@ class GitHub:
         self._headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
                          "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "automated-review-orchestrator"}
         self._http, self._api = http, api
+        self._me = ""
 
     def get(self, path: str, step: str):
         try:
             status, body = self._http(self._api + path, self._headers)
             if status != 200:
-                raise StepError(step, "github_api_error", f"GET {path.split('?')[0]} answered {status}")
+                raise StepError(step, "github_api_error", f"GET {path.split('?')[0]} answered {status}{_message(body)}")
             return json.loads(body)
         except StepError:
             raise
@@ -66,16 +81,19 @@ class GitHub:
             head = d["head"]
             return PRMeta(owner, repo, number, str(head["sha"]), str(d["base"]["ref"]), str(d.get("title") or ""),
                           str(d.get("body") or ""), str(d["state"]), bool(d.get("draft")),
-                          str(((head.get("repo") or {}).get("full_name")) or ""), f"https://github.com/{owner}/{repo}/pull/{number}")
+                          str(((head.get("repo") or {}).get("full_name")) or ""), f"https://github.com/{owner}/{repo}/pull/{number}",
+                          tuple(str(x.get("name")) for x in (d.get("labels") or []) if isinstance(x, dict)))
         except (KeyError, TypeError, AttributeError):
             raise StepError(step, "github_api_error", "unexpected pull request JSON shape")
 
     def me(self, step: str = "post") -> str:
-        return str(self.get("/user", step).get("login") or "")
+        if not self._me:  # the token's own account does not change while the process runs
+            self._me = str(self.get("/user", step).get("login") or "")
+        return self._me
 
-    def review_at_head(self, owner, repo, number, sha, step: str = "post"):
-        """The state of this account's automated review at sha, or None."""
-        me = self.me(step).lower()
+    def review_at_head(self, owner, repo, number, sha, step: str = "post", login: str = ""):
+        """The state of this account's automated review at sha, or None. login: the reviewer account (default: the token's own)."""
+        me = (login or self.me(step)).lower()
         page = 1
         while page <= 20:
             rows = self.get(f"/repos/{owner}/{repo}/pulls/{number}/reviews?per_page=100&page={page}", step)

@@ -58,27 +58,33 @@ class FakeRunner:
     """Plays git and openshell. `statuses` is the sequence the recipe status call answers; `log_text` is recipe.log."""
 
     def __init__(self, files=None, statuses=("running", "done 0"), log_text="", gateway_ok=True, create_ok=True,
-                 plant_in_git_config="", tar=None, stats=None):
-        self.calls, self.envs = [], []
+                 plant_in_git_config="", tar=None, stats=None, threads=(), gh_fail=False, delete_ok=True):
+        self.calls, self.envs, self.timeouts = [], [], []
+        self.delete_ok = delete_ok
         self.files = GOOD_FILES if files is None else files
         self.statuses, self.log_text = list(statuses), log_text
         self.gateway_ok, self.create_ok, self.plant = gateway_ok, create_ok, plant_in_git_config
         self.tar = tar if tar is not None else make_tar(self.files)
         self.stats = stats
         self.deleted = 0
+        self.threads, self.gh_fail = list(threads), gh_fail  # GraphQL reviewThreads nodes
+        self.replies = []  # (comment_id, body) of rebuttals posted through gh
 
     def run(self, argv, *, timeout, env=None, cwd=None):
         argv = [str(a) for a in argv]
         self.calls.append(argv)
         self.envs.append(env or {})
+        self.timeouts.append(timeout)
         if argv[0] == "git":
             return self._git(argv, cwd)
+        if argv[0] == "gh":
+            return self._gh(argv)
         text = " ".join(argv)
         if argv[:3] == ["openshell", "sandbox", "list"]:
             return Result(0, "{}") if self.gateway_ok else Result(1, "", "connection refused")
         if argv[:3] == ["openshell", "sandbox", "delete"]:
             self.deleted += 1
-            return Result(0)
+            return Result(0) if self.delete_ok else Result(1, "", "not found")
         if argv[:3] == ["openshell", "sandbox", "create"]:
             return Result(0) if self.create_ok else Result(1, "", "boom")
         if argv[:3] == ["openshell", "sandbox", "upload"]:
@@ -94,6 +100,17 @@ class FakeRunner:
         if "tar -cf" in text:
             return Result(0, base64.b64encode(self.tar).decode())
         return Result(1, "", "unexpected: " + text[:80])
+
+    def _gh(self, argv):
+        if self.gh_fail:
+            return Result(1, "", "gh: HTTP 502")
+        if "graphql" in argv:
+            nodes = {"reviewThreads": {"nodes": self.threads, "pageInfo": {"hasNextPage": False, "endCursor": None}}}
+            return Result(0, json.dumps({"data": {"repository": {"pullRequest": nodes}}}))
+        if "POST" in argv:
+            self.replies.append((argv[4].split("/")[-2], [a for a in argv if a.startswith("body=")][0][5:]))
+            return Result(0, json.dumps({"html_url": "https://github.com/o/r/pull/7#discussion_r1"}))
+        return Result(1, "", "unexpected gh call")
 
     def _git(self, argv, cwd):
         cwd = pathlib.Path(cwd)
@@ -114,14 +131,19 @@ class FakePoster:
     def __init__(self, payload=None):
         self.payload = payload or {"body": "Automated review ... jewzaam-reviews", "comments": []}
         self.build_calls, self.post_calls, self.token_seen = 0, 0, []
+        self.timeouts = []
+        self.findings_seen = []  # the findings file as post-review.py would read it
 
-    def build(self, pr_url, sha, findings, token, cwd, timeout=300):
+    def build(self, pr_url, sha, findings, token, cwd, timeout=300, log=None):
         self.build_calls += 1
+        self.timeouts.append(timeout)
+        self.findings_seen.append(json.loads(pathlib.Path(findings).read_text(encoding="utf-8")))
         self.token_seen.append(token)
         return self.payload
 
-    def post(self, pr_url, sha, findings, token, cwd, timeout=300):
+    def post(self, pr_url, sha, findings, token, cwd, timeout=300, log=None):
         self.post_calls += 1
+        self.timeouts.append(timeout)
 
 
 def make_http(state="open", reviews=None, head=SHA):

@@ -9,14 +9,15 @@ from .errors import StepError
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
 SEVERITIES = ("critical", "important", "suggestion", "needs-review")
-EXPECTED = re.compile(r"^(Findings-review[A-Za-z0-9._-]*\.(json|md)|03-apply\.json)$")
+# match.json: the thread-matching step's answer (only present when earlier findings are open as threads); untrusted like the rest.
+EXPECTED = re.compile(r"^(Findings-review[A-Za-z0-9._-]*\.(json|md)|03-apply\.json|match\.json)$")
 
 
 def _plain(name: str) -> str:
     """The member's relative name, or StepError: no absolute path, no '..', no drive or backslash tricks."""
     p = PurePosixPath(name)
     if name.startswith(("/", "\\")) or ":" in name or "\\" in name or ".." in p.parts:
-        raise StepError("collect", "outputs_invalid", "archive member has an unsafe name")
+        raise StepError("collect", "outputs_invalid", f"archive member has an unsafe name: {name[:80]!r}")
     return "/".join(x for x in p.parts if x != ".")
 
 
@@ -35,7 +36,7 @@ def extract(raw: bytes, dest: Path, cap: int) -> list:
         for m in members:
             _plain(m.name)
             if not (m.isreg() or m.isdir()):
-                raise StepError("collect", "outputs_invalid", "archive has a member that is not a plain file or directory")
+                raise StepError("collect", "outputs_invalid", f"archive member is not a plain file or directory: {m.name[:80]!r}")
             declared += m.size if m.isreg() else 0
         if declared > cap:
             raise StepError("collect", "outputs_over_cap", f"archive declares {declared} bytes, cap is {cap}")
