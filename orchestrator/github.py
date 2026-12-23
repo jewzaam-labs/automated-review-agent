@@ -2,6 +2,7 @@
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
@@ -36,10 +37,23 @@ def parse_pr_url(url: str):
     return m.group(1), m.group(2), int(m.group(3))
 
 
+class _SameHostHttps(urllib.request.HTTPRedirectHandler):
+    """The bearer token must not leave the original https host: any other redirect target is refused (the 3xx then surfaces as an HTTPError)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        if new.scheme != "https" or new.netloc.lower() != old.netloc.lower():
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SameHostHttps)
+
+
 def urllib_http(url, headers, timeout=60):
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _OPENER.open(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         try:

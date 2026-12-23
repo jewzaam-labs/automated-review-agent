@@ -34,6 +34,7 @@ class Config:
     post: bool = False
     plugin_dir: str = "/opt/jewzaam-reviews"
     reviewer_login: str = ""  # the account whose reviews and threads count; empty = the token's own user
+    cleanup: bool = False  # watch mode: remove the whole run directory after each review
 
 
 @dataclass
@@ -95,6 +96,7 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         prior = th.fetch(meta.url, me)
         log.info("open finding threads", count=len(prior))
         run_id = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
+        log = log.bind(run_id=run_id)
         run_dir = cfg.work_dir / run_id
         stage = run_dir / "stage"
         repo_dir = clone_mod.clone(deps.runner, log, deps.scanner, meta, cfg.token, stage, deadline)
@@ -105,6 +107,7 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         done("strip")
 
         name = sandbox_name(f"{owner}/{repo}", pr, meta.head_sha)
+        log = log.bind(sandbox=name)  # the failure line must carry what the other lines carry
         box = Sandbox(deps.runner, log, deps.scanner, deadline, name, cfg.image, cfg.provider, cfg.policy, cfg.gateway, deps.sleep, cfg.poll_s)
         begin("create")
         box.check_gateway()
@@ -124,10 +127,10 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
 
         begin("run")
         attempt = uuid.uuid4().hex[:12]
-        rlog = log.bind(attempt=attempt)
-        box.log = rlog
+        log = log.bind(attempt=attempt)
+        box.log = log
         box.start_recipe(attempt, f"{owner}/{repo}", pr, meta.base_ref, prior_path)
-        rlog.info("recipe started")
+        log.info("recipe started")
         box.wait(attempt)
         done("run")
 
@@ -151,6 +154,7 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         replies = run_dir / "replies.json"
         if prior:
             log.info("threads filtered", detail=th.filter(findings, match, prior_file, replies))
+            counts = outputs.count_severities(findings)  # what is posted, not what the sandbox produced
         payload = deps.poster.build(meta.url, meta.head_sha, findings, cfg.token, run_dir / "poster", timeout=deadline.cap(300), log=log)
         text = json.dumps(payload)
         hit = deps.scanner.hit(text)
@@ -182,8 +186,8 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
             box.delete()
         elif box:
             log.info("sandbox kept", sandbox=box.name)
-        if run_dir and not cfg.keep_sandbox:
-            shutil.rmtree(run_dir / "stage", ignore_errors=True)  # the untrusted clone
+        if run_dir and not cfg.keep_sandbox:  # the untrusted clone always; the whole run dir too in watch mode, or the pod's /work fills up (one-shot keeps would-post.json)
+            shutil.rmtree(run_dir if cfg.cleanup else run_dir / "stage", ignore_errors=True)
 
 
 def _rebut(log: Log, deps: Deps, th, url: str, replies) -> int:

@@ -63,6 +63,13 @@ def _load(path: Path):
         raise StepError("validate", "outputs_invalid", f"{path.name} is not valid JSON")
 
 
+def count_severities(findings: Path) -> dict:
+    counts = {}
+    for i in _load(findings).get("findings", []):
+        counts[i["severity"]] = counts.get(i["severity"], 0) + 1
+    return counts
+
+
 def validate(out: Path, pr: int):
     """(findings json path, severity counts). Needs the findings json and its .md (the poster reads both) and 03-apply.json with verify PASS."""
     exact = out / f"Findings-review-pr-{pr}.json"
