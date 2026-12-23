@@ -1,2 +1,4 @@
 *.sh text eol=lf
 spike/* text eol=lf
+Makefile text eol=lf
+*.mk text eol=lf

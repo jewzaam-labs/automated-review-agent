@@ -37,8 +37,8 @@ jobs:
           # and cannot be resolved: they block until a push gets a review without them.
           hdr='^#### [CI][0-9]+:'
           loose=$(printf '%s\n' "$body" | grep -Ec "$hdr" || true)
-          # Inline findings are review threads, from this and earlier reviews. One thread open = blocked, whoever left it open:
-          # the author resolves a thread by fixing it, a code owner decides the rest. Nothing here resolves a thread.
+          # Inline findings are review threads, from this and earlier reviews. One open thread started by REVIEWER (not a suggestion) = blocked:
+          # the author resolves a thread by fixing it, a code owner decides the rest. Threads other people start do not gate (standard: build/automated-review.md).
           # A thread by the reviewer that is not a recognised finding blocks too (fail closed on format drift).
           # A failed query must fail the gate: in a pipeline gh's exit status is lost and jq would count zero threads, so the answer is read in two steps.
           threads=$(gh api graphql --paginate -F owner="${REPO%/*}" -F name="${REPO#*/}" -F pr="$PR" -f query='

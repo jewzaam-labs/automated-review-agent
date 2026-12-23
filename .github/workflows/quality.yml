@@ -19,8 +19,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: PowerShell scripts parse
-        shell: pwsh
-        run: ./tests/parse.ps1
-      - name: Python scripts compile
-        run: python3 -m py_compile tools/*.py
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.14'
+      - name: Check (parse, lint, compile)
+        run: make check PWSH=pwsh
+  windows:
+    # The scripts run under Windows PowerShell 5.1: parse and lint them with it.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Parse and lint on PowerShell 5.1
+        shell: powershell
+        run: |
+          ./tests/parse.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./tests/lint.ps1
+          exit $LASTEXITCODE
