@@ -72,7 +72,7 @@ Blank lines and comments (`#` at the start or after whitespace) are ignored. A l
 
 ## Ports and probes
 
-- `8080/tcp` (`ORCH_HEALTH_PORT`): `GET /healthz` returns 200 while the loop finished a tick within 3 times `ORCH_POLL_S` (and for that long after start), else 503. Use it as the **liveness** probe (for example `periodSeconds: 30`, `failureThreshold: 3`). There is no readiness need and no other endpoint (no metrics yet).
+- `8080/tcp` (`ORCH_HEALTH_PORT`): `GET /healthz` returns 200 while the loop finished a tick within 3 times `ORCH_POLL_S` (and for that long after start; every finished GitHub request on the loop counts as progress, so a slow PR does not make it stale), else 503. Use it as the **liveness** probe (for example `periodSeconds: 30`, `failureThreshold: 3`). There is no readiness need and no other endpoint (no metrics yet).
 - Nothing else listens. No Service or Ingress is needed; the probe is kubelet's.
 
 ## Resources (estimates, not measured)
