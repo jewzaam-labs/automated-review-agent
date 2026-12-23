@@ -16,7 +16,7 @@ if (Test-Path $sf) { try { $j = Get-Content $sf -Raw -Encoding utf8 | ConvertFro
 if ($stateBad) { exit 1 }   # unreadable state: send nothing and keep the file as it is. The next run retries; going on would repeat every notice every run and reset `since`
 function Save-State {
   $tmp = "$sf.tmp"
-  try { $st | ConvertTo-Json -Depth 4 | Set-Content $tmp -Encoding utf8 -ErrorAction Stop; Move-Item $tmp $sf -Force -ErrorAction Stop }
+  try { [IO.File]::WriteAllText($tmp, ($st | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding $false)); Move-Item $tmp $sf -Force -ErrorAction Stop }
   catch { Log-Notify "state save failed: $($_.Exception.Message)"; $script:hadFail = $true; Remove-Item $tmp -Force -ErrorAction SilentlyContinue }   # SilentlyContinue: best-effort temp cleanup
 }
 # True when the base branch has a merge_queue rule: the queue rebases and validates a PR itself, so being behind is not a reason to rebase.
@@ -38,7 +38,7 @@ if ($cfg.channelId -notmatch '^\d+$') { Log-Notify 'discord\config.json has no n
 function Send-To([string]$text, [string]$target, [switch]$Ping) {
   if ($DryRun) { Write-Output "DRY -> $target : $text"; $script:SendOk = $true; return }
   $f = Join-Path $env:TEMP ("prn-{0}.json" -f [guid]::NewGuid().ToString('N'))
-  try { @{ cwd = 'pr-review'; last_assistant_message = $text; target = $target; mention = [bool]$Ping } | ConvertTo-Json | Set-Content $f -Encoding utf8 -ErrorAction Stop } catch { $script:SendOk = $false; Log-Notify "notify payload write failed: $($_.Exception.Message)"; return }
+  try { [IO.File]::WriteAllText($f, (@{ cwd = 'pr-review'; last_assistant_message = $text; target = $target; mention = [bool]$Ping } | ConvertTo-Json), (New-Object Text.UTF8Encoding $false)) } catch { $script:SendOk = $false; Log-Notify "notify payload write failed: $($_.Exception.Message)"; return }
   $null = Invoke-Timed $Paths.NodeExe @((Join-Path $root 'discord\notify.js'), 'answer', $f) 60
   $script:SendOk = ($global:TimedExit -eq 0)   # notify.js exits non-zero when the post failed
   if (-not $script:SendOk) { Log-Notify "notify.js failed (exit $global:TimedExit) -> ${target}: $global:TimedErr" }
