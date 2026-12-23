@@ -46,19 +46,19 @@ class Sandbox:
         self.env = clean_env(extra)
         self.created = False
 
-    def _run(self, step, reason, argv, timeout, what):
-        r = self.runner.run(["openshell", *argv], timeout=self.deadline.cap(timeout), env=self.env)
-        if r.timed_out and self.deadline.expired():
+    def _run(self, step, reason, argv, timeout, what, capped=True):
+        r = self.runner.run(["openshell", *argv], timeout=self.deadline.cap(timeout) if capped else timeout, env=self.env)
+        if capped and r.timed_out and self.deadline.expired():
             raise StepError("deadline", "deadline_exceeded", f"{what} cut off by the overall deadline")
         if r.timed_out or r.rc != 0:
             raise StepError(step, reason, f"{what} " + ("timed out" if r.timed_out else f"failed (exit {r.rc})"),
                             tail_lines(r.stderr or r.stdout, self.scanner))
         return r.stdout
 
-    def _exec(self, step, reason, script, args=(), env=(), timeout=100, what="exec"):
+    def _exec(self, step, reason, script, args=(), env=(), timeout=100, what="exec", capped=True):
         flags = [x for e in env for x in ("--env", e)]
         return self._run(step, reason, ["sandbox", "exec", "-n", self.name, "--no-tty", "--timeout", str(int(max(timeout - 10, 5))),
-                                        *flags, "--", "sh", "-c", script, "sh", *args], timeout, what)
+                                        *flags, "--", "sh", "-c", script, "sh", *args], timeout, what, capped)
 
     def check_gateway(self) -> None:
         self._run("create", "gateway_unreachable", ["sandbox", "list"], 30, "gateway check")
@@ -91,8 +91,8 @@ class Sandbox:
         return lines[-1].strip() if lines else ""
 
     def log_tail(self) -> list:
-        try:
-            return tail_lines(self._exec("run", "other", TAIL_SH, (), (), 60, "log tail"), self.scanner)
+        try:  # its own short bound, not the deadline's: it runs exactly when the deadline has expired
+            return tail_lines(self._exec("run", "other", TAIL_SH, (), (), 30, "log tail", capped=False), self.scanner)
         except StepError as e:
             self.log.warning("recipe log tail unavailable", reason=e.reason, detail=e.detail)
             return []
@@ -106,8 +106,8 @@ class Sandbox:
                 st = self.status(token)
                 failures = 0
             except StepError as e:
-                if e.step == "deadline":
-                    raise
+                if e.step == "deadline":  # the status call itself ran into the deadline: still fetch the tail
+                    raise StepError("deadline", "deadline_exceeded", "recipe still running at the deadline", self.log_tail()) from e
                 failures += 1
                 self.log.warning("status check failed", reason=e.reason, detail=e.detail, consecutive=failures)
                 if failures >= MAX_STATUS_FAILURES:
