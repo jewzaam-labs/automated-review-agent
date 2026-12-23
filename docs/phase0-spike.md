@@ -235,7 +235,7 @@ Not checked against `--help` or docs; confirm at the first failure rather than a
 - `binaries` glob matching of `/opt/claude/**` against the real path of the `claude` node script or native binary; node is matched by `/usr/local/bin/node`. If the install layout of 2.1.352 differs (native binary somewhere else), the credential will not be injected; `readlink -f "$(command -v claude)"` inside the sandbox shows the path.
 - `shellcheck` was not run (not installed where this was written): `bash -n` only. Run `shellcheck spike/run.sh` before use.
 - The `claude -p` flags `--max-turns` and `--no-session-persistence` were checked against the Claude Code CLI reference; model choice is left to the default.
-- Node 22 and the base image digests are tags, not digests; pin them in Phase 1.
+- Node 22 and the base images were tags when this list was written. Both Containerfiles now pin them by digest.
 
 ## Result (run 2026-12-21)
 
