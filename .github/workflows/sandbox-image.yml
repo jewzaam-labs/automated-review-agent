@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
     paths: ['sandbox/**', 'tools/pr-autoreview-adjudicate.txt', 'tools/pr-autoreview-match.txt', 'tools/pr-autoreview-apply.py', '.github/workflows/sandbox-image.yml']
+  merge_group:
   pull_request:
     branches: [main]
     paths: ['sandbox/**', 'tools/pr-autoreview-adjudicate.txt', 'tools/pr-autoreview-match.txt', 'tools/pr-autoreview-apply.py', '.github/workflows/sandbox-image.yml']
@@ -18,7 +19,24 @@ permissions:
   contents: read
 
 jobs:
+  # Builds PR-controlled content (Containerfile, recipe.sh, requirements.txt): read-only token, no push.
   build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Recipe shell syntax
+        run: for f in sandbox/*.sh; do bash -n "$f"; done
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: sandbox/Containerfile
+          push: false
+  # Only after a push to main: the one job with a write token.
+  publish:
+    if: github.event_name == 'push'
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -27,24 +45,21 @@ jobs:
       IMAGE: ghcr.io/${{ github.repository_owner }}/automated-review-agent-sandbox
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Recipe shell syntax
-        run: for f in sandbox/*.sh; do bash -n "$f"; done
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Log in to GHCR
-        if: github.event_name == 'push'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Build (and push on main)
+      - name: Build and push
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: sandbox/Containerfile
-          push: ${{ github.event_name == 'push' }}
+          push: true
           tags: ${{ env.IMAGE }}:${{ github.sha }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
       - name: Digest
-        if: github.event_name == 'push'
         run: echo "Deploy ${IMAGE}@${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
