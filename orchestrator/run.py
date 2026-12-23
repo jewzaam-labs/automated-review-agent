@@ -187,7 +187,9 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         elif box:
             log.info("sandbox kept", sandbox=box.name)
         if run_dir and not cfg.keep_sandbox:  # the untrusted clone always; the whole run dir too in watch mode, or the pod's /work fills up (one-shot keeps would-post.json)
-            shutil.rmtree(run_dir if cfg.cleanup else run_dir / "stage", ignore_errors=True)
+            # a dry run keeps would-post.json, the file it reports; a failed run has none, so its dir goes too
+            whole = cfg.cleanup and (cfg.post or not (run_dir / "would-post.json").exists())
+            shutil.rmtree(run_dir if whole else run_dir / "stage", ignore_errors=True)
 
 
 def _rebut(log: Log, deps: Deps, th, url: str, replies) -> int:

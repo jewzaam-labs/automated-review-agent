@@ -17,18 +17,21 @@ def _env(name, default=""):
     return os.environ.get(name, default)
 
 
-def _num(name, default, cast, problems, minimum=0):
-    """A numeric ORCH_* setting: unset or empty is the default; text that is not a number (or is below the minimum) is a configuration problem, not a traceback."""
-    raw = _env(name).strip()
+def _num(name, default, cast, problems, minimum=0, maximum=None, raw=None):
+    """A numeric setting (ORCH_* env, or `raw` from a flag): unset or empty is the default; text that is not a finite number, or is outside minimum..maximum, is a configuration problem, not a traceback."""
+    raw = (_env(name) if raw is None else str(raw)).strip()
     if not raw:
         return default
     try:
         v = cast(raw)
-    except ValueError:
+    except (ValueError, OverflowError):
         problems.append(f"{name} (not a number)")
         return default
-    if v < minimum:
-        problems.append(f"{name} (below {minimum})")
+    if v != v or v in (float("inf"), float("-inf")):
+        problems.append(f"{name} (not finite)")
+        return default
+    if v < minimum or (maximum is not None and v > maximum):
+        problems.append(f"{name} (outside {minimum}..{maximum if maximum is not None else 'any'})")
         return default
     return v
 
@@ -42,7 +45,7 @@ def main(argv=None, deps=None, stream=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m orchestrator",
                                  description="Review one pull request (--pr) or a worklist of them (--watch) in OpenShell sandboxes.")
     ap.add_argument("--pr", default="", help="https://github.com/<owner>/<repo>/pull/<n>")
-    ap.add_argument("--watch", default=_env("ORCH_WATCH_FILE"), help="file of PR urls, re-read every ORCH_POLL_S seconds (env ORCH_WATCH_FILE)")
+    ap.add_argument("--watch", default="", help="file of PR urls, re-read every ORCH_POLL_S seconds (env ORCH_WATCH_FILE; an explicit --pr overrides the env value)")
     ap.add_argument("--post", action="store_true", help="post the review (one-shot default: dry run, writes would-post.json only; watch default: post, ORCH_POST=0 for a dry run)")
     ap.add_argument("--keep-sandbox", action="store_true")
     ap.add_argument("--work-dir", default=_env("ORCH_WORK_DIR") or os.path.join(os.path.expanduser("~"), "orchestrator-work"))
@@ -53,16 +56,18 @@ def main(argv=None, deps=None, stream=None) -> int:
     ap.add_argument("--deadline-s", type=float, default=None)
     ap.add_argument("--max-out-bytes", type=int, default=None)
     a = ap.parse_args(argv)
+    if not a.watch and not a.pr:  # the image bakes ORCH_WATCH_FILE in; a debug one-shot with --pr must still work
+        a.watch = _env("ORCH_WATCH_FILE")
     token = os.environ.get("GITHUB_TOKEN", "")
     scanner = Scanner([token, _env("CLAUDE_CODE_OAUTH_TOKEN"), _env("ANTHROPIC_API_KEY")])
     log = Log(scanner, stream or sys.stdout)
     problems = []
-    deadline_s = a.deadline_s if a.deadline_s is not None else _num("ORCH_DEADLINE_S", 7200.0, float, problems, 1)
-    max_out = a.max_out_bytes if a.max_out_bytes is not None else _num("ORCH_MAX_OUT_BYTES", 50 * 1024 * 1024, int, problems, 1)
+    deadline_s = _num("--deadline-s" if a.deadline_s is not None else "ORCH_DEADLINE_S", 7200.0, float, problems, 1, raw=a.deadline_s)
+    max_out = _num("--max-out-bytes" if a.max_out_bytes is not None else "ORCH_MAX_OUT_BYTES", 50 * 1024 * 1024, int, problems, 1, raw=a.max_out_bytes)
     recipe_poll_s = _num("ORCH_POLL_INTERVAL_S", 30.0, float, problems, 0.1)
     poll_s = _num("ORCH_POLL_S", 60.0, float, problems, 1)
-    max_parallel = _num("ORCH_MAX_PARALLEL", 2, int, problems, 1)
-    health_port = _num("ORCH_HEALTH_PORT", 8080, int, problems, 0)
+    max_parallel = _num("ORCH_MAX_PARALLEL", 2, int, problems, 1, 64)
+    health_port = _num("ORCH_HEALTH_PORT", 8080, int, problems, 0, 65535)
     grace_s = _num("ORCH_GRACE_S", 25.0, float, problems, 0)
     problems += [n for n, v in (("GITHUB_TOKEN", token), ("--image/OPENSHELL_IMAGE", a.image), ("--provider/OPENSHELL_PROVIDER", a.provider),
                                 ("--policy/OPENSHELL_POLICY", a.policy)) if not v]

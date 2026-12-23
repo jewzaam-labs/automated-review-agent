@@ -86,7 +86,7 @@ class Pipeline(unittest.TestCase):
         self.assertTrue(Path(out.would_post).is_file())  # one-shot keeps what it reports
         tmp2 = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp2, True)
-        cfg, deps, log, buf, *_ = F.build(tmp2)
+        cfg, deps, log, buf, *_ = F.build(tmp2, post=True, http=F.make_http(reviews=F.GOOD_REVIEW))  # a posting watch run; a dry run keeps would-post.json (round 3 I4)
         cfg.cleanup = True
         run_review(cfg, deps, F.URL, log)
         self.assertEqual(list(tmp2.iterdir()), [])
