@@ -77,10 +77,14 @@ class GitHub:
                          "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "automated-review-orchestrator"}
         self._http, self._api = http, api
         self._me = ""
+        self.beat = lambda: None  # the watcher sets this: called after every GET (liveness)
 
     def get(self, path: str, step: str):
         try:
-            status, body = self._http(self._api + path, self._headers)
+            try:
+                status, body = self._http(self._api + path, self._headers)
+            finally:
+                self.beat()
             if status != 200:
                 raise StepError(step, "github_api_error", f"GET {path.split('?')[0]} answered {status}{_message(body)}")
             return json.loads(body)

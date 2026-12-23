@@ -15,6 +15,7 @@ from .scan import tail_lines
 
 DEFAULT_OWNERS = ("jewzaam", "jewzaam-labs", "thelenorith")
 PLATFORM_REASONS = ("gateway_unreachable", "github_api_error")  # the platform's fault: retried on the next tick, never remembered
+CLONE_TRIES = 3  # clone_failed mixes a flaky git fetch with deterministic causes: tried this many times per head, then remembered
 DISMISS_LABEL = "review-dismissed"
 COMMENT = re.compile(r"(?:^|\s)#")
 
@@ -45,12 +46,15 @@ class Watcher:
         self.cfg, self.deps, self.log, self.path = cfg, deps, log, path
         self.owners, self.poll_s, self.max_parallel, self.grace_s = tuple(owners), poll_s, max(1, max_parallel), grace_s
         self.review, self.clock = review, clock
+        deps.github.beat = self._beat  # every finished GitHub request on the tick thread is progress (a PR with many pages is slow, not stuck)
         self.spawn = spawn or self._thread
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.inflight = {}   # key -> thread; guarded by lock
         self.failed = {}     # key -> head sha of a review that failed with a step error (not retried until the head changes)
         self.reviewed = {}   # key -> head sha this process already reviewed (a dry run posts nothing, so GitHub cannot say)
+        self.clone_tries = {}  # key -> (head sha, clone_failed count at that head)
+        self._tick_thread = None
         self.last_tick = clock()  # liveness: the process counts as alive for a full window after start
 
     @staticmethod
@@ -58,6 +62,10 @@ class Watcher:
         t = threading.Thread(target=fn, daemon=True)  # daemon: a stop must not wait for a review (it runs detached in its sandbox)
         t.start()
         return t
+
+    def _beat(self) -> None:
+        if threading.get_ident() == self._tick_thread:  # review threads call GitHub too; they must not mask a stuck tick
+            self.last_tick = self.clock()
 
     def healthy(self) -> bool:
         return self.clock() - self.last_tick <= 3 * self.poll_s
@@ -75,6 +83,7 @@ class Watcher:
             return None
 
     def tick(self) -> None:
+        self._tick_thread = threading.get_ident()
         self.last_tick = self.clock()  # liveness is progress through the list, not the length of a whole tick
         text = self._read()
         if text is not None:
@@ -123,16 +132,23 @@ class Watcher:
             if key in self.inflight:
                 self.inflight[key] = t
 
+    def _clone_try(self, key: str, head: str) -> int:
+        n = (self.clone_tries[key][1] if self.clone_tries.get(key, ("",))[0] == head else 0) + 1
+        self.clone_tries[key] = (head, n)
+        return n
+
     def _run(self, key: str, url: str) -> None:
         try:
             out = self.review(self.cfg, self.deps, url, self.log)
             if out.ok:
                 self.reviewed[key] = out.head_sha
                 self.failed.pop(key, None)
+            elif out.reason == "clone_failed" and out.head_sha and self._clone_try(key, out.head_sha) < CLONE_TRIES:
+                pass  # maybe a flaky fetch: left unremembered, retried next tick
             elif out.reason not in PLATFORM_REASONS and out.head_sha:
                 self.failed[key] = out.head_sha
             self.log.info("finished", url=url, ok=out.ok, step=out.step or None, reason=out.reason or None, posted=out.posted,
-                          retry=(not out.ok and out.reason in PLATFORM_REASONS) or None)
+                          retry=(not out.ok and self.failed.get(key) != out.head_sha) or None)
         except Exception as e:  # noqa: BLE001 - run_review reports its own failures; this is the last line of defence
             self.log.error("finished", url=url, ok=False, reason="other", **self._crash(e))
         finally:

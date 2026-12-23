@@ -139,6 +139,8 @@ The orchestrator serves `/metrics` (Prometheus text format) on its own port, scr
 
 `clone_failed`, `agent_config_strip_failed`, `credential_in_tree`, `sandbox_create_failed`, `upload_failed`, `recipe_nonzero_exit`, `recipe_process_dead`, `deadline_exceeded`, `outputs_missing`, `outputs_invalid`, `outputs_over_cap`, `secret_scan_hit`, `post_not_visible`, `gateway_unreachable`, `github_api_error`, `other`.
 
+Note: `clone_failed` covers git fetch failures, which may be transient network; the Phase 2 watcher retries it up to 3 times per head, then treats it as deterministic.
+
 Anything else (error text, exception messages, PR numbers, branch names, SHAs, attempt tokens) is never a label value; it goes in the log line only (see Logging). An unrecognised failure is counted as `other` and logged in full detail, and a recurring `other` is the signal to add a reason to the set. A test in Phase 3 fails if a failure path emits a label value outside the set.
 
 The token expiry gauge comes from the `github-authentication-token-expiration` response header when GitHub returns it (unverified), and otherwise from an expiry date kept next to the SealedSecret in the Application's config. Either way the metric exists.
