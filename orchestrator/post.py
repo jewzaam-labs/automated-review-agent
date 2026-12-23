@@ -20,27 +20,29 @@ class Poster:
     def _argv(self, pr_url, sha, findings, extra):
         return [self.python, "-I", str(self.script), "--pr", pr_url, "--commit", sha, "--findings", str(findings), "--automated", "--submit", *extra]
 
-    def _run(self, argv, token, cwd, timeout):
+    def _run(self, argv, token, cwd, timeout, log=None):
         if not self.script.is_file():
-            raise StepError("post", "other", "post-review.py not found (set REVIEWS_PLUGIN_DIR)")
+            raise StepError("post", "other", f"post-review.py not found at {self.script} (set REVIEWS_PLUGIN_DIR)")
         env = clean_env({"GITHUB_TOKEN": token, "GH_TOKEN": token, "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1"})
         Path(cwd).mkdir(parents=True, exist_ok=True)
         r = self.runner.run(argv, env=env, cwd=str(cwd), timeout=timeout)
         if r.timed_out or r.rc != 0:
             raise StepError("post", "github_api_error", "post-review.py " + ("timed out" if r.timed_out else f"failed (exit {r.rc})"),
                             tail_lines(r.stderr or r.stdout, self.scanner))
+        if log and r.stderr.strip():  # warnings of a successful run (a head mismatch, for one)
+            log.info("post-review.py wrote to stderr", tail=tail_lines(r.stderr, self.scanner))
         return r.stdout
 
-    def build(self, pr_url, sha, findings, token, cwd, timeout=300) -> dict:
+    def build(self, pr_url, sha, findings, token, cwd, timeout=300, log=None) -> dict:
         """The review payload post-review.py would post (--dry-run: it reads GitHub, posts nothing)."""
-        out = self._run(self._argv(pr_url, sha, findings, ["--dry-run"]), token, cwd, timeout)
+        out = self._run(self._argv(pr_url, sha, findings, ["--dry-run"]), token, cwd, timeout, log)
         try:
             payload = json.loads(out)
         except ValueError:
-            raise StepError("post", "other", "post-review.py --dry-run printed no JSON")
+            raise StepError("post", "other", "post-review.py --dry-run printed no JSON", tail_lines(out, self.scanner))
         if not isinstance(payload, dict):
-            raise StepError("post", "other", "post-review.py --dry-run printed an unexpected shape")
+            raise StepError("post", "other", "post-review.py --dry-run printed an unexpected shape", tail_lines(out, self.scanner))
         return payload
 
-    def post(self, pr_url, sha, findings, token, cwd, timeout=300) -> None:
-        self._run(self._argv(pr_url, sha, findings, []), token, cwd, timeout)
+    def post(self, pr_url, sha, findings, token, cwd, timeout=300, log=None) -> None:
+        self._run(self._argv(pr_url, sha, findings, []), token, cwd, timeout, log)

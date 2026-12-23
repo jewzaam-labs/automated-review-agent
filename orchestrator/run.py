@@ -3,6 +3,7 @@ import hashlib
 import json
 import shutil
 import time
+import traceback
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,6 +15,7 @@ from .errors import StepError
 from .github import GitHub, parse_pr_url
 from .logs import Log
 from .sandbox import Sandbox
+from .threads import Threads
 from .scan import Scanner, tail_lines
 
 
@@ -31,6 +33,7 @@ class Config:
     keep_sandbox: bool = False
     post: bool = False
     plugin_dir: str = "/opt/jewzaam-reviews"
+    reviewer_login: str = ""  # the account whose reviews and threads count; empty = the token's own user
 
 
 @dataclass
@@ -42,6 +45,7 @@ class Deps:
     scanner: Scanner
     sleep: object = time.sleep
     clock: object = time.monotonic
+    threads: object = None  # factory (runner, scanner, token, deadline) -> Threads; None = the real one
 
 
 @dataclass
@@ -52,6 +56,8 @@ class Outcome:
     would_post: str = ""
     counts: dict = field(default_factory=dict)
     posted: bool = False
+    head_sha: str = ""
+    replied: int = 0
 
 
 def sandbox_name(repo: str, pr: int, sha: str) -> str:
@@ -63,6 +69,7 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
     log = log.bind(repo=f"{owner}/{repo}", pr=pr)
     deadline = Deadline(cfg.deadline_s, deps.clock)
     step = "clone"
+    head_sha = ""
     box = None
     run_dir = None
     try:
@@ -74,38 +81,57 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
             log.info("step done", step=name, seconds=round(now - t, 1))
             t = now
 
+        def begin(name):
+            nonlocal step
+            step = name
+            log.info("step start", step=name)
+
         meta = deps.github.pr_meta(owner, repo, pr)
+        head_sha = meta.head_sha
         log = log.bind(head_sha=meta.head_sha[:7])
+        me = cfg.reviewer_login or deps.github.me("clone")
+        th = (deps.threads or Threads)(deps.runner, deps.scanner, cfg.token, deadline)
+        # Findings of earlier reviews still open as threads (laptop flow: `pr-autoreview-threads.py fetch`); a failed read stops the review, never "no threads".
+        prior = th.fetch(meta.url, me)
+        log.info("open finding threads", count=len(prior))
         run_id = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
         run_dir = cfg.work_dir / run_id
         stage = run_dir / "stage"
-        repo_dir = clone_mod.clone(deps.runner, log, deps.scanner, meta, cfg.token, stage)
+        repo_dir = clone_mod.clone(deps.runner, log, deps.scanner, meta, cfg.token, stage, deadline)
         done("clone")
-        step = "strip"
+        begin("strip")
         removed = clone_mod.strip_agent_config(repo_dir)
         log.info("agent config stripped", removed=removed)
         done("strip")
 
         name = sandbox_name(f"{owner}/{repo}", pr, meta.head_sha)
         box = Sandbox(deps.runner, log, deps.scanner, deadline, name, cfg.image, cfg.provider, cfg.policy, cfg.gateway, deps.sleep, cfg.poll_s)
-        step = "create"
+        begin("create")
         box.check_gateway()
         box.create()
         done("create")
-        step = "upload"
+        begin("upload")
         box.upload(repo_dir)
+        prior_path = ""
+        prior_file = run_dir / "prior.json"
+        if prior:
+            prior_file.write_text(json.dumps(prior), encoding="utf-8")
+            stage_prior = run_dir / "prior-in"
+            stage_prior.mkdir()
+            shutil.copyfile(prior_file, stage_prior / "prior.json")
+            prior_path = box.upload_prior(stage_prior)
         done("upload")
 
-        step = "run"
+        begin("run")
         attempt = uuid.uuid4().hex[:12]
         rlog = log.bind(attempt=attempt)
         box.log = rlog
-        box.start_recipe(attempt, f"{owner}/{repo}", pr, meta.base_ref)
+        box.start_recipe(attempt, f"{owner}/{repo}", pr, meta.base_ref, prior_path)
         rlog.info("recipe started")
         box.wait(attempt)
         done("run")
 
-        step = "collect"
+        begin("collect")
         box.read_stats(cfg.max_out_bytes)
         raw = box.fetch_tar(cfg.max_out_bytes)
         out = run_dir / "out"
@@ -113,37 +139,44 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         log.info("outputs extracted", files=len(names))
         done("collect")
 
-        step = "validate"
+        begin("validate")
         findings, counts = outputs.validate(out, pr)
+        match = out / "match.json"
+        if prior and not match.is_file():  # without it the findings already open in threads would be posted again
+            raise StepError("validate", "outputs_missing", "threads are open but the sandbox returned no match.json")
         log.info("outputs valid", findings=sum(counts.values()), by_severity=json.dumps(counts))
         done("validate")
 
-        step = "post"
-        payload = deps.poster.build(meta.url, meta.head_sha, findings, cfg.token, run_dir / "poster")
+        begin("post")
+        replies = run_dir / "replies.json"
+        if prior:
+            log.info("threads filtered", detail=th.filter(findings, match, prior_file, replies))
+        payload = deps.poster.build(meta.url, meta.head_sha, findings, cfg.token, run_dir / "poster", timeout=deadline.cap(300), log=log)
         text = json.dumps(payload)
         hit = deps.scanner.hit(text)
         if hit:
             raise StepError("post", "secret_scan_hit", f"the review to post matched the secret scan ({hit}); nothing posted")
         would = run_dir / "would-post.json"
         would.write_text(json.dumps(payload, indent=1), encoding="utf-8")
-        outcome = Outcome(True, would_post=str(would), counts=counts)
+        outcome = Outcome(True, would_post=str(would), counts=counts, head_sha=head_sha)
         if cfg.post:
-            deps.poster.post(meta.url, meta.head_sha, findings, cfg.token, run_dir / "poster")
-            state = deps.github.review_at_head(owner, repo, pr, meta.head_sha)
+            deps.poster.post(meta.url, meta.head_sha, findings, cfg.token, run_dir / "poster", timeout=deadline.cap(300), log=log)
+            state = deps.github.review_at_head(owner, repo, pr, meta.head_sha, "post", cfg.reviewer_login)
             if not state:
                 raise StepError("post", "post_not_visible", "post-review.py exited 0 but GitHub shows no review at the head commit")
             outcome.posted = True
             log.info("review posted", state=state)
+            outcome.replied = _rebut(log, deps, th, meta.url, replies)
         else:
             log.info("dry run: nothing posted", would_post=str(would))
         done("post")
         return outcome
     except StepError as e:
-        return _fail(log, e)
+        return _fail(log, e, head_sha)
     except KeyboardInterrupt:
-        return _fail(log, StepError(step, "other", "interrupted"))
-    except Exception as e:  # noqa: BLE001 - anything unrecognised is `other`, logged with its type
-        return _fail(log, StepError(step, "other", f"unexpected {type(e).__name__}"))
+        return _fail(log, StepError(step, "other", "interrupted"), head_sha)
+    except Exception as e:  # noqa: BLE001 - anything unrecognised is `other`: its type in the detail, the traceback as a scanned, capped tail
+        return _fail(log, StepError(step, "other", f"unexpected {type(e).__name__}", traceback.format_exc().splitlines()[-15:]), head_sha)
     finally:
         if box and not cfg.keep_sandbox:
             box.delete()
@@ -153,6 +186,26 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
             shutil.rmtree(run_dir / "stage", ignore_errors=True)  # the untrusted clone
 
 
-def _fail(log: Log, e: StepError) -> Outcome:
+def _rebut(log: Log, deps: Deps, th, url: str, replies) -> int:
+    """After the review is visible: post the rebuttals the filter allowed (a failure here never undoes the review)."""
+    try:
+        todo = json.loads(replies.read_text(encoding="utf-8")) if replies.is_file() else []
+        if not todo:
+            return 0
+        hit = deps.scanner.hit(json.dumps(todo))
+        if hit:
+            log.warning("rebuttals not posted", reason="secret_scan_hit", detail=f"the text matched the secret scan ({hit})")
+            return 0
+        th.reply(url, replies)
+        log.info("rebuttals posted", threads=len(todo))
+        return len(todo)
+    except StepError as e:
+        log.warning("rebuttals not posted", step=e.step, reason=e.reason, detail=e.detail, tail=e.tail or None)
+    except (OSError, ValueError, TypeError) as e:
+        log.warning("rebuttals not posted", reason="other", detail=f"cannot read replies.json: {type(e).__name__}")
+    return 0
+
+
+def _fail(log: Log, e: StepError, head_sha: str = "") -> Outcome:
     log.error("step failed", step=e.step, reason=e.reason, detail=e.detail, tail=tail_lines("\n".join(e.tail), log.scanner) if e.tail else None)
-    return Outcome(False, e.step, e.reason)
+    return Outcome(False, e.step, e.reason, head_sha=head_sha)

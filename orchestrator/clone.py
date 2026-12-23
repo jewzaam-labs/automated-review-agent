@@ -27,8 +27,10 @@ def git_env(token: str) -> dict:
                       "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader", "GIT_CONFIG_VALUE_0": header})
 
 
-def _git(runner, log, argv, repo_dir, env, timeout, scanner, what):
-    r = runner.run(["git", *argv], cwd=repo_dir, env=env, timeout=timeout)
+def _git(runner, log, argv, repo_dir, env, timeout, scanner, what, deadline=None):
+    r = runner.run(["git", *argv], cwd=repo_dir, env=env, timeout=deadline.cap(timeout) if deadline else timeout)
+    if r.timed_out and deadline and deadline.expired():
+        raise StepError("deadline", "deadline_exceeded", f"git {what} cut off by the overall deadline")
     if r.rc != 0:
         raise StepError("clone", "clone_failed", f"git {what} failed" + (" (timed out)" if r.timed_out else f" (exit {r.rc})"),
                         tail_lines(r.stderr or r.stdout, scanner))
@@ -55,10 +57,19 @@ def check_no_credentials(git_dir: Path, token: str, scanner) -> None:
 def write_pr_context(repo_dir: Path, meta) -> None:
     title = " ".join(meta.title.split())
     body = meta.body.encode("utf-8")[:BODY_CAP].decode("utf-8", "ignore")
-    (repo_dir / "pr-context.md").write_bytes(f"# {title}\n\n**Base:** {meta.base_ref}\n\n{body}\n".encode("utf-8"))  # bytes: no CRLF on Windows
+    target = repo_dir / "pr-context.md"
+    # The PR tree is untrusted: a symlink (or directory) of this name would redirect the write to any path on this host. Remove, then write.
+    if os.path.lexists(target):
+        try:
+            _rm(str(target))
+        except OSError as e:
+            raise StepError("clone", "clone_failed", f"cannot replace pr-context.md: {type(e).__name__}")
+    target.write_bytes(f"# {title}\n\n**Base:** {meta.base_ref}\n\n{body}\n".encode("utf-8"))  # bytes: no CRLF on Windows
+    if target.is_symlink() or not target.is_file():
+        raise StepError("clone", "clone_failed", "pr-context.md is not a regular file after writing")
 
 
-def clone(runner, log, scanner, meta, token: str, stage: Path) -> Path:
+def clone(runner, log, scanner, meta, token: str, stage: Path, deadline=None) -> Path:
     """Returns <stage>/<repo>: the directory name is the upload target's name."""
     if meta.state != "open":
         raise StepError("clone", "clone_failed", f"pull request is {meta.state}, not open")
@@ -68,7 +79,7 @@ def clone(runner, log, scanner, meta, token: str, stage: Path) -> Path:
     repo_dir.mkdir(parents=True)
     env = git_env(token)
     url = f"https://github.com/{meta.owner}/{meta.repo}.git"
-    g = lambda what, argv, t=300: _git(runner, log, argv, repo_dir, env, t, scanner, what)  # noqa: E731
+    g = lambda what, argv, t=300: _git(runner, log, argv, repo_dir, env, t, scanner, what, deadline)  # noqa: E731
     g("init", ["init", "-q"], 60)
     g("remote add", ["remote", "add", "origin", url], 60)
     g("fetch base", ["fetch", "-q", "--no-tags", "origin", f"+refs/heads/{meta.base_ref}:refs/remotes/origin/{meta.base_ref}"])
@@ -108,15 +119,18 @@ def _hits(root: Path) -> list:
 
 def strip_agent_config(root: Path) -> int:
     """Remove every agent-config name at any depth, .git pruned. Fails closed: anything left means no review."""
+    cur = "(listing the tree)"
     try:
         n = 0
         for p in _hits(root):
+            cur = os.path.relpath(p, root).replace(os.sep, "/")
             if os.path.lexists(p):
                 _rm(p)
                 n += 1
+        cur = "(listing the tree)"
         left = _hits(root)
     except OSError as e:
-        raise StepError("strip", "agent_config_strip_failed", f"could not remove agent config: {type(e).__name__}")
+        raise StepError("strip", "agent_config_strip_failed", f"could not remove agent config {cur[:120]}: {type(e).__name__}")
     if left:
-        raise StepError("strip", "agent_config_strip_failed", "agent config still present after removal")
+        raise StepError("strip", "agent_config_strip_failed", f"agent config still present after removal: {os.path.relpath(left[0], root)[:120]}")
     return n

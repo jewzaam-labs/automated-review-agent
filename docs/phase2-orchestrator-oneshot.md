@@ -4,7 +4,7 @@
 
 `python -m orchestrator --pr <url>` reviews one pull request: clone the head, strip agent config, create a sandbox, upload, run the recipe detached, collect and vet the outputs, build the review, optionally post it and confirm it on GitHub. It is the flow of `sandbox/run-by-hand.sh` in Python, plus clone and post. Stdlib only, Python 3.12 compatible. Design: [design-k3s-orchestrator.md](design-k3s-orchestrator.md).
 
-Not done (Phases 3 to 5): the loop and candidate detection, labels and the `error` rule, lease and reaper, parallelism, `/metrics` (the `step` and `reason` values are already the metric labels, see below), deploy, hub chips. Also not done: thread matching and rebuttals (`tools/pr-autoreview-threads.py`), and `sanitize` on posted text (see Decisions).
+Added after the first cut (see "Parity with the laptop flow" and "Worklist mode" below): open-thread handling and rebuttals, and `--watch`. Still not done (later phases): labels and the `error` rule, lease and reaper, `/metrics` (the `step` and `reason` values are already the metric labels, see below), hub chips. Deployment: [orchestrator-deploy-contract.md](orchestrator-deploy-contract.md).
 
 ## Run it by hand (WSL box)
 
@@ -26,7 +26,7 @@ Dry run: everything runs, `<work-dir>/<run>/would-post.json` is the payload `pos
 
 | Flag | Env | Default |
 |---|---|---|
-| `--pr` | | required |
+| `--pr` | | required unless `--watch` |
 | `--post` | | off (dry run) |
 | `--keep-sandbox` | | off; also keeps the clone |
 | `--work-dir` | `ORCH_WORK_DIR` | `~/orchestrator-work` |
@@ -37,7 +37,8 @@ Dry run: everything runs, `<work-dir>/<run>/would-post.json` is the payload `pos
 | (none) | `OPENSHELL_WORKSPACE` | the workspace `sandbox list/create` are scoped to; default `openshell-sandboxes` |
 | `--deadline-s` | `ORCH_DEADLINE_S` | 7200 |
 | `--max-out-bytes` | `ORCH_MAX_OUT_BYTES` | 52428800 |
-| | `ORCH_POLL_INTERVAL_S` | 30 |
+| | `ORCH_POLL_INTERVAL_S` | 30 (recipe status checks) |
+| `--watch` | `ORCH_WATCH_FILE` | off; watch mode: `ORCH_POLL_S` 60, `ORCH_MAX_PARALLEL` 2, `ORCH_POST` 1, `ORCH_ALLOWED_OWNERS`, `ORCH_REVIEWER_LOGIN`, `ORCH_HEALTH_PORT` 8080, `ORCH_GRACE_S` 25 |
 | | `REVIEWS_PLUGIN_DIR` | `/opt/jewzaam-reviews` |
 | | `GITHUB_TOKEN` | required, never a flag |
 
@@ -57,11 +58,26 @@ Stdout is one JSON object per line (`ts`, `level`, `msg`; `repo`, `pr`, `head_sh
 | post | payload built, secret-scanned, posted, confirmed at head | secret_scan_hit, post_not_visible, github_api_error |
 | deadline | overall limit; every call's timeout is capped by what is left | deadline_exceeded |
 
-Anything unrecognised becomes `other` with the step it happened in. The sandbox is deleted in every case (success, failure, deadline) unless `--keep-sandbox`; the untrusted clone is removed too. `out/` and `would-post.json` stay in `<work-dir>/<run>/`. The sandbox is named `ra-` + 12 hex of sha256(`repo#pr@sha`).
+Anything unrecognised becomes `other` with the step it happened in (a scanned, capped traceback tail is logged with it). The sandbox is deleted in every case (success, failure, deadline) unless `--keep-sandbox`; the untrusted clone is removed too. `out/` and `would-post.json` stay in `<work-dir>/<run>/`. The sandbox is named `ra-` + 12 hex of sha256(`repo#pr@sha`).
+
+## Parity with the laptop flow
+
+Read from `tools/pr-autoreview.ps1` (the repo copy and the live `_claude\tools` copy; the live copy is older in places: no reviews-unreadable guard on state, no `Find-Prs` error stop; where they differ the rule below follows the live one), `tools/pr-autoreview-threads.py`, `sandbox/recipe.sh` and the hub (`discord-agent-hub` `review.ts`, `prs.ts`: the hub does not review, it only shows state; its review marker is the body prefix `Automated review on behalf of`, the orchestrator and the `.ps1` use the substring `jewzaam-reviews`, which the same header contains).
+
+- **Before the review** (clone step): this account's open, unresolved finding threads (`#### C0:`-style first comment) are fetched with the helper's own `fetch` (GraphQL through `gh`, loaded from `tools/pr-autoreview-threads.py` by `orchestrator/threads.py`, not copied). A failed read stops the review (the `.ps1` does the same: "could not read open review threads"), it never means "no threads".
+- **To the recipe**: when threads exist, `prior.json` is uploaded next to the checkout (`/sandbox/source/prior-in/prior.json`) and passed as the recipe's 4th argument; the recipe's match step then writes `match.json`, which is one more file the output extraction accepts. A missing `match.json` with open threads fails the review (`validate`, `outputs_missing`) rather than posting repeats.
+- **After collect**: the helper's `filter` drops findings the match step tied to an open thread and writes the rebuttals allowed (one per thread, only after an author reply, only when the thread has no reply of ours yet, text through `sanitize`). `post-review.py` then posts the filtered findings.
+- **After the review is visible at the head**: the helper's `reply` posts those rebuttals; threads are never resolved. A rebuttal that matches the secret scan, or a failing `reply`, is a logged warning; the review stays posted. A dry run writes `replies.json` and posts nothing. The orchestrator builds no other public text.
+- **Done**: this account has a review with the marker at the head commit, state COMMENTED, CHANGES_REQUESTED, APPROVED or PENDING (the `.ps1`: own pending drafts count). The account is `ORCH_REVIEWER_LOGIN` or the token's user.
+- **Candidates**: closed and draft PRs are skipped (worklist mode); `review-dismissed` label skips as in the `.ps1`. Not ported: candidate search (the owner lists PRs), the `automated-review` label and workflow gate, dependabot reviewer requests, `mergeable == CONFLICTING` skips (an explicit listing is taken as intent), the 15 m / 1 h / 4 h / 24 h disk backoff (replaced by the failed-head memory), the `automated-review/running` commit status (needs `statuses: write`, not in the token table; the hub board shows reviews as pending until this exists: owner decision), and stack ordering by GraphQL `stackEntry` (list order is review order).
+
+## Worklist mode
+
+`python -m orchestrator --watch <file>` (or `ORCH_WATCH_FILE`): every `ORCH_POLL_S` the file is re-read (never cached) and each listed PR is decided: skip when closed, draft, dismissed, already reviewed at head, failed at this head, or running; else a daemon thread runs the one-shot pipeline with posting on (`ORCH_POST=0` for a dry run). At most `ORCH_MAX_PARALLEL` run at once; a PR never runs twice at once. A head that failed with a step error is not retried until the head changes or the process restarts, except `gateway_unreachable` and `github_api_error`, which are retried each tick. A reviewed head (posted, or dry-run complete) is remembered in memory so a dry run does not repeat itself. One JSON line per decision: `listed`, `skipped` (with `reason`), `started`, `finished`. `/healthz` on `ORCH_HEALTH_PORT` is the liveness probe. See the deploy contract for every variable.
 
 ## Code map
 
-`errors.py` (the one `STEPS` and `REASONS` definition, `StepError`), `scan.py` (secret scan), `logs.py`, `proc.py` (subprocess seam, tree kill, env without credentials), `github.py`, `clone.py` (also owns `AGENT_CONFIG_NAMES`), `sandbox.py`, `outputs.py`, `post.py`, `run.py` (pipeline), `cli.py`. Seams for tests: `Deps.runner` (every git and openshell call), `Deps.github` (an `http` function), `Deps.poster`, `sleep`, `clock`.
+`errors.py` (the one `STEPS` and `REASONS` definition, `StepError`), `scan.py` (secret scan), `logs.py`, `proc.py` (subprocess seam, tree kill, env without credentials), `github.py`, `clone.py` (also owns `AGENT_CONFIG_NAMES`), `sandbox.py`, `outputs.py`, `post.py`, `threads.py` (open threads, filter, rebuttals), `run.py` (pipeline), `worklist.py` (watch loop, `/healthz`), `cli.py`. Seams for tests: `Deps.runner` (every git and openshell call), `Deps.github` (an `http` function), `Deps.poster`, `sleep`, `clock`.
 
 ## Decisions the design left open
 
@@ -71,7 +87,7 @@ Anything unrecognised becomes `other` with the step it happened in. The sandbox 
 - **Credential-in-tree check** reads every file under `.git` except `objects/` (compressed) for the token, its base64 forms, `extraheader` (any case) and `://user@` URLs; it runs before and after `remote set-url`.
 - **Dry run still reads GitHub** (via `post-review.py --dry-run`, which fetches the PR files and `/user`). It posts nothing. `--post` runs the same `--dry-run` first so the exact payload is secret-scanned before the real call.
 - **Posting needs `gh`.** `post-review.py` shells out to `gh`; the token reaches it as `GITHUB_TOKEN`/`GH_TOKEN` in that child's environment only. Every other child gets the environment without `GITHUB_TOKEN`, `GH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`.
-- **Secret scan thresholds.** High entropy means a run of 32 or more characters from `A-Za-z0-9+_=` with at least 4.2 bits per character, not purely hex (git shas, ids). `/`, `-` and `.` split candidates, so paths and UUIDs pass. Base64 forms are checked at all three alignments, plus `x-access-token:<token>` and the url-safe alphabet. Token shapes: `sk-ant-`, `ghp_`, `github_pat_`, `gho_`, plus `ghs_`, `ghu_`, `ghr_`. A false positive fails the post (fail closed). Only secrets of 8 or more characters are tracked by value.
+- **Secret scan thresholds.** High entropy means a run of 32 or more characters from `A-Za-z0-9+_=` with at least 4.2 bits per character, not purely hex (git shas, ids). `/`, `-` and `.` split candidates, so paths and UUIDs pass; a second reading keeps `-` and `/` inside the run (a url-safe or `/`-bearing secret is one token) and ignores runs with two or more `/` (paths) and purely hex-and-dash runs (UUIDs). Tails are scanned whole and then cut, never the other way round. Base64 forms are checked at all three alignments, plus `x-access-token:<token>` and the url-safe alphabet. Token shapes: `sk-ant-`, `ghp_`, `github_pat_`, `gho_`, plus `ghs_`, `ghu_`, `ghr_`. A false positive fails the post (fail closed). Only secrets of 8 or more characters are tracked by value.
 - **Output files read**: only `Findings-review*.json|md` and `03-apply.json`, each at most 10 MiB; the exact name `Findings-review-pr-<N>.json` is preferred, otherwise exactly one non-supplementary `Findings-review*.json`. Findings need string `id` and `title` and a severity in critical, important, suggestion, needs-review. The extraction extracts only those members (after vetting all members), so nothing else is ever written.
 - **Visibility check**: the review must be by the token's own account, at the head commit, state COMMENTED, CHANGES_REQUESTED, APPROVED or PENDING, with the `jewzaam-reviews` marker in its body (as `tools/pr-autoreview.ps1` does). One check, no retry loop.
 - **Status call failures** are tolerated up to 10 in a row, then `gateway_unreachable`.
@@ -83,10 +99,10 @@ Anything unrecognised becomes `other` with the step it happened in. The sandbox 
 - `post-review.py --automated` calls `gh api user`, so the identity that posts is the token's account; there is no `--on-behalf-of` in this phase.
 - `run-by-hand.sh`'s status script does not check the token file; the ported one does (as `pr-autoreview.py` does), so an old `rc` is never read as this attempt's.
 - `run-by-hand.sh` creates and deletes the provider and profile per run; Phase 2 expects an existing provider (see above).
-- The design's "pr-origin" and thread filtering steps of `pr-autoreview.ps1` are not in Phase 2: findings already open in threads would be posted again. `sanitize` is not applied; the payload is what `post-review.py` builds from the plugin's own `.md`, secret-scanned.
+- `pr-origin.py` (which session created a PR, from laptop transcripts) has no meaning on the cluster and is not ported. Thread filtering, rebuttals and `sanitize` are ported, see the next section.
 - Not verified here (no network, no openshell in the test environment): the real `openshell` flags (`sandbox list` (plain, no flags), `exec -n ... --env`, `delete`) are taken from `run-by-hand.sh` and `pr-autoreview.py`; the `OPENSHELL_GATEWAY` env selection is from the design. The first by-hand run is the check.
 - Tests ran on Windows with `python` 3.14; the symlink strip test is skipped there.
 
 ## Tests
 
-`python -m unittest discover -s tests -p "test_*.py"` (also `make test-py`). `tests/test_orch_pipeline.py` (end to end with fakes: token never logged, capped tail, dry run never posts, reasons), `tests/test_orch_units.py` (closed set, tar vetting, credential check, strip, scan, shared scrub list), `tests/test_orch_cli.py`; fakes in `tests/orch_fakes.py`.
+`python -m unittest discover -s tests -p "test_*.py"` (also `make test-py`). `tests/test_orch_pipeline.py` (end to end with fakes: token never logged, capped tail, dry run never posts, reasons), `tests/test_orch_units.py` (closed set, tar vetting, credential check, strip, scan, shared scrub list), `tests/test_orch_cli.py`, `tests/test_orch_threads.py` (parity), `tests/test_orch_watch.py` (worklist), `tests/test_orch_review_fixes.py` (PR #16 review findings); fakes in `tests/orch_fakes.py`.

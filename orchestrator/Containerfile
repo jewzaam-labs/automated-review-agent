@@ -1,0 +1,72 @@
+# Orchestrator image (Phase 3 worklist mode): python, git, the openshell CLI, gh (post-review.py calls it), the jewzaam-reviews plugin at the
+# sandbox image's pinned commit, and this repository's orchestrator code. Built by .github/workflows/orchestrator-image.yml with the repository
+# root as the build context; the cluster pulls it by digest. Contract for the deployer: docs/orchestrator-deploy-contract.md.
+
+# Same plugin commit as sandbox/Containerfile: the review (sandbox) and the post step (here) must come from one version. Bump both together.
+ARG REVIEWS_SHA=33148b0a6b7599df10ad8997d993ba86869dd306
+# OpenShell CLI = the gateway's appVersion (the CLI has no version negotiation, skew shows up as per-RPC errors). Release v0.1.13 of NVIDIA/OpenShell.
+ARG OPENSHELL_VERSION=0.1.13
+# sha256 of openshell-x86_64-unknown-linux-musl.tar.gz: equal to the release's openshell-checksums-sha256.txt and to the digest in the GitHub release API (checked 2026-12-23).
+ARG OPENSHELL_SHA256=7ecfbee3b9f2014673ba5efe8ac3be9d702d1b030bdff99573bbf29148d9c26d
+# GitHub CLI: post-review.py shells out to `gh api` (token from GH_TOKEN). sha256 of gh_2.108.0_linux_amd64.tar.gz from the release API and its checksums file (checked 2026-12-23).
+ARG GH_VERSION=2.108.0
+ARG GH_SHA256=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
+
+# python 3.12 bookworm-slim, index digest from the Docker Hub registry API on 2026-12-23 (a Containerfile FROM line takes no trailing comment)
+FROM docker.io/library/python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS fetch
+ARG REVIEWS_SHA
+ARG OPENSHELL_VERSION
+ARG OPENSHELL_SHA256
+ARG GH_VERSION
+ARG GH_SHA256
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git \
+    && rm -rf /var/lib/apt/lists/*
+# Downloads are checked against the pinned sha256 before anything is unpacked; no curl | sh.
+RUN curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/openshell.tgz \
+      "https://github.com/NVIDIA/OpenShell/releases/download/v${OPENSHELL_VERSION}/openshell-x86_64-unknown-linux-musl.tar.gz" \
+    && echo "${OPENSHELL_SHA256}  /tmp/openshell.tgz" | sha256sum -c - \
+    && mkdir /opt/openshell && tar -xzf /tmp/openshell.tgz -C /opt/openshell openshell \
+    && chmod 0755 /opt/openshell/openshell
+RUN curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/gh.tgz \
+      "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" \
+    && echo "${GH_SHA256}  /tmp/gh.tgz" | sha256sum -c - \
+    && mkdir /opt/gh && tar -xzf /tmp/gh.tgz -C /opt/gh --strip-components=2 "gh_${GH_VERSION}_linux_amd64/bin/gh" \
+    && chmod 0755 /opt/gh/gh
+# The plugin is a plain checkout: no .git in the image, and the commit must be the one named above.
+RUN git init -q /opt/jewzaam-reviews && cd /opt/jewzaam-reviews \
+    && git fetch -q --depth 1 https://github.com/jewzaam/jewzaam-reviews.git "${REVIEWS_SHA}" \
+    && git checkout -q FETCH_HEAD \
+    && test "$(git rev-parse HEAD)" = "${REVIEWS_SHA}" \
+    && rm -rf .git
+
+FROM docker.io/library/python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
+# git: the orchestrator clones the PR head. ca-certificates: https to GitHub. Python deps of the plugin: the sandbox's hash-pinned, wheels-only list.
+COPY sandbox/requirements.txt /tmp/requirements.txt
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir --require-hashes --only-binary=:all: -r /tmp/requirements.txt \
+    && rm -f /tmp/requirements.txt
+COPY --from=fetch /opt/openshell/openshell /usr/local/bin/openshell
+COPY --from=fetch /opt/gh/gh /usr/local/bin/gh
+COPY --from=fetch /opt/jewzaam-reviews /opt/jewzaam-reviews
+# The orchestrator package and the thread rules it loads (tools/pr-autoreview-threads.py, found relative to the package), plus the sandbox policy and provider profile.
+COPY orchestrator/*.py /opt/orchestrator/orchestrator/
+COPY tools/pr-autoreview-threads.py /opt/orchestrator/tools/pr-autoreview-threads.py
+COPY spike/policy.yaml /opt/orchestrator/policy.yaml
+COPY spike/provider-profile.yaml /opt/orchestrator/provider-profile.yaml
+COPY orchestrator/register-gateway.sh orchestrator/entrypoint.sh orchestrator/bootstrap-provider.sh /opt/orchestrator/
+RUN chmod 0755 /opt/orchestrator/*.sh \
+    && openshell --version && gh --version && git --version \
+    && python -c 'import jsonschema, referencing' \
+    && test -f /opt/jewzaam-reviews/skills/review/scripts/post-review.py \
+    && cd /opt/orchestrator && python -c 'import orchestrator.cli, orchestrator.threads as t; t.load_module()'
+# Non-root, read-only root filesystem friendly: writes go to /work (emptyDir), /tmp (tmpfs) and /home/orchestrator/.config (tmpfs); no .pyc is written.
+RUN useradd -m -u 10001 -s /bin/bash -d /home/orchestrator orchestrator && mkdir /work && chown orchestrator /work
+ENV PYTHONPATH=/opt/orchestrator PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    HOME=/home/orchestrator XDG_CONFIG_HOME=/home/orchestrator/.config \
+    ORCH_WORK_DIR=/work REVIEWS_PLUGIN_DIR=/opt/jewzaam-reviews OPENSHELL_POLICY=/opt/orchestrator/policy.yaml \
+    ORCH_WATCH_FILE=/config/prs.txt
+USER 10001
+WORKDIR /opt/orchestrator
+EXPOSE 8080
+ENTRYPOINT ["/opt/orchestrator/entrypoint.sh"]

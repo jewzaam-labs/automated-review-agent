@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Orchestrator container entrypoint: register the gateway, then run the worklist loop. All other configuration is environment
+# (docs/orchestrator-deploy-contract.md). Required: GITHUB_TOKEN, OPENSHELL_IMAGE, OPENSHELL_PROVIDER; the loop reports what is missing and exits 2.
+set -euo pipefail
+here="$(dirname "$(readlink -f "$0")")"
+# shellcheck source=register-gateway.sh
+. "$here/register-gateway.sh"
+
+export ORCH_WATCH_FILE="${ORCH_WATCH_FILE:-/config/prs.txt}"
+export OPENSHELL_POLICY="${OPENSHELL_POLICY:-/opt/orchestrator/policy.yaml}"
+export ORCH_WORK_DIR="${ORCH_WORK_DIR:-/work}"
+export REVIEWS_PLUGIN_DIR="${REVIEWS_PLUGIN_DIR:-/opt/jewzaam-reviews}"
+mkdir -p "$ORCH_WORK_DIR"
+
+register_gateway
+cd /opt/orchestrator
+exec python -m orchestrator --watch "$ORCH_WATCH_FILE"
