@@ -1,0 +1,150 @@
+"""The sandbox, only through the `openshell` CLI (ported from sandbox/run-by-hand.sh and pr-autoreview.py)."""
+import base64
+import binascii
+import json
+import os
+import time
+
+from .deadline import Deadline
+from .errors import StepError
+from .proc import clean_env, describe
+from .scan import tail_lines
+
+# The recipe's environment, as run-by-hand.sh sets it for the start exec.
+SBX_ENV = ("HOME=/tmp/home", "CLAUDE_CONFIG_DIR=/tmp/home/.claude", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+           "DISABLE_TELEMETRY=1", "DISABLE_AUTOUPDATER=1")
+# $1 token, $2 owner/repo, $3 pr, $4 base ref. A per-attempt token so an old rc is never read as this attempt's.
+START_SH = (
+    "set -e; mkdir -p /tmp/home /sandbox/files /sandbox/run; cd /sandbox/run; rm -f rc rc.tmp pid recipe.log; "
+    "printf '%s' \"$1\" > token; cd /sandbox/source; "
+    "setsid bash -c 'recipe.sh \"$1\" \"$2\" \"$3\" > /sandbox/run/recipe.log 2>&1; "
+    "echo $? > /sandbox/run/rc.tmp && mv /sandbox/run/rc.tmp /sandbox/run/rc' recipe \"$2\" \"$3\" \"$4\" "
+    "< /dev/null > /dev/null 2>&1 & echo $! > /sandbox/run/pid"
+)
+# $1 token. Prints done <rc> | running | dead | absent.
+STATUS_SH = (
+    "cd /sandbox/run 2>/dev/null || { echo absent; exit 0; }; "
+    "[ \"$(cat token 2>/dev/null)\" = \"$1\" ] || { echo absent; exit 0; }; "
+    "if [ -f rc ]; then echo \"done $(cat rc)\"; exit 0; fi; "
+    "p=$(cat pid 2>/dev/null); if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then echo running; else echo dead; fi"
+)
+TAIL_SH = "tail -n 15 /sandbox/run/recipe.log 2>/dev/null || true"
+MAX_STATUS_FAILURES = 10
+
+
+class Sandbox:
+    def __init__(self, runner, log, scanner, deadline: Deadline, name: str, image: str, provider: str, policy: str,
+                 gateway: str = "", sleep=time.sleep, poll_s: float = 30.0):
+        self.runner, self.log, self.scanner, self.deadline = runner, log, scanner, deadline
+        self.name, self.image, self.provider, self.policy = name, image, provider, policy
+        self.sleep, self.poll_s = sleep, poll_s
+        # sandbox list/create are workspace-scoped (run-by-hand.sh exports the same default); an explicit OPENSHELL_WORKSPACE wins.
+        extra = {"OPENSHELL_WORKSPACE": os.environ.get("OPENSHELL_WORKSPACE") or "openshell-sandboxes"}
+        if gateway:
+            extra["OPENSHELL_GATEWAY"] = gateway
+        self.env = clean_env(extra)
+        self.created = False
+
+    def _run(self, step, reason, argv, timeout, what):
+        r = self.runner.run(["openshell", *argv], timeout=self.deadline.cap(timeout), env=self.env)
+        if r.timed_out and self.deadline.expired():
+            raise StepError("deadline", "deadline_exceeded", f"{what} cut off by the overall deadline")
+        if r.timed_out or r.rc != 0:
+            raise StepError(step, reason, f"{what} " + ("timed out" if r.timed_out else f"failed (exit {r.rc})"),
+                            tail_lines(r.stderr or r.stdout, self.scanner))
+        return r.stdout
+
+    def _exec(self, step, reason, script, args=(), env=(), timeout=100, what="exec"):
+        flags = [x for e in env for x in ("--env", e)]
+        return self._run(step, reason, ["sandbox", "exec", "-n", self.name, "--no-tty", "--timeout", str(int(max(timeout - 10, 5))),
+                                        *flags, "--", "sh", "-c", script, "sh", *args], timeout, what)
+
+    def check_gateway(self) -> None:
+        self._run("create", "gateway_unreachable", ["sandbox", "list"], 30, "gateway check")
+
+    def create(self) -> None:
+        self.runner.run(["openshell", "sandbox", "delete", self.name], timeout=self.deadline.cap(60), env=self.env)  # a leftover of an earlier attempt
+        t0 = time.monotonic()
+        self.created = True  # delete even if create half-succeeded
+        self._run("create", "sandbox_create_failed",
+                  ["sandbox", "create", "--name", self.name, "--from", self.image, "--provider", self.provider, "--policy", self.policy,
+                   "--detach", "--", "sleep", str(int(self.deadline.remaining()) + 300)], 600, "sandbox create")
+        self.log.info("sandbox created", seconds=round(time.monotonic() - t0, 1))
+
+    def upload(self, repo_dir) -> None:
+        # destination is the PARENT: the uploaded directory's name is the target name (gotcha 11); --no-git-ignore keeps pr-context.md.
+        self._run("upload", "upload_failed", ["sandbox", "upload", self.name, "--no-git-ignore", str(repo_dir), "/sandbox/source"], 600, "upload")
+
+    def start_recipe(self, token: str, slug: str, pr: int, base_ref: str) -> None:
+        self._exec("run", "recipe_process_dead", START_SH, (token, slug, str(pr), f"origin/{base_ref}"), SBX_ENV, 120, "recipe start")
+
+    def status(self, token: str) -> str:
+        out = self._exec("run", "gateway_unreachable", STATUS_SH, (token,), (), 60, "recipe status")
+        lines = out.strip().splitlines()
+        return lines[-1].strip() if lines else ""
+
+    def log_tail(self) -> list:
+        try:
+            return tail_lines(self._exec("run", "other", TAIL_SH, (), (), 60, "log tail"), self.scanner)
+        except StepError:
+            return []
+
+    def wait(self, token: str) -> None:
+        """Poll until the recipe ends. A failed status call is retried (one dropped exec must not abandon a running review)."""
+        failures = 0
+        while True:
+            try:
+                st = self.status(token)
+                failures = 0
+            except StepError as e:
+                if e.step == "deadline":
+                    raise
+                failures += 1
+                self.log.warning("status check failed", reason=e.reason, consecutive=failures)
+                if failures >= MAX_STATUS_FAILURES:
+                    raise StepError("run", "gateway_unreachable", f"{failures} status checks in a row failed", e.tail)
+                st = ""
+            if st.startswith("done "):
+                rc = st.split()[1]
+                if rc != "0":
+                    raise StepError("run", "recipe_nonzero_exit", f"recipe exited {rc[:4]}", self.log_tail())
+                return
+            if st in ("dead", "absent"):
+                raise StepError("run", "recipe_process_dead", f"recipe is {st}: no exit code (killed, or the sandbox restarted)", self.log_tail())
+            if self.deadline.expired():
+                raise StepError("deadline", "deadline_exceeded", "recipe still running at the deadline", self.log_tail())
+            self.sleep(min(self.poll_s, max(self.deadline.remaining(), 0.0)))
+
+    def read_stats(self, cap: int):
+        out = self._exec("collect", "outputs_missing", "head -c 65536 /sandbox/files/out-stats.json", (), (), 60, "out-stats read")
+        try:
+            stats = json.loads(out)
+            files, size = int(stats["files"]), int(stats["bytes"])
+        except (ValueError, KeyError, TypeError):
+            raise StepError("collect", "outputs_missing", "no usable out-stats.json from the sandbox")
+        self.log.info("sandbox output", files=files, bytes=size, cap_bytes=cap)
+        if size > cap:
+            raise StepError("collect", "outputs_over_cap", f"the sandbox produced {size} bytes, cap is {cap}")
+        return files, size
+
+    def fetch_tar(self, cap: int) -> bytes:
+        script = f"cd /sandbox/files && tar -cf - . | head -c {cap + 1} | base64 -w0"
+        out = self._exec("collect", "outputs_missing", script, (), (), 300, "output fetch")
+        try:
+            raw = base64.b64decode(out.strip().encode(), validate=True) if out.strip() else b""
+        except (binascii.Error, ValueError):
+            raise StepError("collect", "outputs_invalid", "output stream is not base64")
+        if len(raw) > cap:
+            raise StepError("collect", "outputs_over_cap", f"archive exceeds the {cap}-byte cap")
+        if not raw:
+            raise StepError("collect", "outputs_missing", "empty output archive")
+        return raw
+
+    def delete(self) -> bool:
+        if not self.created:
+            return True
+        r = self.runner.run(["openshell", "sandbox", "delete", self.name], timeout=60, env=self.env)
+        ok = r.rc == 0 and not r.timed_out
+        if not ok:
+            self.log.warning("sandbox delete failed", cmd=describe(["openshell", "sandbox", "delete"]), tail=tail_lines(r.stderr, self.scanner, 3))
+        return ok
