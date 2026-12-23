@@ -21,7 +21,7 @@ $rk0 = (("$Url@$($pr.headRefOid)") -replace '[^A-Za-z0-9]+', '-').Trim('-')
 if ($pr.mergeable -eq 'CONFLICTING') { "Unable: PR conflicts with its base branch; resolve first, no review round spent"; exit 0 }   # conflicts first, reviews later
 $prLabels = @($pr.labels | ForEach-Object { $_.name })
 $prRounds = @($prLabels | Where-Object { $_ -cmatch '^review[1-3]_done$' }).Count
-if ($prRounds -ge 3) { try { @{ url = $Url; sha = $pr.headRefOid; status = 'capped'; critical = 0; important = 0; findings = ''; reason = 'review cap (3 rounds) reached' } | ConvertTo-Json | Set-Content (Join-Path $resDir0 "$rk0.json") -Encoding utf8 -ErrorAction Stop } catch { Log-One "capped result write failed: $($_.Exception.Message)" }; "Unable: review cap (3 rounds) reached for this PR"; exit 0 }
+if ($prRounds -ge 3) { try { [IO.File]::WriteAllText((Join-Path $resDir0 "$rk0.json"), (@{ url = $Url; sha = $pr.headRefOid; status = 'capped'; critical = 0; important = 0; findings = ''; reason = 'review cap (3 rounds) reached' } | ConvertTo-Json), (New-Object Text.UTF8Encoding $false)) } catch { Log-One "capped result write failed: $($_.Exception.Message)" }; "Unable: review cap (3 rounds) reached for this PR"; exit 0 }
 $clone = Join-Path $src $repo
 if (-not (Test-Path "$clone\.git")) { $null = Invoke-Timed git @('clone', '--quiet', "git@github.com:$owner/$repo.git", $clone) 300; $cloneExit = $global:TimedExit; $cloneErr = $global:TimedErr }
 if (-not (Test-Path "$clone\.git")) { "Unable: cannot clone $owner/${repo} (exit $cloneExit): " + ($cloneErr -replace '\s+', ' '); exit 1 }
@@ -40,9 +40,7 @@ if ($global:TimedExit -ne 0 -or -not (Test-Path $wt)) { "Unable: worktree failed
 # The PR is untrusted: its own agent config must not reach the claude sessions below (global rule: strip .claude, .mcp.json, CLAUDE.md, AGENTS.md first).
 # a strip that fails must stop the review (fail closed): the untrusted config would reach the claude sessions
 try {
-  foreach ($n0 in '.claude','.mcp.json','.claude.json','CLAUDE.md','AGENTS.md') { $x = Join-Path $wt $n0; if (Test-Path $x) { Remove-Item $x -Recurse -Force -ErrorAction Stop } }
-  @(Get-ChildItem $wt -Recurse -Force -File -Include CLAUDE.md,AGENTS.md,.mcp.json -ErrorAction Stop | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' }) | ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction Stop }
-  @(Get-ChildItem $wt -Recurse -Force -Directory -Filter .claude -ErrorAction Stop | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' } | Sort-Object { $_.FullName.Length } -Descending) | ForEach-Object { if (Test-Path $_.FullName) { Remove-Item $_.FullName -Recurse -Force -ErrorAction Stop } }
+  Clear-UntrustedAgentConfig $wt
 } catch {
   Log-One "strip of agent config failed: $($_.Exception.Message)"; "Unable: cannot strip the PR's agent config from the worktree: $($_.Exception.Message)"
   $null = Invoke-Timed git @('-C', $clone, 'worktree', 'remove', '--force', $wt) 60; if ($global:TimedExit -ne 0) { Log-One "worktree cleanup failed (exit $global:TimedExit): $global:TimedErr" }
@@ -84,7 +82,7 @@ if ($f -and $fj) {
 }
 if ($sc -and $sc.status -eq 'checked') { $res.critical += [int]$sc.critical; $res.important += [int]$sc.important; $res.standards = "$($sc.critical) critical / $($sc.important) important"; Copy-Item $sc.json (Join-Path $resDir "$rk.standards.json") -Force } elseif ($sc) { $res.standards = $sc.status }
 $failed = $false
-try { $res | ConvertTo-Json | Set-Content (Join-Path $resDir "$rk.json") -Encoding utf8 -ErrorAction Stop } catch { Log-One "result write failed: $($_.Exception.Message)"; $failed = $true }
+try { [IO.File]::WriteAllText((Join-Path $resDir "$rk.json"), ($res | ConvertTo-Json), (New-Object Text.UTF8Encoding $false)) } catch { Log-One "result write failed: $($_.Exception.Message)"; $failed = $true }
 # the round is counted whether the review worked or not (a failing review must not loop forever)
 $nr = $prRounds + 1; $lbl = "review${nr}_done"
 if ($nr -le 3) {

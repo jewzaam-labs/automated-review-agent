@@ -182,6 +182,6 @@ ls "$OUT"/out/Findings-review*.json >/dev/null 2>&1 && pass "Findings-review*.js
 if [ -s "$OUT/out/03-apply.json" ] && [ "$(jq -r '.verify' "$OUT/out/03-apply.json" 2>/dev/null)" = PASS ]; then pass "03-apply.json verify PASS"; else fail "03-apply.json missing or verify not PASS"; fi
 
 # 6. token must not be in what came back
-if grep -rqF -- "$CLAUDE_CODE_OAUTH_TOKEN" "$OUT/out" 2>/dev/null; then fail "raw token found in the output"; else pass "raw token not in the output"; fi
+if find "$OUT/out" -type f -exec cat {} + 2>/dev/null | awk 'BEGIN { t = ENVIRON["CLAUDE_CODE_OAUTH_TOKEN"] } index($0, t) { f = 1 } END { exit !f }'; then fail "raw token found in the output"; else pass "raw token not in the output"; fi
 awk 'NF>=3 && $2 ~ /m$/ {gsub("m","",$2); if ($2+0>c) c=$2+0} NF>=3 && $3 ~ /Mi$/ {gsub("Mi","",$3); if ($3+0>m) m=$3+0} END{printf "MEASURE pod_peak_cpu_millicores=%d pod_peak_mem_Mi=%d\n", c, m}' "$OUT/top.log"
 echo "SUMMARY fails=$FAILS (read the findings in $OUT/out and compare them with a laptop run of the same PR)"
