@@ -82,6 +82,7 @@ def main(argv=None, deps=None, stream=None) -> int:
     post = (a.post or _flag("ORCH_POST", True)) if a.watch else a.post
     cfg = Config(token, Path(a.work_dir), a.image, a.provider, a.policy, a.gateway, deadline_s, max_out,
                  recipe_poll_s, a.keep_sandbox, post, _env("REVIEWS_PLUGIN_DIR", "/opt/jewzaam-reviews"), _env("ORCH_REVIEWER_LOGIN"))
+    cfg.cleanup = bool(a.watch)
     if deps is None:
         runner = Runner()
         deps = Deps(runner, GitHub(token), Poster(runner, scanner, cfg.plugin_dir), scanner)

@@ -71,7 +71,7 @@ class Sandbox:
         self._run("create", "sandbox_create_failed",
                   ["sandbox", "create", "--name", self.name, "--from", self.image, "--provider", self.provider, "--policy", self.policy,
                    "--detach", "--", "sleep", str(int(self.deadline.remaining()) + 300)], 600, "sandbox create")
-        self.log.info("sandbox created", seconds=round(time.monotonic() - t0, 1))
+        self.log.info("sandbox created", sandbox=self.name, seconds=round(time.monotonic() - t0, 1))
 
     def upload(self, repo_dir) -> None:
         # destination is the PARENT: the uploaded directory's name is the target name (gotcha 11); --no-git-ignore keeps pr-context.md.
@@ -93,7 +93,8 @@ class Sandbox:
     def log_tail(self) -> list:
         try:
             return tail_lines(self._exec("run", "other", TAIL_SH, (), (), 60, "log tail"), self.scanner)
-        except StepError:
+        except StepError as e:
+            self.log.warning("recipe log tail unavailable", reason=e.reason, detail=e.detail)
             return []
 
     def wait(self, token: str) -> None:
@@ -108,7 +109,7 @@ class Sandbox:
                 if e.step == "deadline":
                     raise
                 failures += 1
-                self.log.warning("status check failed", reason=e.reason, consecutive=failures)
+                self.log.warning("status check failed", reason=e.reason, detail=e.detail, consecutive=failures)
                 if failures >= MAX_STATUS_FAILURES:
                     raise StepError("run", "gateway_unreachable", f"{failures} status checks in a row failed", e.tail)
                 st = ""
@@ -132,7 +133,9 @@ class Sandbox:
         try:
             stats = json.loads(out)
             files, size = int(stats["files"]), int(stats["bytes"])
-        except (ValueError, KeyError, TypeError):
+            if files < 0 or size < 0:
+                raise ValueError("negative")
+        except (ValueError, KeyError, TypeError, OverflowError):  # int(Infinity) is an OverflowError
             raise StepError("collect", "outputs_missing", "no usable out-stats.json from the sandbox")
         self.log.info("sandbox output", files=files, bytes=size, cap_bytes=cap)
         if size > cap:

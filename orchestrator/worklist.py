@@ -5,11 +5,13 @@ review order), the opt-in label and workflow gate, the on-disk backoff (an in-me
 import re
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .errors import StepError
 from .github import PR_URL, parse_pr_url
 from .run import run_review
+from .scan import tail_lines
 
 DEFAULT_OWNERS = ("jewzaam", "jewzaam-labs", "thelenorith")
 PLATFORM_REASONS = ("gateway_unreachable", "github_api_error")  # the platform's fault: retried on the next tick, never remembered
@@ -60,15 +62,20 @@ class Watcher:
     def healthy(self) -> bool:
         return self.clock() - self.last_tick <= 3 * self.poll_s
 
+    def _crash(self, e) -> dict:
+        """Fields for an unexpected exception: type and message, plus a scanned, capped traceback tail (as run_review logs it)."""
+        return {"detail": f"{type(e).__name__}: {e}", "tail": tail_lines("\n".join(traceback.format_exc().splitlines()[-15:]), self.log.scanner)}
+
     def _read(self):
         try:
             with open(self.path, encoding="utf-8-sig") as fh:
                 return fh.read()
         except (OSError, ValueError) as e:  # unreadable, missing or not text: keep running, try again next tick
-            self.log.error("worklist unreadable", path=str(self.path), detail=type(e).__name__)
+            self.log.error("worklist unreadable", path=str(self.path), detail=f"{type(e).__name__}: {e}")
             return None
 
     def tick(self) -> None:
+        self.last_tick = self.clock()  # liveness is progress through the list, not the length of a whole tick
         text = self._read()
         if text is not None:
             urls, skipped = parse_worklist(text, self.owners)
@@ -78,12 +85,13 @@ class Watcher:
             for url in urls:
                 if self.stop.is_set():
                     break
+                self.last_tick = self.clock()
                 try:
                     self._consider(url)
                 except StepError as e:  # reading the PR or its reviews failed: retried next tick
                     self.log.warning("skipped", url=url, reason="cannot read the pull request", why=e.reason, detail=e.detail)
                 except Exception as e:  # noqa: BLE001 - one bad entry must not stop the loop
-                    self.log.error("skipped", url=url, reason="unexpected error", detail=type(e).__name__)
+                    self.log.error("skipped", url=url, reason="unexpected error", **self._crash(e))
         self.last_tick = self.clock()
 
     def _consider(self, url: str) -> None:
@@ -126,7 +134,7 @@ class Watcher:
             self.log.info("finished", url=url, ok=out.ok, step=out.step or None, reason=out.reason or None, posted=out.posted,
                           retry=(not out.ok and out.reason in PLATFORM_REASONS) or None)
         except Exception as e:  # noqa: BLE001 - run_review reports its own failures; this is the last line of defence
-            self.log.error("finished", url=url, ok=False, reason="other", detail=type(e).__name__)
+            self.log.error("finished", url=url, ok=False, reason="other", **self._crash(e))
         finally:
             with self.lock:
                 self.inflight.pop(key, None)

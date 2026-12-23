@@ -27,7 +27,8 @@ class Poster:
         Path(cwd).mkdir(parents=True, exist_ok=True)
         r = self.runner.run(argv, env=env, cwd=str(cwd), timeout=timeout)
         if r.timed_out or r.rc != 0:
-            raise StepError("post", "github_api_error", "post-review.py " + ("timed out" if r.timed_out else f"failed (exit {r.rc})"),
+            # a timeout may be the platform (retried); a nonzero exit is deterministic for this head (remembered, not retried every tick)
+            raise StepError("post", "github_api_error" if r.timed_out else "other", "post-review.py " + ("timed out" if r.timed_out else f"failed (exit {r.rc})"),
                             tail_lines(r.stderr or r.stdout, self.scanner))
         if log and r.stderr.strip():  # warnings of a successful run (a head mismatch, for one)
             log.info("post-review.py wrote to stderr", tail=tail_lines(r.stderr, self.scanner))
