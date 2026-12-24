@@ -48,7 +48,7 @@ Stdout is one JSON object per line (`ts`, `level`, `msg`; `repo`, `pr`, `head_sh
 | post | payload built, secret-scanned, posted, confirmed at head | secret_scan_hit, post_not_visible, github_api_error |
 | deadline | overall limit; every call's timeout is capped by what is left | deadline_exceeded |
 
-Anything unrecognised becomes `other` with the step it happened in (a scanned, capped traceback tail is logged with it). The sandbox is deleted in every case (success, failure, deadline) unless `--keep-sandbox`; the untrusted clone is removed too. `out/` and `would-post.json` stay in `<work-dir>/<run>/`. The sandbox is named `ra-` + 12 hex of sha256(`repo#pr@sha`).
+Anything unrecognised becomes `other` with the step it happened in (a scanned, capped traceback tail is logged with it). The sandbox is deleted in every case (success, failure, deadline) unless `--keep-sandbox`; the untrusted clone is removed too. `out/` and `would-post.json` stay in `<work-dir>/<run>/`. The sandbox is named `ra-` + 12 hex of sha256(`repo#pr@sha`) (`rw-` in watch mode, `Config.sandbox_prefix`).
 
 ## Parity with the laptop flow
 
@@ -98,7 +98,7 @@ Read from `tools/pr-autoreview.ps1` (the repo copy and the live `_claude\tools` 
 - `/metrics` (Prometheus text 0.0.4, stdlib, `orchestrator/metrics.py`) on the health port. Names, types and label sets are the design's table; `repo` is `owner/repo` of the worklist (anything else `other`), `reason` is `errors.REASONS` (anything else `other`), other labels are fixed enums. `autoreview_prs` counts listed PRs by state label as last read or written (PRs with no state label are not counted). `autoreview_queue_wait_seconds` runs from the first tick the head was due (or had to wait for a slot) to the start of its review. `autoreview_review_failures_total` is counted once per failed review where it ends (`run_review`); `autoreview_reviews_total{result=cancelled}` is an interrupt or a shutdown abandon. Rate limit comes from `X-RateLimit-Remaining` / `X-RateLimit-Resource` of every response (`urllib_http` returns a `bytes` body carrying `.headers`), token expiry from `github-authentication-token-expiration` on GET responses only (absent: no sample). `tests/test_orch_metrics_state.py` checks every emitted label value against the closed sets.
 - Gateway: each tick runs `openshell sandbox list` once; failure sets `autoreview_gateway_up 0`, logs a warning and starts no review that tick. `run_review` still checks per attempt (step `create`).
 - Statuses: see the design, State on GitHub. Needs `statuses: write`.
-- Reaper: first tick and every 10th (`Watcher(reap_every=)`), skipped with `--keep-sandbox`. Only names matching `ra-<12 hex>` in the listing; names in `deps.live` (registered by `run_review` before `create`, released after `delete`) are skipped. A sandbox of another run sharing the gateway and workspace with that name shape (for example a manual one-shot) is also deleted.
+- Reaper: first tick and every 10th (`Watcher(reap_every=)`), skipped with `--keep-sandbox`. Only names matching `rw-<12 hex>` (`Config.sandbox_prefix`, set by `--watch`) in the listing; names in `deps.live` (registered by `run_review` before `create`, released after `delete`) are skipped. One-shot and by-hand sandboxes (`ra-`) in the same workspace are never reaped; only a second watcher sharing the `rw-` namespace would be.
 
 ## Tests
 

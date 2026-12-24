@@ -42,15 +42,17 @@ def openshell_env(gateway: str = "") -> dict:
     return clean_env(extra)
 
 
-NAME_PREFIX = "ra-"
-OWN_NAME = re.compile(r"(?<![\w-])ra-[0-9a-f]{12}(?![\w-])")  # exactly what sandbox_name() makes; a name without the prefix never matches
+NAME_PREFIX = "ra-"  # one-shot / by-hand; the watch Deployment names (and reaps) `rw-` (Config.sandbox_prefix)
+WATCH_PREFIX = "rw-"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
-def own_sandboxes(listing: str) -> list:
-    """Orchestrator sandbox names in `openshell sandbox list` output. The column layout is NOT verified (no openshell offline), so this
-    does not parse columns: it finds whole words shaped like our names (ANSI colour stripped), in any table or one-per-line format."""
-    return sorted(set(OWN_NAME.findall(ANSI.sub("", listing or ""))))
+def own_sandboxes(listing: str, prefix: str = NAME_PREFIX) -> list:
+    """Sandbox names `<prefix><12 hex>` (exactly what sandbox_name() makes) in `openshell sandbox list` output; any other prefix never matches.
+    The column layout is NOT verified (no openshell offline), so this does not parse columns: it finds whole words (ANSI colour stripped),
+    in any table or one-per-line format."""
+    own = re.compile(r"(?<![\w-])" + re.escape(prefix) + r"[0-9a-f]{12}(?![\w-])")
+    return sorted(set(own.findall(ANSI.sub("", listing or ""))))
 
 
 class Sandbox:

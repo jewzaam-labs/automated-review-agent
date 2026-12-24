@@ -29,10 +29,12 @@ SPEC = {
     "autoreview_queue_wait_seconds": ("histogram", "Seconds from first seen (pending) to reviewing", {}, SLOW),
     "autoreview_findings_total": ("counter", "Findings in posted reviews", {"repo": None, "severity": SEVERITIES}, ()),
     "autoreview_sandbox_create_seconds": ("histogram", "Seconds to create a sandbox", {}, CREATE),
-    "autoreview_last_poll_success_timestamp_seconds": ("gauge", "Unix time of the last poll without a read failure", {}, ()),
+    "autoreview_last_poll_success_timestamp_seconds": ("gauge", "Unix time of the last tick that read and listed the worklist", {}, ()),
+    "autoreview_pr_read_failures_total": ("counter", "Listed pull requests (or their statuses) that could not be read, by step and reason",
+                                          {"step": STEPS, "reason": REASONS}, ()),
     "autoreview_gateway_up": ("gauge", "1 when the OpenShell gateway answered the last check", {}, ()),
     "autoreview_github_rate_limit_remaining": ("gauge", "Requests left, from X-RateLimit-Remaining", {"resource": RESOURCES}, ()),
-    "autoreview_github_token_expiry_timestamp_seconds": ("gauge", "Unix time the GitHub token expires (header, when sent)", {}, ()),
+    "autoreview_github_token_expiry_timestamp_seconds": ("gauge", "Unix time the GitHub token expires (header when sent, else ORCH_GITHUB_TOKEN_EXPIRES_AT)", {}, ()),
 }
 OTHER = "other"
 
@@ -143,3 +145,12 @@ def parse_expiry(text: str) -> float:
     if len(parts) > 2 and parts[2][0] in "+-" and len(parts[2]) == 5:
         t -= (1 if parts[2][0] == "+" else -1) * (int(parts[2][1:3]) * 3600 + int(parts[2][3:]) * 60)
     return float(t)
+
+
+def parse_config_expiry(text: str) -> float:
+    """ORCH_GITHUB_TOKEN_EXPIRES_AT: an ISO date (`2027-03-01`, midnight UTC) or an RFC3339 timestamp (`2027-03-01T12:00:00Z`, `...+02:00`;
+    no offset = UTC). ValueError when it is neither."""
+    from datetime import datetime, timezone
+    t = text.strip()
+    d = datetime.fromisoformat(t[:-1] + "+00:00" if t[-1:] in "Zz" else t)
+    return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
