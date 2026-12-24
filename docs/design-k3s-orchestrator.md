@@ -131,7 +131,7 @@ Permissions the App needs (repository permissions; the REST reference lists each
 | Issues: write | labels and label events |
 | Commit statuses: write | `automated-review/running` (the hub reads it) and `automated-review/error` (binds the error state to a head) |
 
-Metadata: read is added by GitHub itself. Installation tokens expire after an hour and are never stored. The PAT path (`GITHUB_TOKEN` with the same permissions) still works while `GITHUB_APP_ID` is unset; it expires and must be rotated, expiry is a metric with an alert (below), not a log line.
+Metadata: read is added by GitHub itself. Installation tokens expire after an hour and are never stored. A token is installation-wide (every repository the App is installed on, the permissions above, cached per owner), not scoped to the PR's repository: the bound on its reach is the installation (choose "selected repositories" when installing) and the five permissions, and a 1-hour lifetime. Per-repository tokens (`repositories` in the mint body, cache keyed by owner and repo) were considered and not done: more mints per hour for no change in what the orchestrator itself can reach. The PAT path (`GITHUB_TOKEN` with the same permissions) still works while `GITHUB_APP_ID` is unset; it expires and must be rotated, expiry is a metric with an alert (below), not a log line.
 
 ### Orchestrator identity at the gateway
 
