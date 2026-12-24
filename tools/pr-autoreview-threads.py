@@ -42,12 +42,12 @@ def pr_parts(url):
 
 
 def _bare(login):
-    login = login or ""
+    login = (login or "").strip().lower()  # same rule as orchestrator/github.py bare_login
     return login[:-5] if login.endswith("[bot]") else login
 
 
 def fetch(url, me):
-    me = _bare(me)  # a GitHub App's REST login is `<slug>[bot]`; whether GraphQL author.login carries the suffix is unverified: compare without it
+    me = _bare(me)  # a GitHub App's REST login is `<slug>[bot]`; whether GraphQL author.login carries the suffix is unverified: compare bare, lowercase
     o, n, p = pr_parts(url)
     out, cur = [], None
     while True:

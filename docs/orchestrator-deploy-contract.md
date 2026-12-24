@@ -51,7 +51,7 @@ Orchestrator Deployment:
 | `ORCH_MAX_PARALLEL` | `2` | Reviews running at once. |
 | `ORCH_POST` | `1` | `0` (or `false`, `no`, `off`): dry run, nothing is posted; reviews are still run and kept under `/work`. |
 | `ORCH_ALLOWED_OWNERS` | `jewzaam,jewzaam-labs,thelenorith` | Comma list; a listed PR of any other owner is logged and skipped. In search mode each owner is one `user:<owner>` search qualifier, so a name that is not a plain GitHub owner name exits 2. |
-| `ORCH_REVIEWER_LOGIN` | the token's own user (`GET /user`); App mode: `<app-slug>[bot]` from `GET /app` | Account whose automated reviews mark a head as done and whose threads count as "ours". It must be the account the token posts as, or the post is never seen as visible. |
+| `ORCH_REVIEWER_LOGIN` | the token's own user (`GET /user`); App mode: `<app-slug>[bot]` from `GET /app` | Account whose automated reviews mark a head as done and whose threads count as "ours". It must be the account the token posts as, or the post is never seen as visible. Compared case-insensitively and without a `[bot]` suffix, so `automated-review` and `automated-review[bot]` are the same account. |
 | `ORCH_HEALTH_PORT` | `8080` | `/healthz` and `/metrics` port; `0` turns both off. |
 | `ORCH_DEADLINE_S` | `7200` | Overall limit for one review. |
 | `ORCH_POLL_INTERVAL_S` | `30` | Seconds between status checks of a running recipe (not the worklist poll). |
