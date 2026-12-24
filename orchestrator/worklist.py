@@ -10,12 +10,14 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from .deadline import Deadline
 from .errors import StepError
 from .github import PR_URL, STATE_PREFIX, STATES, parse_pr_url
 from .metrics import Metrics
 from .run import run_review
 from .sandbox import openshell_env, own_sandboxes
 from .scan import tail_lines
+from .threads import Threads
 
 DEFAULT_OWNERS = ("jewzaam", "jewzaam-labs", "thelenorith")
 # The retry policy, in one place. INFRA_REASONS are the platform's fault: retried forever with exponential backoff, never remembered.
@@ -251,6 +253,26 @@ class Watcher:
             self.log.info("label state", pr=key, **{"from": ",".join(before) or "none", "to": state})
             (self.errored.add if state == "error" else self.errored.discard)(key)
 
+    def _heal(self, key: str, meta) -> None:
+        """A review exists at this head (on GitHub or made by this process) but the PR has no ready/findings label: a final label write failed,
+        the review predates the labels, or `reviewing`/`pending` was left behind. Set `findings` when this account still has open finding threads,
+        else `ready`. Never for an in-flight PR; a failed thread read leaves the label alone. Not called for closed/draft/dismissed PRs: their
+        label is intentionally untouched. Dry runs touch nothing."""
+        if not self.cfg.post or any(STATE_PREFIX + s in meta.labels for s in ("ready", "findings")):
+            return
+        with self.lock:
+            if key in self.inflight:
+                return
+        try:
+            me = self.cfg.reviewer_login or self.deps.github.me("clone")
+            th = (getattr(self.deps, "threads", None) or Threads)(getattr(self.deps, "runner", None), getattr(self.deps, "scanner", None),
+                                                                   self.cfg.token, Deadline(120, self.clock))
+            opened = th.fetch(meta.url, me)
+        except Exception as e:  # noqa: BLE001 - cannot tell findings from ready: leave the label alone
+            self.log.warning("label not healed, open threads unreadable", step="label_set", pr=key, **self._crash(e))
+            return
+        self._label(key, "findings" if opened else "ready")
+
     def _consider(self, url: str) -> None:
         owner, repo, n = parse_pr_url(url)
         key = f"{owner}/{repo}#{n}".lower()
@@ -265,6 +287,7 @@ class Watcher:
         meta = self.deps.github.pr_meta(owner, repo, n, "clone")
         self.labels[key] = meta.labels
         err = STATE_PREFIX + "error" in meta.labels
+        stale_err = False
         if key in self.errored and not err and self.failed.get(key) == meta.head_sha:  # the owner removed the label: retry this head
             self.failed.pop(key, None)
             self.errored.discard(key)
@@ -279,7 +302,7 @@ class Watcher:
             # The label carries no head: it blocks only a head that has the error status. Otherwise it is stale (a restart, then a push): review.
             try:
                 if not self.deps.github.has_status(owner, repo, meta.head_sha, ERROR_CONTEXT, "error"):
-                    why = ""
+                    why, stale_err = "", True
                     self.log.info("stale error label, reviewing", url=url, head_sha=meta.head_sha[:7])
             except Exception as e:  # noqa: BLE001 - cannot tell: keep the old behaviour (the label blocks)
                 step, reason = (e.step, e.reason) if isinstance(e, StepError) else ("clone", "other")
@@ -287,18 +310,22 @@ class Watcher:
                 self.log.warning("error status unreadable, label kept", url=url, **self._crash(e))
         wait = self.backoff[key][2] - self.clock() if key in self.backoff and self.backoff[key][0] == meta.head_sha else 0
         if not why and wait > 0:
+            self.seen.pop(key, None)  # not due: no queue wait is running
             self.log.info("skipped", url=url, reason="retry backoff", next_attempt_s=round(wait), head_sha=meta.head_sha[:7])
             return
         if not why and self.deps.github.review_at_head(owner, repo, n, meta.head_sha, "clone", self.cfg.reviewer_login):
             why = "already reviewed at head"
         if why:
+            self.seen.pop(key, None)  # not due: a capacity timestamp must not reach a later head
             self.log.info("skipped", url=url, reason=why, head_sha=meta.head_sha[:7])
+            if why in ("already reviewed at head", "reviewed at this head by this process") and (not err or stale_err):
+                self._heal(key, meta)
+            elif why == "failed at this head" and not err:  # the `error` label write failed earlier: the state must not stay false
+                self._label(key, "error")
             return
         first = self.seen.get(key)
-        if first is None or first[0] not in ("", meta.head_sha):
-            self.seen[key] = (meta.head_sha, self.clock())  # due now: a new head restarts the wait
-        elif first[0] == "":
-            self.seen[key] = (meta.head_sha, first[1])
+        if not (first and first[0] == meta.head_sha and first[0]):  # the wait starts when it is due for THIS head
+            self.seen[key] = (meta.head_sha, self.clock())
         if not self.gateway_ok:
             self.log.info("skipped", url=url, reason="gateway unreachable", head_sha=meta.head_sha[:7])
             return
