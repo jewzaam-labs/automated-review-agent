@@ -43,6 +43,7 @@ class FakeGH:
     def __init__(self):
         self.meta, self.reviewed, self.fail = {}, set(), set()
         self.writes, self.label_fail = [], False
+        self.statuses, self.status_fail, self.status_reads = {}, "", 0  # (sha, context) -> (state, description); status_fail: failure text
 
     def set(self, n, sha="s1", state="open", draft=False, labels=()):
         self.meta[n] = PRMeta("o", "r", n, sha, "main", "t", "b", state, draft, "o/r", U % n, tuple(labels))
@@ -63,6 +64,16 @@ class FakeGH:
 
     def review_at_head(self, owner, repo, n, sha, step="post", login=""):
         return "COMMENTED" if (n, sha) in self.reviewed else None
+
+    def set_status(self, owner, repo, sha, context, state, description=""):
+        if self.status_fail:
+            return self.status_fail
+        self.statuses[(sha, context)] = (state, description)
+        return ""
+
+    def has_status(self, owner, repo, sha, context, state, step="clone"):
+        self.status_reads += 1
+        return self.statuses.get((sha, context), ("",))[0] == state
 
 
 class Base(unittest.TestCase):

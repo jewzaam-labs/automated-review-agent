@@ -52,20 +52,31 @@ class _SameHostHttps(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_SameHostHttps)
 
 
+class Body(bytes):
+    """The response body, carrying the response headers (`.headers`: rate limit, token expiry) so the (status, body) shape stays."""
+    headers = None
+
+
+def _body(data: bytes, headers) -> Body:
+    b = Body(data)
+    b.headers = headers
+    return b
+
+
 def urllib_http(url, headers, method=None, data=None, timeout=60):
-    """GET by default; method + data (a JSON-able object) for the label writes. Returns (status, body)."""
+    """GET by default; method + data (a JSON-able object) for the label writes. Returns (status, body); body.headers = the response headers."""
     if data is not None:
         headers = {**headers, "Content-Type": "application/json"}
         data = json.dumps(data).encode()
     req = urllib.request.Request(url, headers=headers, method=method, data=data)
     try:
         with _OPENER.open(req, timeout=timeout) as r:
-            return r.status, r.read()
+            return r.status, _body(r.read(), r.headers)
     except urllib.error.HTTPError as e:
         try:
-            return e.code, e.read(ERROR_BODY_CAP)  # the message says rate limit, bad credentials or missing permission
+            return e.code, _body(e.read(ERROR_BODY_CAP), e.headers)  # the message says rate limit, bad credentials or missing permission
         except OSError:
-            return e.code, b""
+            return e.code, _body(b"", e.headers)
 
 
 def _message(body) -> str:
@@ -84,11 +95,19 @@ class GitHub:
         self._http, self._api = http, api
         self._me = ""
         self.beat = lambda: None  # the watcher sets this: called after every GET (liveness)
+        self.on_headers = lambda headers, read: None  # the watcher sets this: response headers of every call (metrics); read = a GET
+
+    def _seen(self, body, read: bool) -> None:
+        try:
+            self.on_headers(getattr(body, "headers", None), read)
+        except Exception:  # noqa: BLE001 - metrics never fail a request
+            pass
 
     def get(self, path: str, step: str):
         try:
             try:
                 status, body = self._http(self._api + path, self._headers)
+                self._seen(body, True)
             finally:
                 self.beat()
             if status != 200:
@@ -103,7 +122,9 @@ class GitHub:
         """(status, body) of a write; a network error is status 0. Never raises: label calls must not change a review's outcome."""
         try:
             try:
-                return self._http(self._api + path, self._headers, method, data)
+                status, body = self._http(self._api + path, self._headers, method, data)
+                self._seen(body, False)
+                return status, body
             finally:
                 self.beat()
         except (OSError, ValueError) as e:
@@ -127,6 +148,17 @@ class GitHub:
                 return tuple(have), f"DELETE {base}/<label> answered {status}{_message(body)}"
             have.remove(name)
         return tuple(have), ""
+
+    def set_status(self, owner: str, repo: str, sha: str, context: str, state: str, description: str = "") -> str:
+        """Commit status `context` on sha (needs statuses: write). Returns "" or the failure text; never raises."""
+        path = f"/repos/{owner}/{repo}/statuses/{sha}"
+        status, body = self._write("POST", path, {"state": state, "context": context, "description": description[:140]})
+        return "" if status in (200, 201) else f"POST {path.rsplit('/', 1)[0]}/<sha> answered {status}{_message(body)}"
+
+    def has_status(self, owner: str, repo: str, sha: str, context: str, state: str, step: str = "clone") -> bool:
+        """Whether the newest status of `context` on sha is `state` (combined status: one call). Raises StepError like get()."""
+        d = self.get(f"/repos/{owner}/{repo}/commits/{sha}/status?per_page=100", step)
+        return any(isinstance(x, dict) and x.get("context") == context and x.get("state") == state for x in (d.get("statuses") or []))
 
     def pr_meta(self, owner: str, repo: str, number: int, step: str = "clone") -> PRMeta:
         d = self.get(f"/repos/{owner}/{repo}/pulls/{number}", step)

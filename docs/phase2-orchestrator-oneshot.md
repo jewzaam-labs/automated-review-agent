@@ -4,7 +4,7 @@
 
 `python -m orchestrator --pr <url>` reviews one pull request: clone the head, strip agent config, create a sandbox, upload, run the recipe detached, collect and vet the outputs, build the review, optionally post it and confirm it on GitHub. It is the flow of `sandbox/run-by-hand.sh` in Python, plus clone and post. Stdlib only, Python 3.12 compatible. Design: [design-k3s-orchestrator.md](design-k3s-orchestrator.md).
 
-Added after the first cut (see "Parity with the laptop flow" and "Worklist mode" below): open-thread handling and rebuttals, and `--watch`. Worklist mode sets the `automated-review/<state>` labels (below). Still not done (later phases): lease and reaper, `/metrics` (the `step` and `reason` values are already the metric labels, see below), hub chips. Deployment: [orchestrator-deploy-contract.md](orchestrator-deploy-contract.md).
+Added after the first cut (see "Parity with the laptop flow" and "Worklist mode" below): open-thread handling and rebuttals, and `--watch`. Worklist mode sets the `automated-review/<state>` labels (below). Also implemented since: `/metrics` on the health port, commit statuses (`automated-review/running`, head-bound `automated-review/error`), a gateway check every tick and the sandbox reaper (see "Observability, statuses and the reaper" below). Still not done: the lease, stack order, hub chips. Deployment: [orchestrator-deploy-contract.md](orchestrator-deploy-contract.md).
 
 ## How it runs
 
@@ -59,7 +59,7 @@ Read from `tools/pr-autoreview.ps1` (the repo copy and the live `_claude\tools` 
 - **After collect**: the helper's `filter` drops findings the match step tied to an open thread and writes the rebuttals allowed (one per thread, only after an author reply, only when the thread has no reply of ours yet, text through `sanitize`). `post-review.py` then posts the filtered findings.
 - **After the review is visible at the head**: the helper's `reply` posts those rebuttals; threads are never resolved. A rebuttal that matches the secret scan, or a failing `reply`, is a logged warning; the review stays posted. A dry run writes `replies.json` and posts nothing. The orchestrator builds no other public text.
 - **Done**: this account has a review with the marker at the head commit, state COMMENTED, CHANGES_REQUESTED, APPROVED or PENDING (the `.ps1`: own pending drafts count). The account is `ORCH_REVIEWER_LOGIN` or the token's user.
-- **Candidates**: closed and draft PRs are skipped (worklist mode); `review-dismissed` label skips as in the `.ps1`. Not ported: candidate search (the owner lists PRs), the `automated-review` label and workflow gate, dependabot reviewer requests, `mergeable == CONFLICTING` skips (an explicit listing is taken as intent), the 15 m / 1 h / 4 h / 24 h disk backoff (replaced by the failed-head memory), the `automated-review/running` commit status (needs `statuses: write`, not in the token table; the hub board shows reviews as pending until this exists: owner decision), and stack ordering by GraphQL `stackEntry` (list order is review order).
+- **Candidates**: closed and draft PRs are skipped (worklist mode); `review-dismissed` label skips as in the `.ps1`. Not ported: candidate search (the owner lists PRs), the `automated-review` label and workflow gate, dependabot reviewer requests, `mergeable == CONFLICTING` skips (an explicit listing is taken as intent), the 15 m / 1 h / 4 h / 24 h disk backoff (replaced by the failed-head memory), and stack ordering by GraphQL `stackEntry` (list order is review order).
 
 ## Worklist mode
 
@@ -92,6 +92,13 @@ Read from `tools/pr-autoreview.ps1` (the repo copy and the live `_claude\tools` 
 - `pr-origin.py` (which session created a PR, from laptop transcripts) has no meaning on the cluster and is not ported. Thread filtering, rebuttals and `sanitize` are ported, see the next section.
 - Not verified here (no network, no openshell in the test environment): the real `openshell` flags (`sandbox list` (plain, no flags), `exec -n ... --env`, `delete`) are taken from `run-by-hand.sh` and `pr-autoreview.py`; the `OPENSHELL_GATEWAY` env selection is from the design. The first deployed review of a dummy PR is the check (the JSON log lines carry `step` and `reason`).
 - Tests ran on Windows with `python` 3.14; the symlink strip test is skipped there.
+
+## Observability, statuses and the reaper
+
+- `/metrics` (Prometheus text 0.0.4, stdlib, `orchestrator/metrics.py`) on the health port. Names, types and label sets are the design's table; `repo` is `owner/repo` of the worklist (anything else `other`), `reason` is `errors.REASONS` (anything else `other`), other labels are fixed enums. `autoreview_prs` counts listed PRs by state label as last read or written (PRs with no state label are not counted). `autoreview_queue_wait_seconds` runs from the first tick the head was due (or had to wait for a slot) to the start of its review. `autoreview_review_failures_total` is counted once per failed review where it ends (`run_review`); `autoreview_reviews_total{result=cancelled}` is an interrupt or a shutdown abandon. Rate limit comes from `X-RateLimit-Remaining` / `X-RateLimit-Resource` of every response (`urllib_http` returns a `bytes` body carrying `.headers`), token expiry from `github-authentication-token-expiration` on GET responses only (absent: no sample). `tests/test_orch_metrics_state.py` checks every emitted label value against the closed sets.
+- Gateway: each tick runs `openshell sandbox list` once; failure sets `autoreview_gateway_up 0`, logs a warning and starts no review that tick. `run_review` still checks per attempt (step `create`).
+- Statuses: see the design, State on GitHub. Needs `statuses: write`.
+- Reaper: first tick and every 10th (`Watcher(reap_every=)`), skipped with `--keep-sandbox`. Only names matching `ra-<12 hex>` in the listing; names in `deps.live` (registered by `run_review` before `create`, released after `delete`) are skipped. A sandbox of another run sharing the gateway and workspace with that name shape (for example a manual one-shot) is also deleted.
 
 ## Tests
 

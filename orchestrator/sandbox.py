@@ -3,6 +3,7 @@ import base64
 import binascii
 import json
 import os
+import re
 import time
 
 from .deadline import Deadline
@@ -33,17 +34,32 @@ MAX_STATUS_FAILURES = 10
 HEARTBEAT_S = 300
 
 
+def openshell_env(gateway: str = "") -> dict:
+    # sandbox list/create are workspace-scoped (run-by-hand.sh exports the same default); an explicit OPENSHELL_WORKSPACE wins.
+    extra = {"OPENSHELL_WORKSPACE": os.environ.get("OPENSHELL_WORKSPACE") or "openshell-sandboxes"}
+    if gateway:
+        extra["OPENSHELL_GATEWAY"] = gateway
+    return clean_env(extra)
+
+
+NAME_PREFIX = "ra-"
+OWN_NAME = re.compile(r"(?<![\w-])ra-[0-9a-f]{12}(?![\w-])")  # exactly what sandbox_name() makes; a name without the prefix never matches
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def own_sandboxes(listing: str) -> list:
+    """Orchestrator sandbox names in `openshell sandbox list` output. The column layout is NOT verified (no openshell offline), so this
+    does not parse columns: it finds whole words shaped like our names (ANSI colour stripped), in any table or one-per-line format."""
+    return sorted(set(OWN_NAME.findall(ANSI.sub("", listing or ""))))
+
+
 class Sandbox:
     def __init__(self, runner, log, scanner, deadline: Deadline, name: str, image: str, provider: str, policy: str,
                  gateway: str = "", sleep=time.sleep, poll_s: float = 30.0):
         self.runner, self.log, self.scanner, self.deadline = runner, log, scanner, deadline
         self.name, self.image, self.provider, self.policy = name, image, provider, policy
         self.sleep, self.poll_s = sleep, poll_s
-        # sandbox list/create are workspace-scoped (run-by-hand.sh exports the same default); an explicit OPENSHELL_WORKSPACE wins.
-        extra = {"OPENSHELL_WORKSPACE": os.environ.get("OPENSHELL_WORKSPACE") or "openshell-sandboxes"}
-        if gateway:
-            extra["OPENSHELL_GATEWAY"] = gateway
-        self.env = clean_env(extra)
+        self.env = openshell_env(gateway)
         self.created = False
 
     def _run(self, step, reason, argv, timeout, what, capped=True):

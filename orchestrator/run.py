@@ -14,6 +14,7 @@ from .deadline import Deadline
 from .errors import StepError
 from .github import GitHub, parse_pr_url
 from .logs import Log
+from .metrics import REVIEW_STEPS, Metrics
 from .sandbox import Sandbox
 from .threads import Threads
 from .scan import Scanner, tail_lines
@@ -47,6 +48,8 @@ class Deps:
     sleep: object = time.sleep
     clock: object = time.monotonic
     threads: object = None  # factory (runner, scanner, token, deadline) -> Threads; None = the real one
+    metrics: object = None  # a Metrics; None = a throwaway one (one-shot runs expose nothing)
+    live: set = field(default_factory=set)  # names of the sandboxes this process is using now (the reaper never touches them)
 
 
 @dataclass
@@ -69,6 +72,8 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
     owner, repo, pr = parse_pr_url(pr_url)
     log = log.bind(repo=f"{owner}/{repo}", pr=pr)
     deadline = Deadline(cfg.deadline_s, deps.clock)
+    m = deps.metrics or Metrics()
+    slug = f"{owner}/{repo}"
     step = "clone"
     head_sha = ""
     box = None
@@ -80,6 +85,8 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
             nonlocal t, step
             now = deps.clock()
             log.info("step done", step=name, seconds=round(now - t, 1))
+            if name in REVIEW_STEPS:
+                m.observe("autoreview_review_duration_seconds", now - t, repo=slug, step=name)
             t = now
 
         def begin(name):
@@ -110,8 +117,16 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         log = log.bind(sandbox=name)  # the failure line must carry what the other lines carry
         box = Sandbox(deps.runner, log, deps.scanner, deadline, name, cfg.image, cfg.provider, cfg.policy, cfg.gateway, deps.sleep, cfg.poll_s)
         begin("create")
-        box.check_gateway()
+        deps.live.add(name)  # before create: the reaper compares after listing, so a sandbox it can see is already protected
+        try:
+            box.check_gateway()
+        except StepError:
+            m.set("autoreview_gateway_up", 0)
+            raise
+        m.set("autoreview_gateway_up", 1)
+        t_create = deps.clock()
         box.create()
+        m.observe("autoreview_sandbox_create_seconds", deps.clock() - t_create)
         done("create")
         begin("upload")
         box.upload(repo_dir)
@@ -169,6 +184,9 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
             if not state:
                 raise StepError("post", "post_not_visible", "post-review.py exited 0 but GitHub shows no review at the head commit")
             outcome.posted = True
+            m.inc("autoreview_reviews_total", repo=slug, result="posted")
+            for sev, n in counts.items():
+                m.inc("autoreview_findings_total", n, repo=slug, severity=sev)
             log.info("review posted", state=state)
             outcome.replied = _rebut(log, deps, th, meta.url, replies)
         else:
@@ -176,10 +194,13 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         done("post")
         return outcome
     except StepError as e:
+        m.failure(slug, e.step, e.reason)
         return _fail(log, e, head_sha)
     except KeyboardInterrupt:
+        m.inc("autoreview_reviews_total", repo=slug, result="cancelled")
         return _fail(log, StepError(step, "other", "interrupted"), head_sha)
     except Exception as e:  # noqa: BLE001 - anything unrecognised is `other`: its type in the detail, the traceback as a scanned, capped tail
+        m.failure(slug, step, "other")
         return _fail(log, StepError(step, "other", f"unexpected {type(e).__name__}", traceback.format_exc().splitlines()[-15:]), head_sha)
     finally:
         if box and not cfg.keep_sandbox:
@@ -190,6 +211,8 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
             # a dry run keeps would-post.json, the file it reports; a failed run has none, so its dir goes too
             whole = cfg.cleanup and (cfg.post or not (run_dir / "would-post.json").exists())
             shutil.rmtree(run_dir if whole else run_dir / "stage", ignore_errors=True)
+        if box and not cfg.keep_sandbox:
+            deps.live.discard(box.name)  # after the delete: until then the reaper must leave it alone
 
 
 def _rebut(log: Log, deps: Deps, th, url: str, replies) -> int:
