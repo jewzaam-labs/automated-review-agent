@@ -87,7 +87,7 @@ Requests: cpu `250m`, memory `512Mi`. Memory limit `1Gi` (a sandbox's output arc
 
 ## Stop and restart behaviour
 
-SIGTERM/SIGINT: no new review starts, running ones get `ORCH_GRACE_S` seconds, then exit 0. A review still running then is abandoned: its sandbox keeps running its detached recipe, but the orchestrator has no re-attach, so after a restart the same head is reviewed again from scratch (the old sandbox of that name is deleted first). Heads that failed with a step error are remembered in memory only: a restart retries them once.
+SIGTERM/SIGINT: no new review starts, running ones get `ORCH_GRACE_S` seconds, then exit 0. A review still running then is abandoned: its sandbox keeps running its detached recipe, but the orchestrator has no re-attach, so after a restart the same head is reviewed again from scratch (the old sandbox of that name is deleted first). Heads that failed with a deterministic step error are remembered in memory only: a restart retries them once. Infrastructure failures (`sandbox_create_failed`, `upload_failed`, `gateway_unreachable`, `github_api_error`) are never remembered: they are retried with an in-memory backoff (1 min, doubling, capped at 30 min), which a restart also forgets.
 
 ## Not provided (later phases)
 

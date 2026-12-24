@@ -52,8 +52,8 @@ class PostFailure(unittest.TestCase):  # I1
             self.assertEqual(cm.exception.reason, reason)
 
     def test_a_failed_post_is_not_retried_by_the_watcher(self):
-        from orchestrator.worklist import PLATFORM_REASONS
-        self.assertNotIn("other", PLATFORM_REASONS)
+        from orchestrator.worklist import INFRA_REASONS
+        self.assertNotIn("other", INFRA_REASONS)
 
 
 class Pipeline(unittest.TestCase):

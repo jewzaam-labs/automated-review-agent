@@ -14,8 +14,19 @@ from .run import run_review
 from .scan import tail_lines
 
 DEFAULT_OWNERS = ("jewzaam", "jewzaam-labs", "thelenorith")
-PLATFORM_REASONS = ("gateway_unreachable", "github_api_error")  # the platform's fault: retried on the next tick, never remembered
-CLONE_TRIES = 3  # clone_failed mixes a flaky git fetch with deterministic causes: tried this many times per head, then remembered
+# The retry policy, in one place. INFRA_REASONS are the platform's fault: retried forever with exponential backoff, never remembered.
+# clone_failed mixes a flaky git fetch with deterministic causes: CLONE_TRIES per head (with the same backoff), then remembered.
+# Every other reason is deterministic or expensive: remembered per head in `failed`.
+INFRA_REASONS = ("sandbox_create_failed", "upload_failed", "gateway_unreachable", "github_api_error")
+CLONE_TRIES = 3
+BACKOFF_BASE_S, BACKOFF_MAX_S = 60.0, 1800.0
+
+
+def retry_delay(failures: int) -> float:
+    """Seconds to wait after the n-th consecutive failure at one head: 1 min, 2, 4, ... capped at 30 min."""
+    return min(BACKOFF_BASE_S * 2 ** (failures - 1), BACKOFF_MAX_S)
+
+
 DISMISS_LABEL = "review-dismissed"
 COMMENT = re.compile(r"(?:^|\s)#")
 
@@ -54,6 +65,7 @@ class Watcher:
         self.failed = {}     # key -> head sha of a review that failed with a step error (not retried until the head changes)
         self.reviewed = {}   # key -> head sha this process already reviewed (a dry run posts nothing, so GitHub cannot say)
         self.clone_tries = {}  # key -> (head sha, clone_failed count at that head)
+        self.backoff = {}    # key -> (head sha, consecutive retryable failures at that head, clock time of the next attempt)
         self._tick_thread = None
         self.last_tick = clock()  # liveness: the process counts as alive for a full window after start
 
@@ -117,6 +129,10 @@ class Watcher:
         why = ("closed" if meta.state != "open" else "draft" if meta.draft else "dismissed" if DISMISS_LABEL in meta.labels
                else "failed at this head" if self.failed.get(key) == meta.head_sha
                else "reviewed at this head by this process" if self.reviewed.get(key) == meta.head_sha else "")
+        wait = self.backoff[key][2] - self.clock() if key in self.backoff and self.backoff[key][0] == meta.head_sha else 0
+        if not why and wait > 0:
+            self.log.info("skipped", url=url, reason="retry backoff", next_attempt_s=round(wait), head_sha=meta.head_sha[:7])
+            return
         if not why and self.deps.github.review_at_head(owner, repo, n, meta.head_sha, "clone", self.cfg.reviewer_login):
             why = "already reviewed at head"
         if why:
@@ -127,7 +143,7 @@ class Watcher:
                 return
             self.inflight[key] = None
         self.log.info("started", url=url, head_sha=meta.head_sha[:7])
-        t = self.spawn(lambda: self._run(key, url))
+        t = self.spawn(lambda: self._run(key, url, meta.head_sha))
         with self.lock:
             if key in self.inflight:
                 self.inflight[key] = t
@@ -137,18 +153,25 @@ class Watcher:
         self.clone_tries[key] = (head, n)
         return n
 
-    def _run(self, key: str, url: str) -> None:
+    def _note_retry(self, key: str, head: str) -> None:
+        n = (self.backoff[key][1] if key in self.backoff and self.backoff[key][0] == head else 0) + 1  # a new head restarts the count
+        self.backoff[key] = (head, n, self.clock() + retry_delay(n))
+
+    def _run(self, key: str, url: str, head: str = "") -> None:
         try:
             out = self.review(self.cfg, self.deps, url, self.log)
+            head = out.head_sha or head
             if out.ok:
                 self.reviewed[key] = out.head_sha
                 self.failed.pop(key, None)
-            elif out.reason == "clone_failed" and out.head_sha and self._clone_try(key, out.head_sha) < CLONE_TRIES:
-                pass  # maybe a flaky fetch: left unremembered, retried next tick
-            elif out.reason not in PLATFORM_REASONS and out.head_sha:
+                self.backoff.pop(key, None)
+            elif out.reason in INFRA_REASONS or (out.reason == "clone_failed" and out.head_sha and self._clone_try(key, out.head_sha) < CLONE_TRIES):
+                if head:
+                    self._note_retry(key, head)
+            elif out.head_sha:
                 self.failed[key] = out.head_sha
             self.log.info("finished", url=url, ok=out.ok, step=out.step or None, reason=out.reason or None, posted=out.posted,
-                          retry=(not out.ok and self.failed.get(key) != out.head_sha) or None)
+                          retry=(not out.ok and self.failed.get(key) != head) or None)
         except Exception as e:  # noqa: BLE001 - run_review reports its own failures; this is the last line of defence
             self.log.error("finished", url=url, ok=False, reason="other", **self._crash(e))
         finally:
