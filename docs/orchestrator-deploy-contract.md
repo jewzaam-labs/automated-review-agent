@@ -32,7 +32,7 @@ Orchestrator Deployment:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `GITHUB_TOKEN` | required (Secret) | Fine-grained PAT of the bot account: Contents read, Pull requests read and write. Never in argv or a ConfigMap. |
+| `GITHUB_TOKEN` | required (Secret) | Fine-grained PAT of the bot account: Contents read, Pull requests read and write (also what edits labels on pull requests; Issues: write works too). Never in argv or a ConfigMap. |
 | `OPENSHELL_IMAGE` | required | The sandbox image by digest (`ghcr.io/<owner>/automated-review-agent-sandbox@sha256:...`). |
 | `OPENSHELL_PROVIDER` | required | Name of the provider the bootstrap Job created. |
 | `OPENSHELL_POLICY` | `/opt/orchestrator/policy.yaml` | Sandbox egress policy file (Anthropic API only). |
@@ -68,7 +68,11 @@ Mounted from a ConfigMap at `/config/prs.txt` (mount the ConfigMap as a director
 https://github.com/jewzaam-labs/automated-review-agent/pull/16   # trailing comment
 ```
 
-Blank lines and comments (`#` at the start or after whitespace) are ignored. A line that is not `https://github.com/<owner>/<repo>/pull/<n>` or whose owner is not allowed is logged (`skipped`) and ignored. Each tick, for each listed PR the orchestrator skips it when it is closed, a draft, labelled `review-dismissed`, already has this account's automated review (marker `jewzaam-reviews` in the body) at the head commit, or failed at this head earlier in this process. Otherwise it reviews it and posts (unless `ORCH_POST=0`), including rebuttals under the rules of the laptop flow.
+Blank lines and comments (`#` at the start or after whitespace) are ignored. A line that is not `https://github.com/<owner>/<repo>/pull/<n>` or whose owner is not allowed is logged (`skipped`) and ignored. Each tick, for each listed PR the orchestrator skips it when it is closed, a draft, labelled `review-dismissed`, already has this account's automated review (marker `jewzaam-reviews` in the body) at the head commit, failed at this head earlier in this process, or labelled `automated-review/error`. Otherwise it reviews it and posts (unless `ORCH_POST=0`), including rebuttals under the rules of the laptop flow.
+
+## State labels and the token
+
+The orchestrator keeps exactly one `automated-review/<pending|reviewing|ready|findings|error>` label on each PR (creating a missing label). That needs permission to edit labels on pull requests: fine-grained PAT **Pull requests: write** (or **Issues: write**; Pull requests: write is already required for posting). Without it every label call logs a warning (`label not set`, `step=label_set`, with the HTTP status), reviews still run and post, and the labels are simply not updated; the `error` skip then relies on the in-memory failed memory only (lost on restart). Removing an `error` label retries that PR. A dry run (`ORCH_POST=0`) touches no labels.
 
 ## Ports and probes
 
@@ -91,4 +95,4 @@ SIGTERM/SIGINT: no new review starts, running ones get `ORCH_GRACE_S` seconds, t
 
 ## Not provided (later phases)
 
-State labels, lease and reaper, `/metrics`, webhooks, commit statuses (`automated-review/running`, which the hub board reads), PR discovery (the list is hand-edited), stack ordering (list order is review order).
+Lease and reaper, `/metrics`, webhooks, commit statuses (`automated-review/running`, which the hub board reads), PR discovery (the list is hand-edited), stack ordering (list order is review order).
