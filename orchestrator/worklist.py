@@ -178,12 +178,14 @@ class Watcher:
         return owner, repo, int(n)
 
     def _count_prs(self, urls) -> None:
-        """autoreview_prs: the listed PRs by their state label as last read or written (a PR without one is not counted)."""
+        """autoreview_prs: the listed PRs by their state label as last read or written (a PR without one is not counted; `reviewing` only while its review is in flight)."""
         counts = {}
         for url in urls:
             o, r, n = parse_pr_url(url)
             key = f"{o}/{r}#{n}".lower()
             st = [x[len(STATE_PREFIX):] for x in self.labels.get(key, ()) if x.startswith(STATE_PREFIX) and x[len(STATE_PREFIX):] in STATES]
+            if st[:1] == ["reviewing"] and key not in self.inflight:  # a cancelled or abandoned review keeps its label: not work in progress
+                st = []
             for state in STATES:
                 counts.setdefault((state, f"{o}/{r}".lower()), 0)
             if st:

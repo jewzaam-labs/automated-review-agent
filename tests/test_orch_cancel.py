@@ -187,6 +187,19 @@ class WatcherCancel(W.Base):
         w.tick()  # must not raise KeyError
         self.assertEqual(w.cancels["o/r#1"].why, "stale head")
 
+    def test_cancelled_review_keeps_its_label_but_is_not_counted_as_reviewing(self):
+        w = self.start()
+        self.gh.set(1, labels=("review-dismissed",))
+        w.tick()
+        self.finish(w)  # label stays reviewing (by request)
+        self.assertIn("automated-review/reviewing", w.labels["o/r#1"])
+        self.gh.set(1, labels=("review-dismissed", "automated-review/reviewing"))  # as GitHub holds it: still dismissed
+        w.tick()
+        self.assertEqual(w.inflight, {})
+        out = w.metrics.render()
+        self.assertIn('autoreview_prs{state="reviewing",repo="o/r"} 0', out)
+        self.assertNotIn('autoreview_prs{state="reviewing",repo="o/r"} 1', out)
+
 
 if __name__ == "__main__":
     unittest.main()
