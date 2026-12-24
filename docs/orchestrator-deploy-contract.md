@@ -45,7 +45,7 @@ Orchestrator Deployment:
 | `ORCH_POST` | `1` | `0` (or `false`, `no`, `off`): dry run, nothing is posted; reviews are still run and kept under `/work`. |
 | `ORCH_ALLOWED_OWNERS` | `jewzaam,jewzaam-labs,thelenorith` | Comma list; a listed PR of any other owner is logged and skipped. |
 | `ORCH_REVIEWER_LOGIN` | the token's own user (`GET /user`) | Account whose automated reviews mark a head as done and whose threads count as "ours". It must be the account the token posts as, or the post is never seen as visible. |
-| `ORCH_HEALTH_PORT` | `8080` | `/healthz` port; `0` turns the endpoint off. |
+| `ORCH_HEALTH_PORT` | `8080` | `/healthz` and `/metrics` port; `0` turns both off. |
 | `ORCH_DEADLINE_S` | `7200` | Overall limit for one review. |
 | `ORCH_POLL_INTERVAL_S` | `30` | Seconds between status checks of a running recipe (not the worklist poll). |
 | `ORCH_MAX_OUT_BYTES` | `52428800` | Cap on what a sandbox may send back. |
@@ -74,9 +74,15 @@ Blank lines and comments (`#` at the start or after whitespace) are ignored. A l
 
 The orchestrator keeps exactly one `automated-review/<pending|reviewing|ready|findings|error>` label on each PR (creating a missing label). That needs permission to edit labels on pull requests: fine-grained PAT **Pull requests: write** (or **Issues: write**; Pull requests: write is already required for posting). Without it every label call logs a warning (`label not set`, `step=label_set`, with the HTTP status), reviews still run and post, and the labels are simply not updated; the `error` skip then relies on the in-memory failed memory only (lost on restart). Removing an `error` label retries that PR. A dry run (`ORCH_POST=0`) touches no labels.
 
+Token permissions in full: Contents read; Pull requests read and write; Issues write (or Pull requests write for labels); **Commit statuses write** for `automated-review/running` and `automated-review/error` (without it each status call warns once, reviews still run, the hub shows no running state, and an `error` label alone blocks, so after a restart an errored head is reviewed once more). Fine-grained tokens expire: when GitHub sends `github-authentication-token-expiration` on a GET (not verified for fine-grained tokens) the orchestrator exports `autoreview_github_token_expiry_timestamp_seconds`; otherwise the gauge is absent and expiry must be tracked elsewhere.
+
+## Reaper
+
+At the first tick and every 10th, the orchestrator lists sandboxes (`openshell sandbox list`, workspace `OPENSHELL_WORKSPACE`) and deletes those named `ra-<12 hex>` that it is not using: leftovers of a crash, a SIGTERM abandon or a closed PR. Other names are never touched. Give nothing else that name shape in that workspace. The listing format is not verified: names are found as whole words, not by column.
+
 ## Ports and probes
 
-- `8080/tcp` (`ORCH_HEALTH_PORT`): `GET /healthz` returns 200 while the loop finished a tick within 3 times `ORCH_POLL_S` (and for that long after start; every finished GitHub request on the loop counts as progress, so a slow PR does not make it stale), else 503. Use it as the **liveness** probe (for example `periodSeconds: 30`, `failureThreshold: 3`). There is no readiness need and no other endpoint (no metrics yet).
+- `8080/tcp` (`ORCH_HEALTH_PORT`): `GET /healthz` returns 200 while the loop finished a tick within 3 times `ORCH_POLL_S` (and for that long after start; every finished GitHub request on the loop counts as progress, so a slow PR does not make it stale), else 503. Use it as the **liveness** probe (for example `periodSeconds: 30`, `failureThreshold: 3`). `GET /metrics` on the same port serves Prometheus text (the design's `autoreview_*` metrics; point a `ServiceMonitor` at it). There is no readiness need.
 - Nothing else listens. No Service or Ingress is needed; the probe is kubelet's.
 
 ## Resources (estimates, not measured)
@@ -95,4 +101,4 @@ SIGTERM/SIGINT: no new review starts, running ones get `ORCH_GRACE_S` seconds, t
 
 ## Not provided (later phases)
 
-Lease and reaper, `/metrics`, webhooks, commit statuses (`automated-review/running`, which the hub board reads), PR discovery (the list is hand-edited), stack ordering (list order is review order).
+The lease, webhooks, PR discovery (the list is hand-edited), stack ordering (list order is review order).

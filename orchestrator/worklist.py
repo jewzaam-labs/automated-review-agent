@@ -1,8 +1,9 @@
 """Worklist mode: every tick re-read a file of PR URLs (a mounted ConfigMap) and review each listed PR whose head has no automated review yet.
 
 Not ported from the laptop flow (see docs/phase2-orchestrator-oneshot.md): candidate search (the owner lists the PRs), stack order (list order is
-review order), the opt-in label and workflow gate, the on-disk backoff (an in-memory failed-head memory replaces it), commit statuses.
-State labels (automated-review/<state>, one per PR) are set here; see _label."""
+review order), the opt-in label and workflow gate, the on-disk backoff (an in-memory failed-head memory replaces it).
+State labels (automated-review/<state>, one per PR) are set here (see _label), with commit statuses `automated-review/running` (hub) and
+`automated-review/error` (binds the error state to a head, see _consider), /metrics, a gateway check each tick and the sandbox reaper (_reap)."""
 import re
 import threading
 import time
@@ -11,7 +12,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .errors import StepError
 from .github import PR_URL, STATE_PREFIX, STATES, parse_pr_url
+from .metrics import Metrics
 from .run import run_review
+from .sandbox import openshell_env, own_sandboxes
 from .scan import tail_lines
 
 DEFAULT_OWNERS = ("jewzaam", "jewzaam-labs", "thelenorith")
@@ -29,6 +32,8 @@ def retry_delay(failures: int) -> float:
 
 
 DISMISS_LABEL = "review-dismissed"
+ERROR_CONTEXT, RUNNING_CONTEXT = STATE_PREFIX + "error", STATE_PREFIX + "running"  # commit statuses; the hub reads RUNNING_CONTEXT (prs.ts)
+REAP_EVERY = 10  # ticks between reaper runs (the first tick is one)
 COMMENT = re.compile(r"(?:^|\s)#")
 
 
@@ -54,10 +59,16 @@ def parse_worklist(text: str, owners=DEFAULT_OWNERS):
 
 class Watcher:
     def __init__(self, cfg, deps, log, path, owners=DEFAULT_OWNERS, poll_s=60.0, max_parallel=2, grace_s=25.0,
-                 review=run_review, clock=time.monotonic, spawn=None):
+                 review=run_review, clock=time.monotonic, spawn=None, wall=time.time, reap_every=REAP_EVERY):
         self.cfg, self.deps, self.log, self.path = cfg, deps, log, path
         self.owners, self.poll_s, self.max_parallel, self.grace_s = tuple(owners), poll_s, max(1, max_parallel), grace_s
-        self.review, self.clock = review, clock
+        self.review, self.clock, self.wall, self.reap_every = review, clock, wall, max(1, reap_every)
+        if getattr(deps, "metrics", None) is None:
+            deps.metrics = Metrics()
+        if not hasattr(deps, "live"):
+            deps.live = set()
+        self.metrics = deps.metrics
+        deps.github.on_headers = self.metrics.github_headers  # rate limit and token expiry from every response
         deps.github.beat = self._beat  # every finished GitHub request on the tick thread is progress (a PR with many pages is slow, not stuck)
         self.spawn = spawn or self._thread
         self.stop = threading.Event()
@@ -69,6 +80,11 @@ class Watcher:
         self.labels = {}     # key -> the PR's labels as last read or written (so a label change needs no extra GET)
         self.errored = set()  # keys whose `error` label this process set (if setting it failed, `failed` alone keeps the head skipped)
         self.backoff = {}    # key -> (head sha, consecutive retryable failures at that head, clock time of the next attempt)
+        self.seen = {}       # key -> (head sha or "", clock time it was first due / waiting): the queue wait
+        self.heads = {}      # key -> head sha of the review in flight (for the statuses)
+        self.ticks = 0
+        self.gateway_ok = True
+        self.status_denied = False  # statuses cannot be written (403): the error state falls back to the label alone
         self._tick_thread = None
         self.last_tick = clock()  # liveness: the process counts as alive for a full window after start
 
@@ -101,8 +117,11 @@ class Watcher:
         self._tick_thread = threading.get_ident()
         self.last_tick = self.clock()  # liveness is progress through the list, not the length of a whole tick
         text = self._read()
+        clean = text is not None
+        self._gateway()
         if text is not None:
             urls, skipped = parse_worklist(text, self.owners)
+            self.metrics.set_repos(f"{o}/{r}" for o, r, _ in map(parse_pr_url, urls))
             for no, why in skipped:
                 self.log.warning("skipped", line=no, reason=why)
             self.log.info("listed", count=len(urls))
@@ -113,10 +132,80 @@ class Watcher:
                 try:
                     self._consider(url)
                 except StepError as e:  # reading the PR or its reviews failed: retried next tick
+                    clean = False
                     self.log.warning("skipped", url=url, reason="cannot read the pull request", why=e.reason, detail=e.detail)
                 except Exception as e:  # noqa: BLE001 - one bad entry must not stop the loop
+                    clean = False
                     self.log.error("skipped", url=url, reason="unexpected error", **self._crash(e))
+            self._count_prs(urls)
+        if clean and not self.stop.is_set():
+            self.metrics.set("autoreview_last_poll_success_timestamp_seconds", self.wall())
         self.last_tick = self.clock()
+
+    @staticmethod
+    def _split(key: str):
+        owner, rest = key.split("/", 1)
+        repo, n = rest.rsplit("#", 1)
+        return owner, repo, int(n)
+
+    def _count_prs(self, urls) -> None:
+        """autoreview_prs: the listed PRs by their state label as last read or written (a PR without one is not counted)."""
+        counts = {}
+        for url in urls:
+            o, r, n = parse_pr_url(url)
+            key = f"{o}/{r}#{n}".lower()
+            st = [x[len(STATE_PREFIX):] for x in self.labels.get(key, ()) if x.startswith(STATE_PREFIX) and x[len(STATE_PREFIX):] in STATES]
+            for state in STATES:
+                counts.setdefault((state, f"{o}/{r}".lower()), 0)
+            if st:
+                counts[(st[0], f"{o}/{r}".lower())] += 1
+        for (state, repo), n in counts.items():
+            self.metrics.set("autoreview_prs", n, state=state, repo=repo)
+
+    def _gateway(self) -> None:
+        """Once per tick: can the gateway list sandboxes? Not reachable: no new review starts this tick (gateway_unreachable, gateway_up 0).
+        The same listing feeds the reaper (at the first tick and every `reap_every` ticks)."""
+        runner = getattr(self.deps, "runner", None)
+        due = self.ticks % self.reap_every == 0
+        self.ticks += 1
+        if runner is None:
+            return
+        env = openshell_env(self.cfg.gateway)
+        r = runner.run(["openshell", "sandbox", "list"], timeout=30, env=env)
+        self.gateway_ok = r.rc == 0 and not r.timed_out
+        self.metrics.set("autoreview_gateway_up", int(self.gateway_ok))
+        self.last_tick = self.clock()
+        if not self.gateway_ok:
+            self.log.warning("gateway unreachable", step="create", reason="gateway_unreachable", rc=r.rc, timed_out=r.timed_out or None)
+        elif due and not self.cfg.keep_sandbox:
+            self._reap(runner, env, r.stdout)
+
+    def _reap(self, runner, env, listing: str) -> None:
+        """Delete orchestrator sandboxes (`ra-<12 hex>` only) this process is not using: left by a crash, a SIGTERM abandon or a closed PR.
+        `live` is read after the listing, so a sandbox created since is protected (run_review registers the name before it creates)."""
+        live = set(self.deps.live)
+        for name in own_sandboxes(listing):
+            if name in live or self.stop.is_set():
+                continue
+            r = runner.run(["openshell", "sandbox", "delete", name], timeout=60, env=env)
+            self.last_tick = self.clock()
+            (self.log.info if r.rc == 0 else self.log.warning)("reaped sandbox" if r.rc == 0 else "reap failed", sandbox=name, rc=r.rc, timed_out=r.timed_out or None)
+
+    def _status(self, key: str, sha: str, context: str, state: str, desc: str) -> None:
+        """A commit status on the head (needs statuses: write). Never raises, never changes a review's outcome. 403: warned once, then off."""
+        if not self.cfg.post or not sha or self.status_denied:
+            return
+        try:
+            owner, repo, _ = self._split(key)
+            fail = self.deps.github.set_status(owner, repo, sha, context, state, desc)
+        except Exception as e:  # noqa: BLE001
+            fail = f"{type(e).__name__}: {e}"
+        if fail:
+            if "answered 403" in fail:
+                self.status_denied = True
+                self.log.warning("commit statuses not writable, the error state stays label-only (needs statuses: write)", step="label_set", detail=fail)
+            else:
+                self.log.warning("status not set", step="label_set", pr=key, context=context, detail=fail)
 
     def _label(self, key: str, state: str) -> None:
         """Make `state` the only state label of the PR. Never raises and never changes a review's outcome: a failure is a warning.
@@ -129,9 +218,8 @@ class Watcher:
         if before == [state]:
             return
         try:
-            owner, rest = key.split("/", 1)
-            repo, n = rest.rsplit("#", 1)
-            now, fail = self.deps.github.set_state(owner, repo, int(n), state, have)
+            owner, repo, n = self._split(key)
+            now, fail = self.deps.github.set_state(owner, repo, n, state, have)
         except Exception as e:  # noqa: BLE001
             now, fail = have, f"{type(e).__name__}: {e}"
         self.labels[key] = tuple(now)
@@ -149,6 +237,7 @@ class Watcher:
                 self.log.info("skipped", url=url, reason="review already running")
                 return
             if len(self.inflight) >= self.max_parallel:
+                self.seen.setdefault(key, ("", self.clock()))  # the queue wait starts when it first has to wait
                 self.log.info("skipped", url=url, reason="at capacity")
                 return
         meta = self.deps.github.pr_meta(owner, repo, n, "clone")
@@ -157,12 +246,21 @@ class Watcher:
         if key in self.errored and not err and self.failed.get(key) == meta.head_sha:  # the owner removed the label: retry this head
             self.failed.pop(key, None)
             self.errored.discard(key)
+            self._status(key, meta.head_sha, ERROR_CONTEXT, "success", "retrying")  # the head is no longer in error
             self.log.info("error label removed, retrying", url=url, head_sha=meta.head_sha[:7])
         # The error label survives a restart (`failed` does not); a new head (failed holds another sha) is reviewed, as the design says.
         why = ("closed" if meta.state != "open" else "draft" if meta.draft else "dismissed" if DISMISS_LABEL in meta.labels
                else "failed at this head" if self.failed.get(key) == meta.head_sha
                else "error label" if err and key not in self.failed
                else "reviewed at this head by this process" if self.reviewed.get(key) == meta.head_sha else "")
+        if why == "error label" and not self.status_denied and self.cfg.post:
+            # The label carries no head: it blocks only a head that has the error status. Otherwise it is stale (a restart, then a push): review.
+            try:
+                if not self.deps.github.has_status(owner, repo, meta.head_sha, ERROR_CONTEXT, "error"):
+                    why = ""
+                    self.log.info("stale error label, reviewing", url=url, head_sha=meta.head_sha[:7])
+            except Exception as e:  # noqa: BLE001 - cannot tell: keep the old behaviour (the label blocks)
+                self.log.warning("error status unreadable, label kept", url=url, **self._crash(e))
         wait = self.backoff[key][2] - self.clock() if key in self.backoff and self.backoff[key][0] == meta.head_sha else 0
         if not why and wait > 0:
             self.log.info("skipped", url=url, reason="retry backoff", next_attempt_s=round(wait), head_sha=meta.head_sha[:7])
@@ -172,10 +270,19 @@ class Watcher:
         if why:
             self.log.info("skipped", url=url, reason=why, head_sha=meta.head_sha[:7])
             return
+        first = self.seen.get(key)
+        if first is None or first[0] not in ("", meta.head_sha):
+            self.seen[key] = (meta.head_sha, self.clock())  # due now: a new head restarts the wait
+        elif first[0] == "":
+            self.seen[key] = (meta.head_sha, first[1])
+        if not self.gateway_ok:
+            self.log.info("skipped", url=url, reason="gateway unreachable", head_sha=meta.head_sha[:7])
+            return
         with self.lock:
             if key in self.inflight or len(self.inflight) >= self.max_parallel:
                 return
             self.inflight[key] = None
+            self.metrics.set("autoreview_reviews_in_flight", len(self.inflight))
         self.log.info("started", url=url, head_sha=meta.head_sha[:7])
         t = self.spawn(lambda: self._run(key, url, meta.head_sha))
         with self.lock:
@@ -192,8 +299,14 @@ class Watcher:
         self.backoff[key] = (head, n, self.clock() + retry_delay(n))
 
     def _run(self, key: str, url: str, head: str = "") -> None:
+        slug = key.rsplit("#", 1)[0]
         try:
+            first = self.seen.pop(key, None)
+            if first:
+                self.metrics.observe("autoreview_queue_wait_seconds", self.clock() - first[1])
+            self.heads[key] = head
             self._label(key, "reviewing")
+            self._status(key, head, RUNNING_CONTEXT, "pending", "running")
             out = self.review(self.cfg, self.deps, url, self.log)
             head = out.head_sha or head
             if out.ok:
@@ -202,22 +315,30 @@ class Watcher:
                 self.backoff.pop(key, None)
                 if out.posted:
                     self._label(key, "findings" if out.counts.get("critical", 0) + out.counts.get("important", 0) else "ready")
+                self._status(key, head, RUNNING_CONTEXT, "success", "done" if out.posted else "dry run")
             elif out.reason in INFRA_REASONS or (out.reason == "clone_failed" and out.head_sha and self._clone_try(key, out.head_sha) < CLONE_TRIES):
                 if head:
                     self._note_retry(key, head)
                 self._label(key, "pending")
+                self._status(key, head, RUNNING_CONTEXT, "success", "retrying")  # not a failure: the hub must not show one
             else:
                 if out.head_sha:
                     self.failed[key] = out.head_sha
                 self._label(key, "error")
+                self._status(key, head, ERROR_CONTEXT, "error", out.reason)  # binds the error to this head
+                self._status(key, head, RUNNING_CONTEXT, "error", out.reason)  # the hub shows it as a failed review
             self.log.info("finished", url=url, ok=out.ok, step=out.step or None, reason=out.reason or None, posted=out.posted,
                           retry=(not out.ok and self.failed.get(key) != head) or None)
         except Exception as e:  # noqa: BLE001 - run_review reports its own failures; this is the last line of defence
             self.log.error("finished", url=url, ok=False, reason="other", **self._crash(e))
+            self.metrics.failure(slug, "run", "other")
             self._label(key, "pending")  # not remembered, so it is retried: never left as reviewing
+            self._status(key, head, RUNNING_CONTEXT, "success", "retrying")
         finally:
+            self.heads.pop(key, None)
             with self.lock:
                 self.inflight.pop(key, None)
+                self.metrics.set("autoreview_reviews_in_flight", len(self.inflight))
 
     def run_forever(self) -> int:
         self.log.info("watching", path=str(self.path), poll_s=self.poll_s, max_parallel=self.max_parallel, post=self.cfg.post)
@@ -231,6 +352,8 @@ class Watcher:
         if self.inflight:
             for key in list(self.inflight):  # abandoned: the next start reviews them again, so they are pending, not reviewing
                 self._label(key, "pending")
+                self._status(key, self.heads.get(key, ""), RUNNING_CONTEXT, "success", "stopped")
+                self.metrics.inc("autoreview_reviews_total", repo=key.rsplit("#", 1)[0], result="cancelled")
             self.log.warning("exiting with reviews running", count=len(self.inflight))  # their sandboxes stay; the next start reviews again
         return 0
 
@@ -239,10 +362,13 @@ def serve_health(watcher: Watcher, port: int):
     """200 while the loop finished a tick within 3 poll intervals, else 503. Returns the server (its thread is a daemon)."""
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            ok = self.path.split("?")[0] == "/healthz" and watcher.healthy()
-            code = 200 if ok else (503 if self.path.split("?")[0] == "/healthz" else 404)
-            body = b"ok\n" if ok else b"stale\n" if code == 503 else b"not found\n"
+            path = self.path.split("?")[0]
+            ok = path == "/healthz" and watcher.healthy()
+            code = 200 if ok or path == "/metrics" else (503 if path == "/healthz" else 404)
+            body = (watcher.metrics.render().encode() if path == "/metrics" else b"ok\n" if ok else b"stale\n" if code == 503 else b"not found\n")
             self.send_response(code)
+            if path == "/metrics":
+                self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
