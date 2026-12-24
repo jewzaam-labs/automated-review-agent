@@ -72,7 +72,7 @@ Mounted from a ConfigMap at `/config/prs.txt` (mount the ConfigMap as a director
 https://github.com/jewzaam-labs/automated-review-agent/pull/16   # trailing comment
 ```
 
-Blank lines and comments (`#` at the start or after whitespace) are ignored. A line that is not `https://github.com/<owner>/<repo>/pull/<n>` or whose owner is not allowed is logged (`skipped`) and ignored. Each tick, for each listed PR the orchestrator skips it when it is closed, a draft, labelled `review-dismissed`, already has this account's automated review (marker `jewzaam-reviews` in the body) at the head commit, failed at this head earlier in this process, or labelled `automated-review/error`. Otherwise it reviews it and posts (unless `ORCH_POST=0`), including rebuttals under the rules of the laptop flow.
+Blank lines and comments (`#` at the start or after whitespace) are ignored. A line that is not `https://github.com/<owner>/<repo>/pull/<n>` or whose owner is not allowed is logged (`skipped`) and ignored. Each tick, for each listed PR the orchestrator skips it when it is closed, a draft, labelled `review-dismissed`, already has this account's automated review (marker `jewzaam-reviews` in the body) at the head commit, failed at this head earlier in this process, or labelled `automated-review/error`. A review already in flight is stopped (its sandbox deleted, nothing posted, no `error`) when a tick finds the PR labelled `review-dismissed`, closed, draft or at a different head; it needs no extra permission (the same PR read). Otherwise it reviews it and posts (unless `ORCH_POST=0`), including rebuttals under the rules of the laptop flow.
 
 ## GitHub App
 
