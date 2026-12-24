@@ -2,7 +2,7 @@
 
 # Orchestrator deploy contract
 
-What the deployer (the `setup-k3s` manifests) may rely on, and nothing else. The orchestrator in worklist mode reads a hand-edited file of pull request URLs and reviews each listed PR whose head commit has no automated review yet, in OpenShell sandboxes on the cluster. Design: [design-k3s-orchestrator.md](design-k3s-orchestrator.md). Behaviour and decisions: [phase2-orchestrator-oneshot.md](phase2-orchestrator-oneshot.md).
+What the deployer (the `setup-k3s` manifests) may rely on, and nothing else. The orchestrator lists pull requests (by GitHub search, `ORCH_DISCOVERY=search`; or from a hand-edited file of URLs, the default `file`; or both) and reviews each listed PR whose head commit has no automated review yet, in OpenShell sandboxes on the cluster. Design: [design-k3s-orchestrator.md](design-k3s-orchestrator.md). Behaviour and decisions: [phase2-orchestrator-oneshot.md](phase2-orchestrator-oneshot.md).
 
 The image cannot be built on the laptop (no container runtime): CI is the test of `orchestrator/Containerfile` (`.github/workflows/orchestrator-image.yml`). Nothing here has run on the cluster yet; "unverified" marks what the first deployment must confirm.
 
@@ -44,9 +44,13 @@ Orchestrator Deployment:
 | `OPENSHELL_WORKSPACE` | `openshell-sandboxes` | Workspace `sandbox list/create` run in. |
 | `ORCH_WATCH_FILE` | `/config/prs.txt` | The worklist file (ConfigMap mount, see below). |
 | `ORCH_POLL_S` | `60` | Seconds between worklist reads. |
+| `ORCH_DISCOVERY` | `file` | Where the PR list comes from. `file`: the worklist file only (unchanged). `search`: GitHub search only (the worklist file is neither read nor required; the baked-in `ORCH_WATCH_FILE` is ignored). `both`: search results, then the file's URLs as explicit includes (a PR in both is listed once; discovered PRs first). Anything else exits 2. |
+| `ORCH_REVIEW_REQUESTED_LOGIN` | empty (rule off) | Search rule: open PRs whose review is requested from this login (`review-requested:`; GitHub drops a PR from it once that person has reviewed). Not `ORCH_REVIEWER_LOGIN` (the account that posts). |
+| `ORCH_AUTHOR_LOGINS` | empty (rule off) | Search rule: comma list of authors, e.g. `thelenorith,dependabot[bot]`. `dependabot[bot]` and `app/dependabot` both become the documented `author:app/dependabot`. A name that is not a GitHub login exits 2. |
+| `ORCH_SEARCH_INTERVAL_S` | `120` | Minimum seconds between searches (at least 10; search is limited to 30 requests per minute, and one search is rules x owners x pages requests). Ticks in between reuse the last result; after a failure the next try is at most 30 s later. |
 | `ORCH_MAX_PARALLEL` | `2` | Reviews running at once. |
 | `ORCH_POST` | `1` | `0` (or `false`, `no`, `off`): dry run, nothing is posted; reviews are still run and kept under `/work`. |
-| `ORCH_ALLOWED_OWNERS` | `jewzaam,jewzaam-labs,thelenorith` | Comma list; a listed PR of any other owner is logged and skipped. |
+| `ORCH_ALLOWED_OWNERS` | `jewzaam,jewzaam-labs,thelenorith` | Comma list; a listed PR of any other owner is logged and skipped. In search mode each owner is one `user:<owner>` search qualifier, so a name that is not a plain GitHub owner name exits 2. |
 | `ORCH_REVIEWER_LOGIN` | the token's own user (`GET /user`); App mode: `<app-slug>[bot]` from `GET /app` | Account whose automated reviews mark a head as done and whose threads count as "ours". It must be the account the token posts as, or the post is never seen as visible. |
 | `ORCH_HEALTH_PORT` | `8080` | `/healthz` and `/metrics` port; `0` turns both off. |
 | `ORCH_DEADLINE_S` | `7200` | Overall limit for one review. |
@@ -88,6 +92,25 @@ Rotation: generate a second key on the App page, update the SealedSecret, wait f
 
 What the hub sees: reviews, review comments, thread replies, `automated-review/*` labels and statuses are authored by `<app-slug>[bot]`, not by a user. `ORCH_REVIEWER_LOGIN` is not needed in App mode. Threads the previous PAT account opened are not the bot's: they are not rebutted and do not count as "ours". Thread authors are compared without a `[bot]` suffix (GraphQL's `author.login` form for Apps is unverified). The plugin's `post-review.py` must not call `gh api user` (an installation token is refused): the orchestrator passes `--on-behalf-of <slug>[bot]`; the plugin commit pinned in `orchestrator/Containerfile` (`REVIEWS_SHA`) and in `sandbox/Containerfile` must contain the change (branch `claude/post-review-no-user-call` in the plugin fork) before App mode posts; dry runs need no plugin change. The review header then reads "Automated review on behalf of @<slug>[bot], posted without human review".
 
+## Moving from the worklist to search
+
+Search is the normal source in production; the worklist stays as `ORCH_DISCOVERY=both` (explicit includes, for example a PR of an owner's own repo that no rule matches) or as the default `file` for tests. The cluster change is a separate `setup-k3s` PR; the ConfigMap that supplies the `ORCH_*` values gets these lines (values for the owner's accounts; adjust the logins):
+
+```yaml
+ORCH_DISCOVERY: "search"          # "both" keeps /config/prs.txt as an include list
+ORCH_REVIEW_REQUESTED_LOGIN: "jewzaam"
+ORCH_AUTHOR_LOGINS: "thelenorith,dependabot[bot]"
+ORCH_SEARCH_INTERVAL_S: "120"
+```
+
+Nothing else changes: the worklist ConfigMap mount may stay (it is ignored in `search`, read in `both`), the token needs no new permission (search needs none for public resources and, for a fine-grained token, none beyond access to the repositories; GitHub documents that installation tokens work too), and the egress needs only `api.github.com`. What search finds, and what it does not:
+
+- Candidates are exactly the laptop rules: open, not draft, not archived, an allowed owner, not labelled `review-dismissed`, and any of: review requested from `ORCH_REVIEW_REQUESTED_LOGIN`, authored by one of `ORCH_AUTHOR_LOGINS`, or labelled `automated-review`. The per-PR decision after that (closed, already reviewed at head, failed, error label, ...) is unchanged.
+- Differences from the laptop runner, on purpose: no workflow gate (the laptop reviews only repos that define an `automated-review` workflow, or PRs carrying the label; here a matching rule is enough, bounded by the owner allowlist), no reviewer request on dependabot PRs, no `mergeable == CONFLICTING` skip.
+- Order within a repo: a PR whose base branch is another candidate's head branch (same repo, not a fork) comes after it; the rest by PR number. The laptop uses GitHub's stack API (GraphQL `stackEntry`), which this does not call; if the pull request list of a repo cannot be read the repo falls back to PR number order (a warning and one `autoreview_pr_read_failures_total{step="search"}` count per refresh, not a failed tick).
+- A search is capped at 1000 results per query (a warning is logged when it is hit) and GitHub may answer `incomplete_results` after a timeout: that is a failed search (previous list kept, `autoreview_pr_read_failures_total{step="search",reason="github_api_error"}`, `last_poll_success` not advanced, retried within 30 s).
+- Metrics: `autoreview_prs` is unchanged (state of every listed PR); `autoreview_discovered_prs{repo}` counts what the search listed. The `search` value of `autoreview_github_rate_limit_remaining` shows the search budget.
+
 ## State labels and the token
 
 The orchestrator keeps exactly one `automated-review/<pending|reviewing|ready|findings|error>` label on each PR (creating a missing label). That needs permission to edit labels on pull requests: fine-grained PAT **Pull requests: write** (or **Issues: write**; Pull requests: write is already required for posting). Without it every label call logs a warning (`label not set`, `step=label_set`, with the HTTP status), reviews still run and post, and the labels are simply not updated; the `error` skip then relies on the in-memory failed memory only (lost on restart). Removing an `error` label retries that PR. A dry run (`ORCH_POST=0`) touches no labels.
@@ -119,4 +142,4 @@ SIGTERM/SIGINT: no new review starts, running ones get `ORCH_GRACE_S` seconds, t
 
 ## Not provided (later phases)
 
-The lease, webhooks, PR discovery (the list is hand-edited), stack ordering (list order is review order).
+The lease, webhooks. (Worklist mode: list order is review order; search mode orders bottom-first itself.)

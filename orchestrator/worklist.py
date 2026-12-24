@@ -1,7 +1,7 @@
 """Worklist mode: every tick re-read a file of PR URLs (a mounted ConfigMap) and review each listed PR whose head has no automated review yet.
 
-Not ported from the laptop flow (see docs/phase2-orchestrator-oneshot.md): candidate search (the owner lists the PRs), stack order (list order is
-review order), the opt-in label and workflow gate, the on-disk backoff (an in-memory failed-head memory replaces it).
+Not ported from the laptop flow (see docs/phase2-orchestrator-oneshot.md): candidate search in file mode (the owner lists the PRs; discover.py
+adds it, and then orders stacks), stack order in file mode (list order is review order), the opt-in label and workflow gate, the on-disk backoff (an in-memory failed-head memory replaces it).
 State labels (automated-review/<state>, one per PR) are set here (see _label), with commit statuses `automated-review/running` (hub) and
 `automated-review/error` (binds the error state to a head, see _consider), /metrics, a gateway check each tick and the sandbox reaper (_reap)."""
 import re
@@ -66,8 +66,9 @@ def parse_worklist(text: str, owners=DEFAULT_OWNERS):
 
 class Watcher:
     def __init__(self, cfg, deps, log, path, owners=DEFAULT_OWNERS, poll_s=60.0, max_parallel=2, grace_s=25.0,
-                 review=run_review, clock=time.monotonic, spawn=None, wall=time.time, reap_every=REAP_EVERY):
+                 review=run_review, clock=time.monotonic, spawn=None, wall=time.time, reap_every=REAP_EVERY, discovery=None):
         self.cfg, self.deps, self.log, self.path = cfg, deps, log, path
+        self.discovery = discovery  # discover.Discovery or None; path may be empty (search mode: no file) or both are set (`both`)
         self.owners, self.poll_s, self.max_parallel, self.grace_s = tuple(owners), poll_s, max(1, max_parallel), grace_s
         self.review, self.clock, self.wall, self.reap_every = review, clock, wall, max(1, reap_every)
         if getattr(deps, "metrics", None) is None:
@@ -86,6 +87,7 @@ class Watcher:
             if exp is not None:
                 self.metrics.set("autoreview_github_token_expiry_timestamp_seconds", exp)
         self.prs_seen = set()  # (state, repo) pairs written to autoreview_prs on the previous tick
+        self.found_seen = set()  # repos written to autoreview_discovered_prs on the previous tick
         deps.github.on_headers = self.metrics.github_headers  # rate limit and token expiry from every response
         deps.github.beat = self._beat  # every finished GitHub request on the tick thread is progress (a PR with many pages is slow, not stuck)
         self.spawn = spawn or self._thread
@@ -139,13 +141,19 @@ class Watcher:
     def tick(self) -> None:
         self._tick_thread = threading.get_ident()
         self.last_tick = self.clock()  # liveness is progress through the list, not the length of a whole tick
-        text = self._read()
-        # The poll gauge is the worklist read and listed; a PR that cannot be read is counted in autoreview_pr_read_failures_total instead.
+        text = self._read() if self.path else ""  # search mode has no file
+        found, derr = self._discover()
+        # The poll gauge is the worklist read and listed (and the search, when configured); a PR that cannot be read is counted in
+        # autoreview_pr_read_failures_total instead. A failed search keeps the previous list for this tick but does not advance the gauge.
         self._gateway()
         if text is not None:
             urls, skipped = parse_worklist(text, self.owners)
+            have = {u.lower() for u in found}
+            urls = found + [u for u in urls if u.lower() not in have]  # discovered first (stack order), then the explicit includes
             # repos of the previous tick stay known one more tick, so their gauge series can be zeroed rather than land in `other`
-            self.metrics.set_repos({f"{o}/{r}" for o, r, _ in map(parse_pr_url, urls)} | {repo for _, repo in self.prs_seen})
+            self.metrics.set_repos({f"{o}/{r}" for o, r, _ in map(parse_pr_url, urls)} | {repo for _, repo in self.prs_seen} | self.found_seen)
+            if self.discovery:
+                self._count_found(found)
             for no, why in skipped:
                 self.log.warning("skipped", line=no, reason=why)
             self.log.info("listed", count=len(urls))
@@ -167,9 +175,32 @@ class Watcher:
             self._readers.clear()
             self._pre = {}
             self._count_prs(urls)  # also with an empty list: every earlier series drops to 0
-        if text is not None and not self.stop.is_set():
+        if text is not None and derr is None and not self.stop.is_set():
             self.metrics.set("autoreview_last_poll_success_timestamp_seconds", self.wall())
         self.last_tick = self.clock()
+
+    def _discover(self):
+        """(urls, error) from the search; a refresh that failed is counted and logged once (the previous list is returned with it)."""
+        if not self.discovery:
+            return [], None
+        found, err, fresh = self.discovery.urls()
+        if err and fresh:
+            self.metrics.inc("autoreview_pr_read_failures_total", step=err.step, reason=err.reason)
+            self.log.warning("search failed, previous list kept", step=err.step, reason=err.reason, detail=err.detail, kept=len(found))
+        if fresh and not err:  # a degraded stack order (logged by Discovery) is counted too, once per refresh and repo
+            for _, e in self.discovery.fallbacks:
+                self.metrics.inc("autoreview_pr_read_failures_total", step=e.step, reason=e.reason)
+        return found, err
+
+    def _count_found(self, found) -> None:
+        """autoreview_discovered_prs: the PRs the search listed, by repo; a repo that dropped out is written as 0 once."""
+        counts = {}
+        for u in found:
+            o, r, _ = parse_pr_url(u)
+            counts[f"{o}/{r}".lower()] = counts.get(f"{o}/{r}".lower(), 0) + 1
+        for repo in counts.keys() | self.found_seen:
+            self.metrics.set("autoreview_discovered_prs", counts.get(repo, 0), repo=repo)
+        self.found_seen = set(counts)
 
     @staticmethod
     def _split(key: str):
@@ -524,7 +555,7 @@ class Watcher:
                 self.metrics.set("autoreview_reviews_in_flight", len(self.inflight))
 
     def run_forever(self) -> int:
-        self.log.info("watching", path=str(self.path), poll_s=self.poll_s, max_parallel=self.max_parallel, post=self.cfg.post)
+        self.log.info("watching", path=str(self.path) or None, discovery=bool(self.discovery), poll_s=self.poll_s, max_parallel=self.max_parallel, post=self.cfg.post)
         while not self.stop.is_set():
             began = self.clock()
             self.tick()

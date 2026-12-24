@@ -14,13 +14,14 @@ SEVERITIES = ("critical", "important", "suggestion", "needs-review")
 # The `X-RateLimit-Resource` values GitHub documents; anything else is `other`.
 RESOURCES = ("core", "search", "graphql", "code_search", "integration_manifest", "source_import", "code_scanning_upload",
              "actions_runner_registration", "scim", "dependency_snapshots", "code_scanning_autofix", "other")
-REVIEW_STEPS = tuple(s for s in STEPS if s != "deadline")  # a step with a duration; `deadline` is only a failure step
+REVIEW_STEPS = tuple(s for s in STEPS if s not in ("deadline", "search"))  # a step with a duration; `deadline` and `search` are only failure steps
 SLOW = (10, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200)
 CREATE = (1, 2, 5, 10, 20, 30, 60, 120, 300, 600)
 
 # name -> (type, help, {label: allowed values or None for repo}, buckets)
 SPEC = {
     "autoreview_prs": ("gauge", "Listed pull requests by state label", {"state": STATES, "repo": None}, ()),
+    "autoreview_discovered_prs": ("gauge", "Open PRs the search listed (search discovery), by repo", {"repo": None}, ()),
     "autoreview_reviews_total": ("counter", "Reviews by result", {"repo": None, "result": RESULTS}, ()),
     "autoreview_review_failures_total": ("counter", "Failed reviews by step and reason",
                                          {"repo": None, "step": STEPS, "reason": REASONS}, ()),

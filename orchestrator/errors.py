@@ -1,6 +1,6 @@
 """The closed failure vocabulary: steps and reasons. One definition; the design's metric labels are exactly these."""
 
-STEPS = ("clone", "strip", "create", "upload", "run", "collect", "validate", "post", "deadline")
+STEPS = ("clone", "strip", "create", "upload", "run", "collect", "validate", "post", "deadline", "search")
 
 REASONS = (
     "clone_failed", "agent_config_strip_failed", "credential_in_tree", "sandbox_create_failed", "upload_failed",

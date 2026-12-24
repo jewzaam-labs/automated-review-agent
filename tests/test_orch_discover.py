@@ -1,0 +1,452 @@
+"""PR discovery by search with fakes (no network): each rule, union, owner/draft/dismissed/archived filters, pagination, the cache, a failed
+query, stack order, the Watcher's `both` mode and last_poll_success, and the environment."""
+import io
+import json
+import os
+import re
+import urllib.parse
+import unittest
+from unittest import mock
+
+import orch_fakes as F
+import test_orch_watch as W
+from orchestrator import cli
+from orchestrator.discover import Discovery, author_term, parse_logins
+from orchestrator.errors import StepError
+from orchestrator.logs import Log
+from orchestrator.scan import Scanner
+from orchestrator.worklist import Watcher
+
+UF = "https://github.com/%s/%s/pull/%d"
+
+
+class FakeSearchGH:
+    """GitHub.get for /search/issues and /repos/o/r/pulls. The search honours the qualifiers the code sends, so a missing one shows up."""
+
+    def __init__(self):
+        self.prs = []       # dicts: owner, repo, n, draft, archived, labels, requested, author, head, base, head_repo
+        self.calls, self.queries = [], []
+        self.fail_search = self.fail_pulls = self.incomplete = False
+        self.leak_owner = False  # answer even for PRs outside the queried owner (the code must still drop them)
+
+    def add(self, owner, repo, n, **kw):
+        d = dict(owner=owner, repo=repo, n=n, draft=False, archived=False, labels=(), requested=(), author="someone", head=f"b{n}", base="main",
+                 head_repo=f"{owner}/{repo}")
+        d.update(kw)
+        self.prs.append(d)
+
+    def get(self, path, step):
+        self.calls.append(path)
+        if path.startswith("/search/issues"):
+            return self._search(path)
+        m = re.match(r"/repos/([^/]+)/([^/]+)/pulls\?", path)
+        if m:
+            if self.fail_pulls:
+                raise StepError(step, "github_api_error", "GET /repos/pulls answered 500")
+            page = int(re.search(r"&page=(\d+)", path).group(1))
+            rows = [{"number": p["n"], "base": {"ref": p["base"]}, "head": {"ref": p["head"], "repo": {"full_name": p["head_repo"]}}}
+                    for p in self.prs if (p["owner"], p["repo"]) == (m.group(1), m.group(2))]
+            return rows[(page - 1) * 100:page * 100]
+        raise AssertionError(path)
+
+    def _search(self, path):
+        if self.fail_search:
+            raise StepError("search", "github_api_error", "GET /search/issues answered 403: rate limit")
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+        q, page, per = qs["q"][0], int(qs["page"][0]), int(qs["per_page"][0])
+        self.queries.append(q)
+        terms = q.split()
+        user = next((t[5:] for t in terms if t.startswith("user:")), None)
+
+        def ok(p):
+            if "is:pr" not in terms or "is:open" not in terms:
+                return False
+            if "draft:false" in terms and p["draft"]:
+                return False
+            if "archived:false" in terms and p["archived"]:
+                return False
+            if any(t.startswith("-label:") and t[7:] in p["labels"] for t in terms):
+                return False
+            if user and p["owner"].lower() != user.lower() and not self.leak_owner:
+                return False
+            rules = [t for t in terms if t.startswith(("review-requested:", "author:", "label:"))]
+            hit = False
+            for t in rules:
+                k, v = t.split(":", 1)
+                hit = hit or (k == "review-requested" and v in p["requested"]) or (k == "label" and v in p["labels"]) or (
+                    k == "author" and (v == p["author"] or (v.startswith("app/") and p["author"] == v[4:] + "[bot]")))
+            return hit
+
+        rows = [p for p in self.prs if ok(p)]
+        items = [{"html_url": UF % (p["owner"], p["repo"], p["n"]), "pull_request": {}, "number": p["n"]} for p in rows]
+        return {"total_count": len(items), "incomplete_results": self.incomplete, "items": items[(page - 1) * per:page * per]}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.gh = FakeSearchGH()
+        self.now = [0.0]
+        self.buf = io.StringIO()
+
+    def disc(self, owners=("o",), reviewer="", authors=(), interval_s=120.0):
+        return Discovery(self.gh, owners, reviewer, authors, interval_s, clock=lambda: self.now[0], log=Log(Scanner([]), self.buf))
+
+    def urls(self, d):
+        return d.urls()[0]
+
+    def msgs(self, msg):
+        return [json.loads(x) for x in self.buf.getvalue().splitlines() if json.loads(x)["msg"] == msg]
+
+
+class Rules(Base):
+    def test_each_rule_alone(self):
+        self.gh.add("o", "r", 1, requested=("rev",))
+        self.gh.add("o", "r", 2, author="bot")
+        self.gh.add("o", "r", 3, labels=("automated-review",))
+        self.gh.add("o", "r", 4, author="dependabot[bot]")
+        self.gh.add("o", "r", 5)  # matches nothing
+        self.assertEqual(self.urls(self.disc(reviewer="rev")), [UF % ("o", "r", 1), UF % ("o", "r", 3)])
+        self.assertEqual(self.urls(self.disc(authors=("bot",))), [UF % ("o", "r", 2), UF % ("o", "r", 3)])
+        self.assertEqual(self.urls(self.disc(authors=(author_term("dependabot[bot]"),))), [UF % ("o", "r", 3), UF % ("o", "r", 4)])
+        self.assertEqual(self.urls(self.disc()), [UF % ("o", "r", 3)])  # the label rule is always on
+
+    def test_union_dedup_and_order_by_number(self):
+        self.gh.add("o", "r", 2, requested=("rev",), author="bot", labels=("automated-review",))
+        self.gh.add("o", "r", 1, author="bot")
+        self.gh.add("o", "s", 7, requested=("rev",))
+        got = self.urls(self.disc(reviewer="rev", authors=("bot",)))
+        self.assertEqual(got, [UF % ("o", "r", 1), UF % ("o", "r", 2), UF % ("o", "s", 7)])
+
+    def test_one_query_per_rule_per_owner_with_the_filters(self):
+        d = self.disc(owners=("o", "p"), reviewer="rev", authors=("a", "app/dependabot"))
+        d.urls()
+        self.assertEqual(len(self.gh.queries), 2 * 4)
+        for q in self.gh.queries:
+            for t in ("is:pr", "is:open", "draft:false", "archived:false", "-label:review-dismissed"):
+                self.assertIn(t, q.split())
+        self.assertEqual(sorted({t for q in self.gh.queries for t in q.split() if t.startswith("user:")}), ["user:o", "user:p"])
+        self.assertIn("author:app/dependabot", {t for q in self.gh.queries for t in q.split()})
+
+    def test_filters(self):
+        self.gh.add("o", "r", 1, labels=("automated-review", "review-dismissed"))
+        self.gh.add("o", "r", 2, labels=("automated-review",), draft=True)
+        self.gh.add("o", "r", 3, labels=("automated-review",), archived=True)
+        self.gh.add("o", "r", 4, labels=("automated-review",))
+        self.gh.add("evil", "r", 5, labels=("automated-review",))
+        self.assertEqual(self.urls(self.disc()), [UF % ("o", "r", 4)])
+
+    def test_owner_check_after_the_search(self):
+        self.gh.leak_owner = True
+        self.gh.add("evil", "r", 5, labels=("automated-review",))
+        self.gh.add("O", "r", 6, labels=("automated-review",))  # owner case differs from the allowlist entry: allowed
+        self.assertEqual(self.urls(self.disc(owners=("o",))), [UF % ("O", "r", 6)])
+
+    def test_pagination(self):
+        for n in range(1, 251):
+            self.gh.add("o", "r", n, labels=("automated-review",))
+        got = self.urls(self.disc())
+        self.assertEqual(len(got), 250)
+        self.assertEqual(len(self.gh.queries), 3)
+        self.assertTrue(all("per_page=100" in c for c in self.gh.calls if "/search/" in c))
+
+    def test_cap_warning(self):
+        for n in range(1, 1100):
+            self.gh.add("o", "r", n, labels=("automated-review",))
+        got = self.urls(self.disc())
+        self.assertEqual(len(got), 1000)
+        self.assertEqual(len(self.msgs("search hit the 1000 result cap, later PRs are not listed")), 1)
+
+    def test_no_rules_warns_once_and_finds_only_labelled(self):
+        d = self.disc()
+        d.urls()
+        self.now[0] += 500
+        d.urls()
+        self.assertEqual([m["level"] for m in self.msgs("discovery has no review-requested login and no author logins: only PRs labelled "
+                                                         "`automated-review` are found (ORCH_REVIEW_REQUESTED_LOGIN, ORCH_AUTHOR_LOGINS)")], ["warning"])
+        self.assertEqual(d.urls()[0], [])
+
+    def test_bad_names(self):
+        for owners in (("o x",), ("o label:x",), (), ("-",), ("a/b",)):
+            with self.assertRaises(ValueError):
+                self.disc(owners=owners)
+        with self.assertRaises(ValueError):
+            self.disc(reviewer="a b")
+        with self.assertRaises(ValueError):
+            author_term("x y")
+        problems = []
+        self.assertEqual(parse_logins("a, app/dependabot ,dependabot[bot],,b c, App/X", "ORCH_AUTHOR_LOGINS", problems), ["a", "app/dependabot", "app/X"])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("ORCH_AUTHOR_LOGINS", problems[0])
+
+
+class Cache(Base):
+    def test_interval(self):
+        self.gh.add("o", "r", 1, labels=("automated-review",))
+        d = self.disc(interval_s=120)
+        self.assertEqual(d.urls()[2], True)
+        calls = len(self.gh.calls)
+        self.now[0] += 119
+        self.gh.add("o", "r", 2, labels=("automated-review",))
+        urls, err, fresh = d.urls()
+        self.assertEqual((urls, err, fresh, len(self.gh.calls)), ([UF % ("o", "r", 1)], None, False, calls))
+        self.now[0] += 2
+        urls, err, fresh = d.urls()
+        self.assertEqual((len(urls), err, fresh), (2, None, True))
+
+    def test_failed_refresh_keeps_the_previous_list(self):
+        self.gh.add("o", "r", 1, labels=("automated-review",))
+        d = self.disc(interval_s=120)
+        d.urls()
+        self.now[0] += 121
+        self.gh.fail_search = True
+        urls, err, fresh = d.urls()
+        self.assertEqual((urls, fresh), ([UF % ("o", "r", 1)], True))
+        self.assertEqual((err.step, err.reason), ("search", "github_api_error"))
+        n = len(self.gh.calls)
+        self.now[0] += 10  # inside the failure retry window: no new call, the error is not fresh (so not counted again)
+        urls, err2, fresh = d.urls()
+        self.assertEqual((urls, err2 is err, fresh, len(self.gh.calls)), ([UF % ("o", "r", 1)], True, False, n))
+        self.now[0] += 25  # past the 30 s retry, before the 120 s interval
+        self.gh.fail_search = False
+        urls, err, fresh = d.urls()
+        self.assertEqual((err, fresh), (None, True))
+
+    def test_first_failure_has_an_empty_list(self):
+        self.gh.fail_search = True
+        self.assertEqual(self.disc().urls()[0], [])
+
+    def test_one_failing_page_fails_the_refresh_whole(self):
+        for n in range(1, 151):
+            self.gh.add("o", "r", n, labels=("automated-review",))
+        d = self.disc()
+        d.urls()
+        real = self.gh.get
+        self.now[0] += 500
+
+        def flaky(path, step):
+            if "page=2" in path:
+                raise StepError("search", "github_api_error", "boom")
+            return real(path, step)
+        self.gh.get = flaky
+        urls, err, _ = d.urls()
+        self.assertEqual(len(urls), 150)  # the earlier complete list, not page 1 alone
+        self.assertIsNotNone(err)
+
+    def test_incomplete_results_is_a_failure(self):
+        self.gh.add("o", "r", 1, labels=("automated-review",))
+        self.gh.incomplete = True
+        urls, err, _ = self.disc().urls()
+        self.assertEqual((urls, err.reason), ([], "github_api_error"))
+
+
+class Order(Base):
+    def stack(self):
+        for n, head, base in ((5, "a", "main"), (3, "b", "a"), (4, "c", "b"), (9, "z", "main"), (2, "y", "main")):
+            self.gh.add("o", "r", n, labels=("automated-review",), head=head, base=base)
+
+    def test_bottom_first_within_a_stack_then_number(self):
+        self.stack()
+        # 2 and 9 stand alone; 5 <- 3 <- 4 is a stack rooted at 5: the stack stays together, ranked by its root's number
+        self.assertEqual([int(u.rsplit("/", 1)[1]) for u in self.urls(self.disc())], [2, 5, 3, 4, 9])
+
+    def test_fork_branch_and_unlisted_parent_are_no_stack(self):
+        self.gh.add("o", "r", 1, labels=("automated-review",), head="a", head_repo="fork/r")
+        self.gh.add("o", "r", 2, labels=("automated-review",), head="b", base="a")
+        self.gh.add("o", "r", 3, labels=("automated-review",), head="c", base="gone")
+        self.assertEqual([int(u.rsplit("/", 1)[1]) for u in self.urls(self.disc())], [1, 2, 3])
+
+    def test_cycle_does_not_loop(self):
+        self.gh.add("o", "r", 1, labels=("automated-review",), head="a", base="b")
+        self.gh.add("o", "r", 2, labels=("automated-review",), head="b", base="a")
+        self.assertEqual(len(self.urls(self.disc())), 2)
+
+    def test_lookup_failure_falls_back_to_number_order(self):
+        self.stack()
+        self.gh.fail_pulls = True
+        d = self.disc()
+        urls, err, _ = d.urls()
+        self.assertEqual(([int(u.rsplit("/", 1)[1]) for u in urls], err), ([2, 3, 4, 5, 9], None))  # not a failed refresh
+        self.assertEqual(len(self.msgs("stack order unavailable, PR number order")), 1)
+
+    def test_single_candidate_repo_needs_no_lookup(self):
+        self.gh.add("o", "r", 1, labels=("automated-review",))
+        self.gh.add("o", "s", 1, labels=("automated-review",))
+        self.urls(self.disc())
+        self.assertEqual([c for c in self.gh.calls if "/pulls?" in c], [])
+
+    def test_repos_sorted_and_deterministic(self):
+        self.gh.add("o", "b", 1, labels=("automated-review",))
+        self.gh.add("o", "a", 9, labels=("automated-review",))
+        first = self.urls(self.disc())
+        self.assertEqual(first, [UF % ("o", "a", 9), UF % ("o", "b", 1)])
+        self.assertEqual(first, self.urls(self.disc()))
+
+
+class WatcherModes(W.Base):
+    """The Watcher with a Discovery: `search` (no file), `both` (file as explicit includes), failure semantics, metrics."""
+
+    def setUp(self):
+        super().setUp()
+        self.sgh = FakeSearchGH()
+
+    def watch(self, file_urls=None, owners=("o",), **kw):
+        d = Discovery(self.sgh, owners, "", ("bot",), 120, clock=lambda: self.now[0], log=Log(Scanner([]), self.buf))
+        if file_urls is not None:
+            self.file.write_text("\n".join(file_urls), encoding="utf-8")
+        cfg = W.Config("t", self.tmp, "i", "p", "pol", post=True)
+        deps = type("D", (), {"github": self.gh})()
+        return Watcher(cfg, deps, Log(Scanner([]), self.buf), self.file if file_urls is not None else None, owners, 60, 2, 1.0, self.review,
+                       lambda: self.now[0], lambda fn: fn(), discovery=d)
+
+    def poll_ok(self, w):
+        return "\nautoreview_last_poll_success_timestamp_seconds " in w.metrics.render()
+
+    def test_search_mode_needs_no_file(self):
+        for n in (1, 2):
+            self.gh.set(n)
+            self.sgh.add("o", "r", n, author="bot")
+        w = self.watch()
+        w.tick()
+        self.assertEqual(self.calls, [1, 2])
+        self.assertTrue(self.poll_ok(w))
+        out = w.metrics.render()
+        self.assertIn('autoreview_discovered_prs{repo="o/r"} 2', out)
+        self.assertEqual([m for m in self.msgs("worklist unreadable")], [])
+
+    def test_both_is_the_union_without_duplicates(self):
+        for n in (1, 2, 3):
+            self.gh.set(n)
+        self.sgh.add("o", "r", 2, author="bot")
+        self.sgh.add("o", "r", 3, author="bot")
+        w = self.watch([W.U % 1, W.U % 3])  # 3 is in both
+        w.tick()
+        self.assertEqual(self.calls, [2, 3, 1])  # discovered (in order) first, then file-only
+        self.assertIn('autoreview_discovered_prs{repo="o/r"} 2', w.metrics.render())
+
+    def test_dismissed_in_the_file_is_still_skipped(self):
+        self.gh.set(1, labels=("review-dismissed",))
+        w = self.watch([W.U % 1])
+        w.tick()
+        self.assertEqual((self.calls, self.reasons()), ([], ["dismissed"]))
+
+    def test_failed_search_keeps_previous_list_and_does_not_advance_the_poll(self):
+        self.gh.set(1)
+        self.sgh.add("o", "r", 1, author="bot")
+        w = self.watch()
+        w.tick()
+        first = w.metrics.render()
+        self.assertTrue(self.poll_ok(w))
+        self.gh.set(1, sha="s2")  # a new head: due again, so the kept list is used
+        self.now[0] += 500
+        self.sgh.fail_search = True
+        w2 = w
+        w2.metrics.series["autoreview_last_poll_success_timestamp_seconds"].clear()
+        w2.tick()
+        self.assertEqual(self.calls, [1, 1])
+        self.assertFalse(self.poll_ok(w2))
+        self.assertIn('autoreview_pr_read_failures_total{step="search",reason="github_api_error"} 1', w2.metrics.render())
+        self.assertEqual(len(self.msgs("search failed, previous list kept")), 1)
+        self.now[0] += 5  # inside the retry window: not counted again, poll still not advanced
+        w2.tick()
+        self.assertIn('autoreview_pr_read_failures_total{step="search",reason="github_api_error"} 1', w2.metrics.render())
+        self.assertFalse(self.poll_ok(w2))
+        self.now[0] += 60
+        self.sgh.fail_search = False
+        w2.tick()
+        self.assertTrue(self.poll_ok(w2))
+        self.assertIn("autoreview_prs", first)
+
+    def test_unreadable_file_in_both_mode_still_blocks_the_poll(self):
+        self.gh.set(1)
+        self.sgh.add("o", "r", 1, author="bot")
+        w = self.watch([W.U % 1])
+        self.file.unlink()
+        w.tick()
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.poll_ok(w))
+        self.assertEqual(len(self.msgs("worklist unreadable")), 1)
+
+    def test_stack_lookup_fallback_is_counted_once_per_refresh(self):
+        self.sgh.add("o", "r", 1, author="bot")
+        self.sgh.add("o", "r", 2, author="bot")
+        self.sgh.fail_pulls = True
+        w = self.watch()
+        w.tick()
+        line = 'autoreview_pr_read_failures_total{step="search",reason="github_api_error"} 1'
+        self.assertIn(line, w.metrics.render())
+        w.tick()  # cached tick: not counted again
+        self.assertIn(line, w.metrics.render())
+        self.assertTrue(self.poll_ok(w))  # a degraded order is not a failed poll
+
+    def test_discovered_gauge_zeroed_when_a_repo_drops_out(self):
+        self.gh.set(1)
+        self.sgh.add("o", "r", 1, author="bot")
+        w = self.watch()
+        w.tick()
+        self.sgh.prs.clear()
+        self.now[0] += 500
+        w.tick()
+        self.assertIn('autoreview_discovered_prs{repo="o/r"} 0', w.metrics.render())
+
+
+class Env(unittest.TestCase):
+    BASE = {"GITHUB_TOKEN": F.TOKEN, "OPENSHELL_IMAGE": "i", "OPENSHELL_PROVIDER": "p", "OPENSHELL_POLICY": "q"}
+
+    def run_cli(self, env, argv=()):
+        buf = io.StringIO()
+        seen = {}
+
+        def fake_watch(cfg, deps, log, path, owners, poll_s, max_parallel, grace_s, health_port, discovery=None):
+            seen.update(path=path, discovery=discovery, owners=owners)
+            return 0
+        deps = F.build(__import__("tempfile").mkdtemp())[1]
+        with mock.patch.dict(os.environ, {**self.BASE, **env}, clear=True), mock.patch.object(cli, "_watch", fake_watch):
+            rc = cli.main(list(argv), deps=deps, stream=buf)
+        return rc, buf.getvalue(), seen
+
+    def test_file_mode_is_unchanged(self):
+        rc, _, seen = self.run_cli({"ORCH_WATCH_FILE": "/c/prs.txt"})
+        self.assertEqual((rc, seen["path"], seen["discovery"]), (0, "/c/prs.txt", None))
+        rc, _, seen = self.run_cli({"ORCH_DISCOVERY": "file", "ORCH_WATCH_FILE": "/c/prs.txt", "ORCH_AUTHOR_LOGINS": "x"})
+        self.assertEqual((rc, seen["discovery"]), (0, None))
+        rc, out, _ = self.run_cli({})
+        self.assertEqual(rc, 2)  # neither --pr nor a file
+
+    def test_search_mode_needs_no_file_and_ignores_the_baked_in_one(self):
+        rc, _, seen = self.run_cli({"ORCH_DISCOVERY": "search", "ORCH_REVIEW_REQUESTED_LOGIN": "jewzaam", "ORCH_AUTHOR_LOGINS": "thelenorith,dependabot[bot]"})
+        self.assertEqual((rc, seen["path"]), (0, ""))
+        d = seen["discovery"]
+        self.assertEqual((d.reviewer, d.authors, d.interval_s), ("jewzaam", ("thelenorith", "app/dependabot"), 120.0))
+        rc, _, seen = self.run_cli({"ORCH_DISCOVERY": "search", "ORCH_WATCH_FILE": "/c/prs.txt"}, ["--watch", "/c/prs.txt"])
+        self.assertEqual((rc, seen["path"], seen["discovery"] is not None), (0, "", True))
+
+    def test_both_keeps_the_file(self):
+        rc, _, seen = self.run_cli({"ORCH_DISCOVERY": "both", "ORCH_WATCH_FILE": "/c/prs.txt", "ORCH_SEARCH_INTERVAL_S": "300"})
+        self.assertEqual((rc, seen["path"], seen["discovery"].interval_s), (0, "/c/prs.txt", 300.0))
+
+    def test_bad_values_exit_2_naming_the_variable(self):
+        for env, name in (({"ORCH_DISCOVERY": "magic"}, "ORCH_DISCOVERY"),
+                          ({"ORCH_DISCOVERY": "search", "ORCH_ALLOWED_OWNERS": "ok,bad owner"}, "ORCH_ALLOWED_OWNERS"),
+                          ({"ORCH_DISCOVERY": "search", "ORCH_ALLOWED_OWNERS": "o label:x"}, "ORCH_ALLOWED_OWNERS"),
+                          ({"ORCH_DISCOVERY": "search", "ORCH_AUTHOR_LOGINS": "a,b c"}, "ORCH_AUTHOR_LOGINS"),
+                          ({"ORCH_DISCOVERY": "search", "ORCH_REVIEW_REQUESTED_LOGIN": "x:y"}, "ORCH_REVIEW_REQUESTED_LOGIN"),
+                          ({"ORCH_DISCOVERY": "search", "ORCH_SEARCH_INTERVAL_S": "2"}, "ORCH_SEARCH_INTERVAL_S"),
+                          ({"ORCH_DISCOVERY": "search", "ORCH_SEARCH_INTERVAL_S": "soon"}, "ORCH_SEARCH_INTERVAL_S")):
+            rc, out, seen = self.run_cli(env)
+            self.assertEqual(rc, 2, env)
+            self.assertIn(name, out)
+            self.assertEqual(seen, {})
+
+    def test_empty_rules_start_and_warn_once(self):
+        rc, out, seen = self.run_cli({"ORCH_DISCOVERY": "search"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.count("discovery has no review-requested login"), 1)
+
+    def test_one_shot_pr_stays_one_shot_in_search_mode(self):
+        rc, out, seen = self.run_cli({"ORCH_DISCOVERY": "search"}, ["--pr", "https://example.com/x"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--pr or --watch", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -21,6 +21,7 @@ P = "automated-review/"
 # The design's Observability table, verbatim: name -> (type, label names).
 DESIGN = {
     "autoreview_prs": ("gauge", ("state", "repo")),
+    "autoreview_discovered_prs": ("gauge", ("repo",)),
     "autoreview_reviews_total": ("counter", ("repo", "result")),
     "autoreview_review_failures_total": ("counter", ("repo", "step", "reason")),
     "autoreview_review_duration_seconds": ("histogram", ("repo", "step")),
