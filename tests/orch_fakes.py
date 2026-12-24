@@ -93,7 +93,7 @@ class FakeRunner:
             return Result(0)
         if "kill -0" in text:
             return Result(0, (self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]) + "\n")
-        if "tail -n 15" in text:
+        if "/sandbox/run/recipe.log" in text and "tail -n" in text:
             return Result(0, self.log_text)
         if "out-stats.json" in text:
             return Result(0, self.stats or json.dumps({"files": len(self.files), "bytes": sum(len(v) for v in self.files.values())}))

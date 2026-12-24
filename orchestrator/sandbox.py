@@ -30,7 +30,8 @@ STATUS_SH = (
     "p=$(cat pid 2>/dev/null); if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then echo running; else echo dead; fi"
 )
 # recipe.log says which step failed; the review step writes its own reason to /sandbox/files/*.err (login failure, plugin error), so its last lines come too
-TAIL_SH = ("tail -n 15 /sandbox/run/recipe.log 2>/dev/null; for f in /sandbox/files/*.err; do [ -s \"$f\" ] && { echo \"== $(basename \"$f\")\"; tail -n 12 \"$f\"; }; done 2>/dev/null; true")
+TAIL_SH = ("tail -n 6 /sandbox/run/recipe.log 2>/dev/null; for f in /sandbox/files/*.err; do [ -s \"$f\" ] && { echo \"== $(basename \"$f\")\"; tail -n 8 \"$f\"; }; done 2>/dev/null; true")
+TAIL_LINES = 30  # budget of the failure tail: recipe.log (6) + two .err files (8 + a header line each) fit
 MAX_STATUS_FAILURES = 10
 HEARTBEAT_S = 300
 
@@ -111,7 +112,7 @@ class Sandbox:
 
     def log_tail(self) -> list:
         try:  # its own short bound, not the deadline's: it runs exactly when the deadline has expired
-            return tail_lines(self._exec("run", "other", TAIL_SH, (), (), 30, "log tail", capped=False), self.scanner)
+            return tail_lines(self._exec("run", "other", TAIL_SH, (), (), 30, "log tail", capped=False), self.scanner, n=TAIL_LINES)
         except StepError as e:
             self.log.warning("recipe log tail unavailable", reason=e.reason, detail=e.detail)
             return []
