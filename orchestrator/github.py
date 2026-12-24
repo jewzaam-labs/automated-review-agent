@@ -13,6 +13,7 @@ DONE_STATES = ("COMMENTED", "CHANGES_REQUESTED", "APPROVED", "PENDING")
 ERROR_BODY_CAP = 2000
 STATE_PREFIX = "automated-review/"  # the hub's REVIEW_LABEL_PREFIX
 STATES = ("pending", "reviewing", "ready", "findings", "error")  # the hub's ReviewLabel
+REPO_PATH = re.compile(r"^/repos/([^/?]+)/([^/?]+)")
 MARKER = "jewzaam-reviews"  # in the body of every review the plugin posts
 
 
@@ -89,13 +90,23 @@ def _message(body) -> str:
 
 
 class GitHub:
-    def __init__(self, token: str, http=urllib_http, api="https://api.github.com"):
-        self._headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
-                         "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "automated-review-orchestrator"}
+    def __init__(self, token: str, http=urllib_http, api="https://api.github.com", tokens=None):
+        """tokens: an appauth provider (token(owner, repo, step), login()); without it `token` is the static PAT. Either way the Authorization
+        header is built per call, so a token minted after an hour is the one used."""
+        self._base = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "automated-review-orchestrator"}
+        self._pat, self._tokens = token, tokens
         self._http, self._api = http, api
         self._me = ""
         self.beat = lambda: None  # the watcher sets this: called after every GET (liveness)
         self.on_headers = lambda headers, read: None  # the watcher sets this: response headers of every call (metrics); read = a GET
+
+    def _headers_for(self, path: str, step: str) -> dict:
+        if self._tokens is None:
+            return {**self._base, "Authorization": f"Bearer {self._pat}"}
+        m = REPO_PATH.match(path)
+        if not m:
+            raise StepError(step, "github_api_error", "no repository in the request path: cannot pick an installation token")
+        return {**self._base, "Authorization": f"Bearer {self._tokens.token(m.group(1), m.group(2), step)}"}
 
     def _seen(self, body, read: bool) -> None:
         try:
@@ -106,7 +117,7 @@ class GitHub:
     def get(self, path: str, step: str):
         try:
             try:
-                status, body = self._http(self._api + path, self._headers)
+                status, body = self._http(self._api + path, self._headers_for(path, step))
                 self._seen(body, True)
             finally:
                 self.beat()
@@ -122,12 +133,12 @@ class GitHub:
         """(status, body) of a write; a network error is status 0. Never raises: label calls must not change a review's outcome."""
         try:
             try:
-                status, body = self._http(self._api + path, self._headers, method, data)
+                status, body = self._http(self._api + path, self._headers_for(path, "post"), method, data)
                 self._seen(body, False)
                 return status, body
             finally:
                 self.beat()
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, StepError) as e:  # a token that cannot be minted is a failed label write, like any other
             return 0, type(e).__name__.encode()
 
     def set_state(self, owner: str, repo: str, number: int, state: str, current=()):
@@ -173,7 +184,8 @@ class GitHub:
 
     def me(self, step: str = "post") -> str:
         if not self._me:  # the token's own account does not change while the process runs
-            self._me = str(self.get("/user", step).get("login") or "")
+            login = self._tokens.login(step) if self._tokens is not None else None  # an App: <slug>[bot]; installation tokens cannot call /user
+            self._me = login or str(self.get("/user", step).get("login") or "")
         return self._me
 
     def review_at_head(self, owner, repo, number, sha, step: str = "post", login: str = ""):

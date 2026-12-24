@@ -42,9 +42,10 @@ RUN git init -q /opt/jewzaam-reviews && cd /opt/jewzaam-reviews \
 FROM docker.io/library/python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 # git: the orchestrator clones the PR head. ca-certificates: https to GitHub. openssh-client: `openshell sandbox upload` runs `ssh` (Command::new("ssh") in the
 # CLI, v0.1.13); without it the upload fails with "upload SSH transport failed: No such file or directory". `tar` is in the base image (the fetch stage runs
-# `tar -xzf` on the same digest). Python deps of the plugin: the sandbox's hash-pinned, wheels-only list.
+# `tar -xzf` on the same digest). openssl: the CLI signs the GitHub App JWT (RS256; Python's stdlib cannot sign RSA), see docs/design-k3s-orchestrator.md "GitHub token".
+# Python deps of the plugin: the sandbox's hash-pinned, wheels-only list.
 COPY sandbox/requirements.txt /tmp/requirements.txt
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git openssh-client \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git openssh-client openssl \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir --require-hashes --only-binary=:all: -r /tmp/requirements.txt \
     && rm -f /tmp/requirements.txt
@@ -58,7 +59,7 @@ COPY spike/policy.yaml /opt/orchestrator/policy.yaml
 COPY spike/provider-profile.yaml /opt/orchestrator/provider-profile.yaml
 COPY orchestrator/register-gateway.sh orchestrator/entrypoint.sh orchestrator/bootstrap-provider.sh /opt/orchestrator/
 RUN chmod 0755 /opt/orchestrator/*.sh \
-    && openshell --version && gh --version && git --version && ssh -V \
+    && openshell --version && gh --version && git --version && ssh -V && openssl version \
     && python -c 'import jsonschema, referencing' \
     && test -f /opt/jewzaam-reviews/skills/review/scripts/post-review.py \
     && cd /opt/orchestrator && python -c 'import orchestrator.cli, orchestrator.threads as t; t.load_module()'

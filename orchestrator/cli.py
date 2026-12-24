@@ -4,6 +4,7 @@ import signal
 import sys
 from pathlib import Path
 
+from .appauth import AppTokens
 from .github import GitHub, parse_pr_url
 from .logs import Log
 from .metrics import parse_config_expiry
@@ -77,7 +78,17 @@ def main(argv=None, deps=None, stream=None) -> int:
             expires_at = parse_config_expiry(_env("ORCH_GITHUB_TOKEN_EXPIRES_AT"))
         except (ValueError, OverflowError, OSError):
             problems.append("ORCH_GITHUB_TOKEN_EXPIRES_AT (not an ISO date or RFC3339 timestamp)")
-    problems += [n for n, v in (("GITHUB_TOKEN", token), ("--image/OPENSHELL_IMAGE", a.image), ("--provider/OPENSHELL_PROVIDER", a.provider),
+    # Selection rule: GITHUB_APP_ID set = GitHub App (installation tokens; GITHUB_TOKEN is then ignored); else the static PAT in GITHUB_TOKEN.
+    app_id, key_file = _env("GITHUB_APP_ID").strip(), _env("GITHUB_APP_PRIVATE_KEY_FILE").strip()
+    tokens = None
+    if app_id or key_file or _env("GITHUB_APP_INSTALLATION_ID").strip():
+        if not (app_id and key_file):
+            problems.append("GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY_FILE (both are needed for a GitHub App)")
+        elif not Path(key_file).is_file():
+            problems.append("GITHUB_APP_PRIVATE_KEY_FILE (not a file)")
+        else:
+            tokens = AppTokens(app_id, key_file, _env("GITHUB_APP_INSTALLATION_ID").strip(), scanner=scanner)
+    problems += [n for n, v in (("GITHUB_TOKEN (or the GITHUB_APP_* settings)", token or tokens), ("--image/OPENSHELL_IMAGE", a.image), ("--provider/OPENSHELL_PROVIDER", a.provider),
                                 ("--policy/OPENSHELL_POLICY", a.policy)) if not v]
     if a.watch and a.pr:
         problems.append("--pr and --watch together")
@@ -95,13 +106,14 @@ def main(argv=None, deps=None, stream=None) -> int:
     post = (a.post or _flag("ORCH_POST", True)) if a.watch else a.post
     cfg = Config(token, Path(a.work_dir), a.image, a.provider, a.policy, a.gateway, deadline_s, max_out,
                  recipe_poll_s, a.keep_sandbox, post, _env("REVIEWS_PLUGIN_DIR", "/opt/jewzaam-reviews"), _env("ORCH_REVIEWER_LOGIN"))
+    cfg.tokens = tokens
     cfg.cleanup = bool(a.watch)
     cfg.token_expires_at = expires_at
     if a.watch:  # the Deployment owns the `rw-` names: its reaper never touches a one-shot or by-hand (`ra-`) sandbox
         cfg.sandbox_prefix = WATCH_PREFIX
     if deps is None:
         runner = Runner()
-        deps = Deps(runner, GitHub(token), Poster(runner, scanner, cfg.plugin_dir), scanner)
+        deps = Deps(runner, GitHub(token, tokens=tokens), Poster(runner, scanner, cfg.plugin_dir, on_behalf_of=(tokens.login if tokens else None)), scanner)
     if a.watch:
         return _watch(cfg, deps, log, a.watch, owners, poll_s, max_parallel, grace_s, health_port)
     out = run_review(cfg, deps, a.pr, log)

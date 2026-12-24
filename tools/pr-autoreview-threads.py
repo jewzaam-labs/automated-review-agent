@@ -41,7 +41,13 @@ def pr_parts(url):
     return m.group(1), m.group(2), int(m.group(3))
 
 
+def _bare(login):
+    login = login or ""
+    return login[:-5] if login.endswith("[bot]") else login
+
+
 def fetch(url, me):
+    me = _bare(me)  # a GitHub App's REST login is `<slug>[bot]`; whether GraphQL author.login carries the suffix is unverified: compare without it
     o, n, p = pr_parts(url)
     out, cur = [], None
     while True:
@@ -51,9 +57,9 @@ def fetch(url, me):
         t = gh_json(args)["data"]["repository"]["pullRequest"]["reviewThreads"]
         for th in t["nodes"]:
             cs = th["comments"]["nodes"]
-            if th["isResolved"] or not cs or (cs[0]["author"] or {}).get("login") != me or not HDR.match(cs[0]["body"]):
+            if th["isResolved"] or not cs or _bare((cs[0]["author"] or {}).get("login")) != me or not HDR.match(cs[0]["body"]):
                 continue
-            rep = [{"by": (c["author"] or {}).get("login"), "body": c["body"]} for c in cs[1:]]
+            rep = [{"by": _bare((c["author"] or {}).get("login")), "body": c["body"]} for c in cs[1:]]
             out.append({"thread_id": th["id"], "comment_id": cs[0]["databaseId"], "finding": cs[0]["body"], "replies": rep,
                         "rebutted": any(r["by"] == me for r in rep), "author_replied": any(r["by"] != me for r in rep)})
         if not t["pageInfo"]["hasNextPage"]:

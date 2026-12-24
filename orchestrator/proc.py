@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DRAIN_S = 5.0  # how long to wait for the pipes after the tree was killed
-SECRET_ENV = ("GITHUB_TOKEN", "GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
+SECRET_ENV = ("GITHUB_TOKEN", "GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "GITHUB_APP_PRIVATE_KEY_FILE")  # the key file: its path is withheld from children
 
 
 @dataclass

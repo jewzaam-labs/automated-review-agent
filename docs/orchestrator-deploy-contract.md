@@ -32,7 +32,10 @@ Orchestrator Deployment:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `GITHUB_TOKEN` | required (Secret) | Fine-grained PAT of the bot account: Contents read, Pull requests read and write (also what edits labels on pull requests; Issues: write works too). Never in argv or a ConfigMap. |
+| `GITHUB_APP_ID` | unset | The GitHub App's application ID or client ID (the JWT `iss`). Setting it selects **App mode**: `GITHUB_TOKEN` is then ignored. See "GitHub App" below. |
+| `GITHUB_APP_PRIVATE_KEY_FILE` | unset (required with `GITHUB_APP_ID`) | Path of the mounted Secret holding the App's signing key (PEM). Readable by uid 10001. |
+| `GITHUB_APP_INSTALLATION_ID` | unset (found per owner) | Installation id, used for every owner. Leave unset when the App is installed on several owners (found with `GET /repos/{owner}/{repo}/installation`, cached per owner). |
+| `GITHUB_TOKEN` | required unless App mode (Secret) | Fine-grained PAT of the bot account: Contents read, Pull requests read and write (also what edits labels on pull requests; Issues: write works too). Never in argv or a ConfigMap. Used only when `GITHUB_APP_ID` is unset (migration path). |
 | `OPENSHELL_IMAGE` | required | The sandbox image by digest (`ghcr.io/<owner>/automated-review-agent-sandbox@sha256:...`). |
 | `OPENSHELL_PROVIDER` | required | Name of the provider the bootstrap Job created. |
 | `OPENSHELL_POLICY` | `/opt/orchestrator/policy.yaml` | Sandbox egress policy file (Anthropic API only). |
@@ -44,7 +47,7 @@ Orchestrator Deployment:
 | `ORCH_MAX_PARALLEL` | `2` | Reviews running at once. |
 | `ORCH_POST` | `1` | `0` (or `false`, `no`, `off`): dry run, nothing is posted; reviews are still run and kept under `/work`. |
 | `ORCH_ALLOWED_OWNERS` | `jewzaam,jewzaam-labs,thelenorith` | Comma list; a listed PR of any other owner is logged and skipped. |
-| `ORCH_REVIEWER_LOGIN` | the token's own user (`GET /user`) | Account whose automated reviews mark a head as done and whose threads count as "ours". It must be the account the token posts as, or the post is never seen as visible. |
+| `ORCH_REVIEWER_LOGIN` | the token's own user (`GET /user`); App mode: `<app-slug>[bot]` from `GET /app` | Account whose automated reviews mark a head as done and whose threads count as "ours". It must be the account the token posts as, or the post is never seen as visible. |
 | `ORCH_HEALTH_PORT` | `8080` | `/healthz` and `/metrics` port; `0` turns both off. |
 | `ORCH_DEADLINE_S` | `7200` | Overall limit for one review. |
 | `ORCH_POLL_INTERVAL_S` | `30` | Seconds between status checks of a running recipe (not the worklist poll). |
@@ -70,6 +73,20 @@ https://github.com/jewzaam-labs/automated-review-agent/pull/16   # trailing comm
 ```
 
 Blank lines and comments (`#` at the start or after whitespace) are ignored. A line that is not `https://github.com/<owner>/<repo>/pull/<n>` or whose owner is not allowed is logged (`skipped`) and ignored. Each tick, for each listed PR the orchestrator skips it when it is closed, a draft, labelled `review-dismissed`, already has this account's automated review (marker `jewzaam-reviews` in the body) at the head commit, failed at this head earlier in this process, or labelled `automated-review/error`. Otherwise it reviews it and posts (unless `ORCH_POST=0`), including rebuttals under the rules of the laptop flow.
+
+## GitHub App
+
+Create it under the owner account (Settings > Developer settings > GitHub Apps > New GitHub App): no webhook (untick Active), no callback URL, "Only on this account". Repository permissions: **Contents: read**, **Pull requests: read and write**, **Issues: write**, **Commit statuses: write**, Metadata: read (automatic). Then install it on the account (all repositories or selected ones: there is no 50-repository cap as with a fine-grained PAT; one installation per owner, so every owner in `ORCH_ALLOWED_OWNERS` needs the App installed by that owner), and on the App page choose "Generate a private key" (a PEM download).
+
+| Value | Where it goes |
+|---|---|
+| App ID (or client ID) | `GITHUB_APP_ID`, plain env |
+| Installation id (the number in `.../settings/installations/<id>`; optional) | `GITHUB_APP_INSTALLATION_ID` |
+| The downloaded PEM | SealedSecret, mounted read-only as a file (`defaultMode: 0400`, readable by uid 10001 through `fsGroup`); `GITHUB_APP_PRIVATE_KEY_FILE` is its path. Never an env value, never in a ConfigMap. |
+
+Rotation: generate a second key on the App page, update the SealedSecret, wait for the mount to refresh (the file is read at every signing, no restart), delete the old key. A leaked key: delete it on the App page first.
+
+What the hub sees: reviews, review comments, thread replies, `automated-review/*` labels and statuses are authored by `<app-slug>[bot]`, not by a user. `ORCH_REVIEWER_LOGIN` is not needed in App mode. Threads the previous PAT account opened are not the bot's: they are not rebutted and do not count as "ours". Thread authors are compared without a `[bot]` suffix (GraphQL's `author.login` form for Apps is unverified). The plugin's `post-review.py` must not call `gh api user` (an installation token is refused): the orchestrator passes `--on-behalf-of <slug>[bot]`; the plugin commit pinned in `orchestrator/Containerfile` (`REVIEWS_SHA`) and in `sandbox/Containerfile` must contain the change (branch `claude/post-review-no-user-call` in the plugin fork) before App mode posts; dry runs need no plugin change. The review header then reads "Automated review on behalf of @<slug>[bot], posted without human review".
 
 ## State labels and the token
 

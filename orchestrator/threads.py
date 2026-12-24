@@ -38,8 +38,13 @@ def load_module(script=None, gh=None, say=None):
 class Threads:
     def __init__(self, runner, scanner, token: str, deadline, script=None):
         self.runner, self.scanner, self.deadline, self.script = runner, scanner, deadline, script
-        self.env = clean_env({"GITHUB_TOKEN": token, "GH_TOKEN": token, "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1"})
+        self._token = token if callable(token) else (lambda: token)  # asked at every gh call: an installation token lasts an hour, a review longer
         self.said = []
+
+    @property
+    def env(self):
+        t = self._token()
+        return clean_env({"GITHUB_TOKEN": t, "GH_TOKEN": t, "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1"})
 
     def _gh(self, args):
         r = self.runner.run(["gh", *args], timeout=self.deadline.cap(120), env=self.env)
