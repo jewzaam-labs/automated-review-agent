@@ -1,0 +1,180 @@
+"""PR discovery by GitHub search (ORCH_DISCOVERY=search|both): the candidate list the Watcher iterates each tick.
+
+Rules, as in tools/pr-autoreview.ps1 and the design's "Detect": open, not draft, not archived, in an allowed owner, not labelled
+`review-dismissed`, and ANY of: review requested from ORCH_REVIEW_REQUESTED_LOGIN, authored by one of ORCH_AUTHOR_LOGINS, or labelled
+`automated-review`. One search query per rule per owner (`GET /search/issues`, 100 per page), unioned and deduplicated. The per-PR decision
+(already reviewed, failed, error label, ...) stays in worklist.Watcher; this module only produces URLs, bottom-of-stack first.
+
+Search is rate limited (30 requests per minute, resource `search`), so results are cached for `interval_s` between ticks; a failed refresh keeps
+the previous list and reports the error (the Watcher then does not advance last_poll_success). Stdlib only."""
+import re
+import time
+import urllib.parse
+
+from .errors import StepError
+from .github import PR_URL, parse_pr_url
+
+OPT_IN_LABEL = "automated-review"
+DISMISS_LABEL = "review-dismissed"
+PER_PAGE, MAX_PAGES = 100, 10  # the search API returns at most 1000 results per query
+FAIL_RETRY_S = 30.0  # after a failed refresh, the next try is this soon at the earliest (or interval_s when that is smaller)
+PULL_PAGES = 5  # open-PR pages read per repo for stack order
+LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")  # a GitHub user, org or app name; nothing that could add a query qualifier
+
+
+def owner_ok(name: str) -> bool:
+    return bool(LOGIN.match(name))
+
+
+def author_term(login: str) -> str:
+    """The `author:` value for a login. Apps are `app/<name>` in search (documented); their PRs show as `<name>[bot]` in results, so that
+    form is accepted too. ValueError for anything that is not a plain login."""
+    s = login.strip()
+    if s.lower().startswith("app/"):
+        name = s[4:]
+    elif s.lower().endswith("[bot]"):
+        name = s[:-5]
+    else:
+        if not owner_ok(s):
+            raise ValueError(login)
+        return s
+    if not owner_ok(name):
+        raise ValueError(login)
+    return "app/" + name
+
+
+def parse_logins(text: str, what: str, problems: list):
+    """A comma list of logins -> normalised author terms; bad entries are added to `problems` (named by `what`), never raised."""
+    out = []
+    for raw in (text or "").split(","):
+        if not raw.strip():
+            continue
+        try:
+            out.append(author_term(raw))
+        except ValueError:
+            problems.append(f"{what} (not a GitHub login: {raw.strip()[:40]!r})")
+    return list(dict.fromkeys(out))
+
+
+class Discovery:
+    def __init__(self, github, owners, reviewer="", authors=(), interval_s=120.0, clock=time.monotonic, log=None):
+        self.gh, self.clock, self.log = github, clock, log
+        self.owners = tuple(dict.fromkeys(o.strip() for o in owners if o.strip()))
+        bad = [o for o in self.owners if not owner_ok(o)]
+        if bad or not self.owners:
+            raise ValueError(f"owners: {bad or 'none'}")
+        self.reviewer = reviewer.strip()
+        if self.reviewer and not owner_ok(self.reviewer):
+            raise ValueError(f"reviewer: {self.reviewer}")
+        self.authors = tuple(author_term(a) for a in authors)
+        self.interval_s = float(interval_s)
+        self.rules = (([("review_requested", f"review-requested:{self.reviewer}")] if self.reviewer else [])
+                      + [("author", f"author:{a}") for a in self.authors] + [("label", f"label:{OPT_IN_LABEL}")])
+        if not self.reviewer and not self.authors and log:
+            log.warning("discovery has no review-requested login and no author logins: only PRs labelled "
+                        f"`{OPT_IN_LABEL}` are found (ORCH_REVIEW_REQUESTED_LOGIN, ORCH_AUTHOR_LOGINS)")
+        self._urls, self._err, self._next = [], None, None
+        self.fallbacks = []  # (repo, StepError) of the last refresh whose stack lookup failed: the order degraded to PR numbers
+
+    def urls(self):
+        """(urls, error, fresh): the ordered candidate URLs; error = the StepError of the last refresh or None; fresh = this call did the
+        queries (an error is counted once, not on every cached tick). After an error the previous list is returned."""
+        now = self.clock()
+        if self._next is not None and now < self._next:
+            return list(self._urls), self._err, False
+        try:
+            self.fallbacks = []
+            self._urls, self._err = self._fetch(), None
+            self._next = now + self.interval_s
+        except StepError as e:
+            self._err = e
+            self._next = now + min(self.interval_s, FAIL_RETRY_S)
+        return list(self._urls), self._err, True
+
+    def _search(self, q: str):
+        items = []
+        for page in range(1, MAX_PAGES + 1):
+            d = self.gh.get(f"/search/issues?q={urllib.parse.quote(q, safe=':')}&per_page={PER_PAGE}&page={page}", "search")
+            rows = d.get("items") if isinstance(d, dict) else None
+            if not isinstance(rows, list):
+                raise StepError("search", "github_api_error", "unexpected search JSON shape")
+            if d.get("incomplete_results"):  # the query timed out on GitHub's side: the list may be missing PRs
+                raise StepError("search", "github_api_error", "search answered incomplete_results")
+            items += rows
+            if len(rows) < PER_PAGE:
+                return items
+        if self.log:
+            self.log.warning("search hit the 1000 result cap, later PRs are not listed", query=q[:120])
+        return items
+
+    def _fetch(self):
+        allowed = {o.lower() for o in self.owners}
+        found, counts = {}, {}
+        for owner in self.owners:
+            for name, rule in self.rules:
+                q = f"is:pr is:open draft:false archived:false -label:{DISMISS_LABEL} user:{owner} {rule}"
+                for it in self._search(q):
+                    url = str((it or {}).get("html_url") or "").strip() if isinstance(it, dict) and it.get("pull_request") is not None else ""
+                    if not PR_URL.match(url) or parse_pr_url(url)[0].lower() not in allowed:  # the allowlist bounds what reaches an agent
+                        continue
+                    if found.setdefault(url.lower(), url) is url:
+                        counts[name] = counts.get(name, 0) + 1
+        urls = self._order(list(found.values()))
+        if self.log:
+            self.log.info("discovered", count=len(urls), **{f"by_{k}": v for k, v in sorted(counts.items())})
+        return urls
+
+    def _order(self, urls):
+        """Per repo, a stack stays together, bottom first (a PR whose base branch is another candidate's head branch goes after it); everything
+        else by PR number. A repo with one candidate needs no lookup; a failed lookup of a repo falls back to PR number order for it."""
+        by_repo = {}
+        for u in urls:
+            o, r, n = parse_pr_url(u)
+            by_repo.setdefault(f"{o}/{r}".lower(), []).append((n, u))
+        out = []
+        for repo in sorted(by_repo):
+            prs = sorted(by_repo[repo])
+            rank = {n: (n, 0) for n, _ in prs}
+            if len(prs) > 1:
+                try:
+                    rank = self._stack_rank(prs[0][1], {n for n, _ in prs})
+                except StepError as e:
+                    self.fallbacks.append((repo, e))
+                    if self.log:
+                        self.log.warning("stack order unavailable, PR number order", step=e.step, repo=repo, reason=e.reason, detail=e.detail)
+            out += [u for _, u in sorted(prs, key=lambda p: (rank[p[0]], p[0]))]
+        return out
+
+    def _stack_rank(self, sample_url, nums):
+        """{number: (root number of its chain, depth)} from the repo's open PRs: base branch == another candidate's head branch (same repo)."""
+        owner, repo, _ = parse_pr_url(sample_url)
+        head, base = {}, {}
+        for page in range(1, PULL_PAGES + 1):
+            rows = self.gh.get(f"/repos/{owner}/{repo}/pulls?state=open&per_page={PER_PAGE}&page={page}", "search")
+            if not isinstance(rows, list):
+                raise StepError("search", "github_api_error", "unexpected pull request list shape")
+            for p in rows:
+                try:
+                    n = int(p["number"])
+                    if n in nums:
+                        base[n] = str(p["base"]["ref"])
+                        if str(((p["head"].get("repo") or {}).get("full_name")) or "").lower() == f"{owner}/{repo}".lower():
+                            head.setdefault(str(p["head"]["ref"]), []).append(n)  # a fork's branch is not a stack parent
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    raise StepError("search", "github_api_error", "unexpected pull request list shape")
+            if len(rows) < PER_PAGE:
+                break
+        parent = {}
+        for n, b in base.items():
+            cands = sorted(x for x in head.get(b, []) if x != n)
+            if cands:
+                parent[n] = cands[0]
+        rank = {}
+        for n in nums:
+            depth, cur, seen = 0, n, {n}
+            while cur in parent and parent[cur] not in seen:  # a cycle (A on B on A) ends at the first repeat
+                cur = parent[cur]
+                seen.add(cur)
+                depth += 1
+            rank[n] = (cur, depth)
+        return rank

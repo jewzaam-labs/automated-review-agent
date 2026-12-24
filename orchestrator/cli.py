@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from .appauth import AppTokens
+from .discover import Discovery, owner_ok, parse_logins
 from .github import GitHub, parse_pr_url
 from .logs import Log
 from .metrics import parse_config_expiry
@@ -59,7 +60,8 @@ def main(argv=None, deps=None, stream=None) -> int:
     ap.add_argument("--deadline-s", type=float, default=None)
     ap.add_argument("--max-out-bytes", type=int, default=None)
     a = ap.parse_args(argv)
-    if not a.watch and not a.pr:  # the image bakes ORCH_WATCH_FILE in; a debug one-shot with --pr must still work
+    mode = _env("ORCH_DISCOVERY", "file").strip().lower() or "file"  # file: the worklist; search: GitHub search; both: search plus the worklist as explicit includes
+    if not a.watch and not a.pr and mode != "search":  # the image bakes ORCH_WATCH_FILE in; a debug one-shot with --pr must still work
         a.watch = _env("ORCH_WATCH_FILE")
     token = os.environ.get("GITHUB_TOKEN", "")
     scanner = Scanner([token, _env("CLAUDE_CODE_OAUTH_TOKEN"), _env("ANTHROPIC_API_KEY")])
@@ -78,6 +80,18 @@ def main(argv=None, deps=None, stream=None) -> int:
             expires_at = parse_config_expiry(_env("ORCH_GITHUB_TOKEN_EXPIRES_AT"))
         except (ValueError, OverflowError, OSError):
             problems.append("ORCH_GITHUB_TOKEN_EXPIRES_AT (not an ISO date or RFC3339 timestamp)")
+    search_s = _num("ORCH_SEARCH_INTERVAL_S", 120.0, float, problems, 10)
+    reviewer = _env("ORCH_REVIEW_REQUESTED_LOGIN").strip()
+    authors = parse_logins(_env("ORCH_AUTHOR_LOGINS"), "ORCH_AUTHOR_LOGINS", problems)
+    if mode not in ("file", "search", "both"):
+        problems.append("ORCH_DISCOVERY (file, search or both)")
+        mode = "file"
+    if reviewer and not owner_ok(reviewer):
+        problems.append("ORCH_REVIEW_REQUESTED_LOGIN (not a GitHub login)")
+    searching = mode != "file" and not a.pr  # --pr stays a one-shot whatever the mode
+    watching = bool(a.watch) or searching  # `both` without a file is search only
+    if mode == "search":
+        a.watch = ""  # search mode ignores the file (ORCH_WATCH_FILE is baked into the image)
     # Selection rule: GITHUB_APP_ID set = GitHub App (installation tokens; GITHUB_TOKEN is then ignored); else the static PAT in GITHUB_TOKEN.
     app_id, key_file = _env("GITHUB_APP_ID").strip(), _env("GITHUB_APP_PRIVATE_KEY_FILE").strip()
     tokens = None
@@ -92,7 +106,7 @@ def main(argv=None, deps=None, stream=None) -> int:
                                 ("--policy/OPENSHELL_POLICY", a.policy)) if not v]
     if a.watch and a.pr:
         problems.append("--pr and --watch together")
-    elif a.watch:
+    elif watching:
         pass
     else:
         try:
@@ -100,22 +114,25 @@ def main(argv=None, deps=None, stream=None) -> int:
         except ValueError as e:
             problems.append(f"--pr or --watch ({e})")
     owners = tuple(o.strip() for o in _env("ORCH_ALLOWED_OWNERS").split(",") if o.strip()) or DEFAULT_OWNERS
+    if searching:
+        problems += [f"ORCH_ALLOWED_OWNERS (not a GitHub owner name: {o[:40]!r})" for o in owners if not owner_ok(o)]
     if problems:
         log.error("configuration incomplete", missing=problems)
         return 2
-    post = (a.post or _flag("ORCH_POST", True)) if a.watch else a.post
+    post = (a.post or _flag("ORCH_POST", True)) if watching else a.post
     cfg = Config(token, Path(a.work_dir), a.image, a.provider, a.policy, a.gateway, deadline_s, max_out,
                  recipe_poll_s, a.keep_sandbox, post, _env("REVIEWS_PLUGIN_DIR", "/opt/jewzaam-reviews"), _env("ORCH_REVIEWER_LOGIN"))
     cfg.tokens = tokens
-    cfg.cleanup = bool(a.watch)
+    cfg.cleanup = watching
     cfg.token_expires_at = expires_at
-    if a.watch:  # the Deployment owns the `rw-` names: its reaper never touches a one-shot or by-hand (`ra-`) sandbox
+    if watching:  # the Deployment owns the `rw-` names: its reaper never touches a one-shot or by-hand (`ra-`) sandbox
         cfg.sandbox_prefix = WATCH_PREFIX
     if deps is None:
         runner = Runner()
         deps = Deps(runner, GitHub(token, tokens=tokens), Poster(runner, scanner, cfg.plugin_dir, on_behalf_of=(tokens.login if tokens else None)), scanner)
-    if a.watch:
-        return _watch(cfg, deps, log, a.watch, owners, poll_s, max_parallel, grace_s, health_port)
+    if watching:
+        disc = Discovery(deps.github, owners, reviewer, authors, search_s, log=log) if searching else None
+        return _watch(cfg, deps, log, a.watch, owners, poll_s, max_parallel, grace_s, health_port, disc)
     out = run_review(cfg, deps, a.pr, log)
     log.info("result", ok=out.ok, step=out.step or None, reason=out.reason or None, posted=out.posted,
              would_post=out.would_post or None, findings=sum(out.counts.values()) if out.ok else None)
@@ -126,8 +143,8 @@ def main(argv=None, deps=None, stream=None) -> int:
     return 0 if out.ok else 1
 
 
-def _watch(cfg, deps, log, path, owners, poll_s, max_parallel, grace_s, health_port) -> int:
-    w = Watcher(cfg, deps, log, path, owners, poll_s, max_parallel, grace_s)
+def _watch(cfg, deps, log, path, owners, poll_s, max_parallel, grace_s, health_port, discovery=None) -> int:
+    w = Watcher(cfg, deps, log, path, owners, poll_s, max_parallel, grace_s, discovery=discovery)
     if health_port:
         try:
             serve_health(w, health_port)
