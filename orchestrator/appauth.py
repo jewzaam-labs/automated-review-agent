@@ -147,13 +147,20 @@ class AppTokens:
             have = self._tokens.get(key)
             if have and have[1] - self._clock() >= REFRESH_WITHIN_S:
                 return have[0]
-            doc = self._call("POST", f"/app/installations/{self._installation(owner, repo, step)}/access_tokens", step, {})
+            try:
+                doc = self._call("POST", f"/app/installations/{self._installation(owner, repo, step)}/access_tokens", step, {})
+            except StepError:
+                if have and have[1] > self._clock():  # early refresh failed: the cached token still works
+                    return have[0]
+                raise
             tok, exp = doc.get("token"), doc.get("expires_at")
             try:
                 exp_ts = _parse_expires(str(exp))
             except ValueError:
                 exp_ts = None
             if not isinstance(tok, str) or not tok or exp_ts is None:
+                if have and have[1] > self._clock():
+                    return have[0]
                 raise StepError(step, "github_api_error", "access_tokens answered without a token or expires_at")
             self._seen(tok, exp_ts)
             self._tokens[key] = (tok, exp_ts)
