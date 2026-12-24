@@ -109,8 +109,8 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
 
         def begin(name):
             nonlocal step, open_step
+            tok.commit() if name == "post" else tok.check()  # step boundary, before the step is entered so a cancel reports the finished step; `post` is the point of no return
             step, open_step = name, True
-            tok.commit() if name == "post" else tok.check()  # step boundary; `post` is the point of no return
             log.info("step start", step=name)
 
         meta = deps.github.pr_meta(owner, repo, pr)
