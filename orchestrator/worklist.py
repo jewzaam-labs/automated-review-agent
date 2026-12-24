@@ -8,6 +8,7 @@ import re
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .deadline import Deadline
@@ -35,6 +36,8 @@ def retry_delay(failures: int) -> float:
 
 DISMISS_LABEL = "review-dismissed"
 ERROR_CONTEXT, RUNNING_CONTEXT = STATE_PREFIX + "error", STATE_PREFIX + "running"  # commit statuses; the hub reads RUNNING_CONTEXT (prs.ts)
+READ_WORKERS = 8  # threads that read the listed PRs' state at the start of a tick (decisions and writes stay in list order on the tick thread)
+REVIEW_RECHECK = 10  # ticks a posted review at a head is trusted without reading the review pages again
 REAP_EVERY = 10  # ticks between reaper runs (the first tick is one)
 STATUS_RETRY_S = 1800  # a repo whose status write got a permission 403 is tried again after this long
 COMMENT = re.compile(r"(?:^|\s)#")
@@ -93,6 +96,10 @@ class Watcher:
         self.gateway_ok = True
         self.status_denied = {}  # "owner/repo" -> clock time of a permission 403 on a status write: that repo's error state is label-only for STATUS_RETRY_S
         self._tick_thread = None
+        self._pre = {}  # url -> future of its prefetch, for this tick
+        self._readers = set()  # thread idents of this tick's read workers: their finished requests are progress too
+        self.at_head = {}    # key -> (head sha, tick number): this account's review at that head was seen on GitHub (re-read every REVIEW_RECHECK ticks)
+        self.finished = {}   # key -> number of reviews of it that ended in this process (a prefetch older than that is stale)
         self.last_tick = clock()  # liveness: the process counts as alive for a full window after start
 
     @staticmethod
@@ -102,7 +109,7 @@ class Watcher:
         return t
 
     def _beat(self) -> None:
-        if threading.get_ident() == self._tick_thread:  # review threads call GitHub too; they must not mask a stuck tick
+        if threading.get_ident() in (self._tick_thread, *self._readers):  # review threads call GitHub too; they must not mask a stuck tick
             self.last_tick = self.clock()
 
     def healthy(self) -> bool:
@@ -133,6 +140,8 @@ class Watcher:
             for no, why in skipped:
                 self.log.warning("skipped", line=no, reason=why)
             self.log.info("listed", count=len(urls))
+            pool = ThreadPoolExecutor(max(1, min(READ_WORKERS, len(urls))), initializer=lambda: self._readers.add(threading.get_ident()))
+            self._pre = {url: pool.submit(self._prefetch, url) for url in urls}  # the reads overlap; the decisions below stay in list order
             for url in urls:
                 if self.stop.is_set():
                     break
@@ -145,6 +154,9 @@ class Watcher:
                 except Exception as e:  # noqa: BLE001 - one bad entry must not stop the loop
                     self.metrics.inc("autoreview_pr_read_failures_total", step="clone", reason="other")
                     self.log.error("skipped", url=url, reason="unexpected error", **self._crash(e))
+            pool.shutdown(wait=not self.stop.is_set(), cancel_futures=True)
+            self._readers.clear()
+            self._pre = {}
             self._count_prs(urls)  # also with an empty list: every earlier series drops to 0
         if text is not None and not self.stop.is_set():
             self.metrics.set("autoreview_last_poll_success_timestamp_seconds", self.wall())
@@ -306,9 +318,40 @@ class Watcher:
             return
         self._side("heal", key, ident, self._label(key, "findings" if opened else "ready"))
 
+    def _prefetch(self, url: str) -> dict:
+        """The GitHub reads _consider would make for this URL, done on a worker thread: no state is changed here. Failures are kept and re-raised
+        where the read would have happened. The review pages are read only when the PR could be due (a cheaper signal says otherwise: none)."""
+        owner, repo, n = parse_pr_url(url)
+        key = f"{owner}/{repo}#{n}".lower()
+        pre = {"gen": self.finished.get(key, 0)}
+        with self.lock:
+            if key in self.inflight:
+                return pre
+        try:
+            meta = pre["meta"] = self.deps.github.pr_meta(owner, repo, n, "clone")
+        except Exception as e:  # noqa: BLE001
+            pre["meta_err"] = e
+            return pre
+        if (meta.state == "open" and not meta.draft and DISMISS_LABEL not in meta.labels and STATE_PREFIX + "error" not in meta.labels
+                and self.failed.get(key) != meta.head_sha and self.reviewed.get(key) != meta.head_sha and not self._at_head(key, meta.head_sha)):
+            try:
+                pre["review"] = self.deps.github.review_at_head(owner, repo, n, meta.head_sha, "clone", self.cfg.reviewer_login)
+            except Exception as e:  # noqa: BLE001
+                pre["review_err"] = e
+        return pre
+
+    def _at_head(self, key: str, head: str) -> bool:
+        """A review at this head was seen on GitHub in the last REVIEW_RECHECK ticks."""
+        seen = self.at_head.get(key)
+        return bool(seen and seen[0] == head and self.ticks - seen[1] < REVIEW_RECHECK)
+
     def _consider(self, url: str) -> None:
         owner, repo, n = parse_pr_url(url)
         key = f"{owner}/{repo}#{n}".lower()
+        fut = self._pre.pop(url, None)
+        pre = fut.result() if fut else {}  # waits for this URL's reads
+        if pre and pre["gen"] != self.finished.get(key, 0):
+            pre = {}  # a review ended since the reads: they are stale, read again
         with self.lock:
             if key in self.inflight:
                 self.log.info("skipped", url=url, reason="review already running")
@@ -317,7 +360,9 @@ class Watcher:
                 self.seen.setdefault(key, ("", self.clock()))  # the queue wait starts when it first has to wait
                 self.log.info("skipped", url=url, reason="at capacity")
                 return
-        meta = self.deps.github.pr_meta(owner, repo, n, "clone")
+        if "meta_err" in pre:
+            raise pre["meta_err"]
+        meta = pre.get("meta") or self.deps.github.pr_meta(owner, repo, n, "clone")
         self.labels[key] = meta.labels
         err = STATE_PREFIX + "error" in meta.labels
         stale_err = False
@@ -353,8 +398,18 @@ class Watcher:
             self.seen.pop(key, None)  # not due: no queue wait is running
             self.log.info("skipped", url=url, reason="retry backoff", next_attempt_s=round(wait), head_sha=meta.head_sha[:7])
             return
-        if not why and self.deps.github.review_at_head(owner, repo, n, meta.head_sha, "clone", self.cfg.reviewer_login):
+        if not why and self._at_head(key, meta.head_sha):
             why = "already reviewed at head"
+        elif not why:
+            if "review_err" in pre:
+                raise pre["review_err"]
+            if "review" in pre:
+                found = pre["review"]
+            else:
+                found = self.deps.github.review_at_head(owner, repo, n, meta.head_sha, "clone", self.cfg.reviewer_login)
+            if found:
+                self.at_head[key] = (meta.head_sha, self.ticks)
+                why = "already reviewed at head"
         if why:
             self.seen.pop(key, None)  # not due: a capacity timestamp must not reach a later head
             self.log.info("skipped", url=url, reason=why, head_sha=meta.head_sha[:7])
@@ -431,6 +486,7 @@ class Watcher:
             self._status(key, head, RUNNING_CONTEXT, "success", "retrying")
         finally:
             self.heads.pop(key, None)
+            self.finished[key] = self.finished.get(key, 0) + 1
             with self.lock:
                 self.inflight.pop(key, None)
                 self.metrics.set("autoreview_reviews_in_flight", len(self.inflight))
@@ -438,8 +494,9 @@ class Watcher:
     def run_forever(self) -> int:
         self.log.info("watching", path=str(self.path), poll_s=self.poll_s, max_parallel=self.max_parallel, post=self.cfg.post)
         while not self.stop.is_set():
+            began = self.clock()
             self.tick()
-            self.stop.wait(self.poll_s)
+            self.stop.wait(max(0.0, self.poll_s - (self.clock() - began)))  # a fixed period: the tick's own length is not added to the poll
         self.log.info("stopping", running=len(self.inflight), grace_s=self.grace_s)
         end = self.clock() + self.grace_s
         while self.inflight and self.clock() < end:
