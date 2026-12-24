@@ -142,6 +142,16 @@ class Tokens(unittest.TestCase):
         self.assertEqual(api.minted, 2)
         self.assertEqual([x for x in api.paths() if x[1].endswith("/installation")], [("GET", "/repos/o/r/installation")])  # id cached per owner
 
+    def test_failed_refresh_inside_the_window_keeps_the_still_valid_token(self):
+        p, clock, api = self.mk()
+        first = p.token("o", "r")
+        clock.t = T0 + 3600 - 60  # inside the refresh window, token still valid
+        api.token_status = 500
+        self.assertEqual(p.token("o", "r"), first)
+        clock.t = T0 + 3600 + 1  # expired: the failure is real
+        with self.assertRaises(StepError):
+            p.token("o", "r")
+
     def test_installation_is_per_owner_and_a_fixed_id_skips_discovery(self):
         p, clock, api = self.mk()
         p.token("o", "r")
