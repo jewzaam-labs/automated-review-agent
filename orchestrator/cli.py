@@ -6,9 +6,11 @@ from pathlib import Path
 
 from .github import GitHub, parse_pr_url
 from .logs import Log
+from .metrics import parse_config_expiry
 from .post import Poster
 from .proc import Runner
 from .run import Config, Deps, run_review
+from .sandbox import WATCH_PREFIX
 from .scan import Scanner
 from .worklist import DEFAULT_OWNERS, Watcher, serve_health
 
@@ -69,6 +71,12 @@ def main(argv=None, deps=None, stream=None) -> int:
     max_parallel = _num("ORCH_MAX_PARALLEL", 2, int, problems, 1, 64)
     health_port = _num("ORCH_HEALTH_PORT", 8080, int, problems, 0, 65535)
     grace_s = _num("ORCH_GRACE_S", 25.0, float, problems, 0)
+    expires_at = None
+    if _env("ORCH_GITHUB_TOKEN_EXPIRES_AT").strip():
+        try:
+            expires_at = parse_config_expiry(_env("ORCH_GITHUB_TOKEN_EXPIRES_AT"))
+        except (ValueError, OverflowError, OSError):
+            problems.append("ORCH_GITHUB_TOKEN_EXPIRES_AT (not an ISO date or RFC3339 timestamp)")
     problems += [n for n, v in (("GITHUB_TOKEN", token), ("--image/OPENSHELL_IMAGE", a.image), ("--provider/OPENSHELL_PROVIDER", a.provider),
                                 ("--policy/OPENSHELL_POLICY", a.policy)) if not v]
     if a.watch and a.pr:
@@ -88,6 +96,9 @@ def main(argv=None, deps=None, stream=None) -> int:
     cfg = Config(token, Path(a.work_dir), a.image, a.provider, a.policy, a.gateway, deadline_s, max_out,
                  recipe_poll_s, a.keep_sandbox, post, _env("REVIEWS_PLUGIN_DIR", "/opt/jewzaam-reviews"), _env("ORCH_REVIEWER_LOGIN"))
     cfg.cleanup = bool(a.watch)
+    cfg.token_expires_at = expires_at
+    if a.watch:  # the Deployment owns the `rw-` names: its reaper never touches a one-shot or by-hand (`ra-`) sandbox
+        cfg.sandbox_prefix = WATCH_PREFIX
     if deps is None:
         runner = Runner()
         deps = Deps(runner, GitHub(token), Poster(runner, scanner, cfg.plugin_dir), scanner)

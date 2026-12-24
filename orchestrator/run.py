@@ -36,6 +36,8 @@ class Config:
     plugin_dir: str = "/opt/jewzaam-reviews"
     reviewer_login: str = ""  # the account whose reviews and threads count; empty = the token's own user
     cleanup: bool = False  # watch mode: remove the whole run directory after each review
+    sandbox_prefix: str = "ra-"  # one-shot and by-hand runs; the watch Deployment uses `rw-` so its reaper never touches anyone else's sandbox
+    token_expires_at: object = None  # unix time of the token's expiry from ORCH_GITHUB_TOKEN_EXPIRES_AT; the fallback for the expiry gauge
 
 
 @dataclass
@@ -64,8 +66,8 @@ class Outcome:
     replied: int = 0
 
 
-def sandbox_name(repo: str, pr: int, sha: str) -> str:
-    return "ra-" + hashlib.sha256(f"{repo}#{pr}@{sha}".encode()).hexdigest()[:12]
+def sandbox_name(repo: str, pr: int, sha: str, prefix: str = "ra-") -> str:
+    return prefix + hashlib.sha256(f"{repo}#{pr}@{sha}".encode()).hexdigest()[:12]
 
 
 def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
@@ -78,11 +80,17 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
     head_sha = ""
     box = None
     run_dir = None
+    open_step = True  # a step is running (the first, clone, starts at once): its duration is recorded when it fails too
+
+    def failed_step_seconds():
+        if open_step and step in REVIEW_STEPS:
+            m.observe("autoreview_review_duration_seconds", deps.clock() - t, repo=slug, step=step)
     try:
         t = deps.clock()
 
         def done(name):
-            nonlocal t, step
+            nonlocal t, step, open_step
+            open_step = False
             now = deps.clock()
             log.info("step done", step=name, seconds=round(now - t, 1))
             if name in REVIEW_STEPS:
@@ -90,8 +98,8 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
             t = now
 
         def begin(name):
-            nonlocal step
-            step = name
+            nonlocal step, open_step
+            step, open_step = name, True
             log.info("step start", step=name)
 
         meta = deps.github.pr_meta(owner, repo, pr)
@@ -113,7 +121,7 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         log.info("agent config stripped", removed=removed)
         done("strip")
 
-        name = sandbox_name(f"{owner}/{repo}", pr, meta.head_sha)
+        name = sandbox_name(f"{owner}/{repo}", pr, meta.head_sha, cfg.sandbox_prefix)
         log = log.bind(sandbox=name)  # the failure line must carry what the other lines carry
         box = Sandbox(deps.runner, log, deps.scanner, deadline, name, cfg.image, cfg.provider, cfg.policy, cfg.gateway, deps.sleep, cfg.poll_s)
         begin("create")
@@ -125,8 +133,10 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
             raise
         m.set("autoreview_gateway_up", 1)
         t_create = deps.clock()
-        box.create()
-        m.observe("autoreview_sandbox_create_seconds", deps.clock() - t_create)
+        try:
+            box.create()
+        finally:  # the slow failures are the ones an operator needs to see
+            m.observe("autoreview_sandbox_create_seconds", deps.clock() - t_create)
         done("create")
         begin("upload")
         box.upload(repo_dir)
@@ -194,12 +204,14 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         done("post")
         return outcome
     except StepError as e:
+        failed_step_seconds()
         m.failure(slug, e.step, e.reason)
         return _fail(log, e, head_sha)
     except KeyboardInterrupt:
         m.inc("autoreview_reviews_total", repo=slug, result="cancelled")
         return _fail(log, StepError(step, "other", "interrupted"), head_sha)
     except Exception as e:  # noqa: BLE001 - anything unrecognised is `other`: its type in the detail, the traceback as a scanned, capped tail
+        failed_step_seconds()
         m.failure(slug, step, "other")
         return _fail(log, StepError(step, "other", f"unexpected {type(e).__name__}", traceback.format_exc().splitlines()[-15:]), head_sha)
     finally:

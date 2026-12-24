@@ -68,6 +68,9 @@ class Watcher:
         if not hasattr(deps, "live"):
             deps.live = set()
         self.metrics = deps.metrics
+        if getattr(cfg, "token_expires_at", None) is not None:  # the configured fallback; a header on a later GET overrides it
+            self.metrics.set("autoreview_github_token_expiry_timestamp_seconds", cfg.token_expires_at)
+        self.prs_seen = set()  # (state, repo) pairs written to autoreview_prs on the previous tick
         deps.github.on_headers = self.metrics.github_headers  # rate limit and token expiry from every response
         deps.github.beat = self._beat  # every finished GitHub request on the tick thread is progress (a PR with many pages is slow, not stuck)
         self.spawn = spawn or self._thread
@@ -117,11 +120,12 @@ class Watcher:
         self._tick_thread = threading.get_ident()
         self.last_tick = self.clock()  # liveness is progress through the list, not the length of a whole tick
         text = self._read()
-        clean = text is not None
+        # The poll gauge is the worklist read and listed; a PR that cannot be read is counted in autoreview_pr_read_failures_total instead.
         self._gateway()
         if text is not None:
             urls, skipped = parse_worklist(text, self.owners)
-            self.metrics.set_repos(f"{o}/{r}" for o, r, _ in map(parse_pr_url, urls))
+            # repos of the previous tick stay known one more tick, so their gauge series can be zeroed rather than land in `other`
+            self.metrics.set_repos({f"{o}/{r}" for o, r, _ in map(parse_pr_url, urls)} | {repo for _, repo in self.prs_seen})
             for no, why in skipped:
                 self.log.warning("skipped", line=no, reason=why)
             self.log.info("listed", count=len(urls))
@@ -132,13 +136,13 @@ class Watcher:
                 try:
                     self._consider(url)
                 except StepError as e:  # reading the PR or its reviews failed: retried next tick
-                    clean = False
+                    self.metrics.inc("autoreview_pr_read_failures_total", step=e.step, reason=e.reason)
                     self.log.warning("skipped", url=url, reason="cannot read the pull request", why=e.reason, detail=e.detail)
                 except Exception as e:  # noqa: BLE001 - one bad entry must not stop the loop
-                    clean = False
+                    self.metrics.inc("autoreview_pr_read_failures_total", step="clone", reason="other")
                     self.log.error("skipped", url=url, reason="unexpected error", **self._crash(e))
-            self._count_prs(urls)
-        if clean and not self.stop.is_set():
+            self._count_prs(urls)  # also with an empty list: every earlier series drops to 0
+        if text is not None and not self.stop.is_set():
             self.metrics.set("autoreview_last_poll_success_timestamp_seconds", self.wall())
         self.last_tick = self.clock()
 
@@ -161,6 +165,9 @@ class Watcher:
                 counts[(st[0], f"{o}/{r}".lower())] += 1
         for (state, repo), n in counts.items():
             self.metrics.set("autoreview_prs", n, state=state, repo=repo)
+        for state, repo in self.prs_seen - counts.keys():  # a repo that left the worklist must not keep its last count
+            self.metrics.set("autoreview_prs", 0, state=state, repo=repo)
+        self.prs_seen = set(counts)
 
     def _gateway(self) -> None:
         """Once per tick: can the gateway list sandboxes? Not reachable: no new review starts this tick (gateway_unreachable, gateway_up 0).
@@ -171,25 +178,40 @@ class Watcher:
         if runner is None:
             return
         env = openshell_env(self.cfg.gateway)
-        r = runner.run(["openshell", "sandbox", "list"], timeout=30, env=env)
+        try:
+            r = runner.run(["openshell", "sandbox", "list"], timeout=30, env=env)
+        except Exception as e:  # noqa: BLE001 - a spawn failure (OSError) must only pause new reviews, never end the loop
+            self.gateway_ok = False
+            self.metrics.set("autoreview_gateway_up", 0)
+            self.log.warning("gateway unreachable", step="create", reason="gateway_unreachable", **self._crash(e))
+            return
         self.gateway_ok = r.rc == 0 and not r.timed_out
         self.metrics.set("autoreview_gateway_up", int(self.gateway_ok))
         self.last_tick = self.clock()
         if not self.gateway_ok:
-            self.log.warning("gateway unreachable", step="create", reason="gateway_unreachable", rc=r.rc, timed_out=r.timed_out or None)
+            self.log.warning("gateway unreachable", step="create", reason="gateway_unreachable", rc=r.rc, timed_out=r.timed_out or None,
+                             tail=tail_lines(r.stderr or r.stdout, self.log.scanner))
         elif due and not self.cfg.keep_sandbox:
             self._reap(runner, env, r.stdout)
 
     def _reap(self, runner, env, listing: str) -> None:
-        """Delete orchestrator sandboxes (`ra-<12 hex>` only) this process is not using: left by a crash, a SIGTERM abandon or a closed PR.
-        `live` is read after the listing, so a sandbox created since is protected (run_review registers the name before it creates)."""
+        """Delete this Deployment's sandboxes (`cfg.sandbox_prefix` + 12 hex, `rw-` in watch mode) it is not using: left by a crash, a SIGTERM abandon
+        or a closed PR. Other prefixes (one-shot `ra-`, by hand, anyone else's) are never touched. `live` is read after the listing, so a sandbox
+        created since is protected (run_review registers the name before it creates)."""
         live = set(self.deps.live)
-        for name in own_sandboxes(listing):
+        for name in own_sandboxes(listing, self.cfg.sandbox_prefix):
             if name in live or self.stop.is_set():
                 continue
-            r = runner.run(["openshell", "sandbox", "delete", name], timeout=60, env=env)
+            try:
+                r = runner.run(["openshell", "sandbox", "delete", name], timeout=60, env=env)
+            except Exception as e:  # noqa: BLE001 - the reaper is best effort
+                self.log.warning("reap failed", sandbox=name, **self._crash(e))
+                continue
             self.last_tick = self.clock()
-            (self.log.info if r.rc == 0 else self.log.warning)("reaped sandbox" if r.rc == 0 else "reap failed", sandbox=name, rc=r.rc, timed_out=r.timed_out or None)
+            if r.rc == 0:
+                self.log.info("reaped sandbox", sandbox=name, rc=r.rc, timed_out=r.timed_out or None)
+            else:
+                self.log.warning("reap failed", sandbox=name, rc=r.rc, timed_out=r.timed_out or None, tail=tail_lines(r.stderr or r.stdout, self.log.scanner, 3))
 
     def _status(self, key: str, sha: str, context: str, state: str, desc: str) -> None:
         """A commit status on the head (needs statuses: write). Never raises, never changes a review's outcome. 403: warned once, then off."""
@@ -260,6 +282,8 @@ class Watcher:
                     why = ""
                     self.log.info("stale error label, reviewing", url=url, head_sha=meta.head_sha[:7])
             except Exception as e:  # noqa: BLE001 - cannot tell: keep the old behaviour (the label blocks)
+                step, reason = (e.step, e.reason) if isinstance(e, StepError) else ("clone", "other")
+                self.metrics.inc("autoreview_pr_read_failures_total", step=step, reason=reason)
                 self.log.warning("error status unreadable, label kept", url=url, **self._crash(e))
         wait = self.backoff[key][2] - self.clock() if key in self.backoff and self.backoff[key][0] == meta.head_sha else 0
         if not why and wait > 0:

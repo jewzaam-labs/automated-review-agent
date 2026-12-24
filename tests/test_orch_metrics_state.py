@@ -29,6 +29,7 @@ DESIGN = {
     "autoreview_findings_total": ("counter", ("repo", "severity")),
     "autoreview_sandbox_create_seconds": ("histogram", ()),
     "autoreview_last_poll_success_timestamp_seconds": ("gauge", ()),
+    "autoreview_pr_read_failures_total": ("counter", ("step", "reason")),
     "autoreview_gateway_up": ("gauge", ()),
     "autoreview_github_rate_limit_remaining": ("gauge", ("resource",)),
     "autoreview_github_token_expiry_timestamp_seconds": ("gauge", ()),
@@ -421,15 +422,15 @@ class Endpoint(W.Base):
         with urllib.request.urlopen(url + "/healthz", timeout=5) as r:
             self.assertEqual(r.status, 200)
 
-    def test_poll_success_not_set_when_github_read_fails(self):
+    def test_poll_success_is_the_worklist_read_a_pr_read_failure_is_counted_apart(self):
+        # round 2 (I2): one unreadable PR no longer freezes the gauge; it has its own counter
         self.gh.set(1)
         self.gh.fail.add(1)
         w = self.watcher([W.U % 1])
         w.tick()
-        self.assertNotIn("\nautoreview_last_poll_success_timestamp_seconds ", w.metrics.render())
-        self.gh.fail.clear()
-        w.tick()
-        self.assertIn("\nautoreview_last_poll_success_timestamp_seconds ", w.metrics.render())
+        out = w.metrics.render()
+        self.assertIn("\nautoreview_last_poll_success_timestamp_seconds ", out)
+        self.assertIn('autoreview_pr_read_failures_total{step="clone",reason="github_api_error"} 1', out)
 
     def test_cancelled_on_shutdown_abandon(self):
         self.gh.set(1)
