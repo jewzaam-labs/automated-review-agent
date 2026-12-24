@@ -38,12 +38,21 @@ class Scanner:
             if s and len(s) >= MIN_SECRET_LEN:
                 self.add(s)
 
-    def add(self, secret: str) -> None:
+    @staticmethod
+    def _forms(secret: str) -> set:
         raw = secret.encode()
+        return {secret} | b64_variants(raw) | b64_variants(b"x-access-token:" + raw)
+
+    def add(self, secret: str) -> None:
         new = {**self.needles, secret: "secret value"}
-        for variant in b64_variants(raw) | b64_variants(b"x-access-token:" + raw):
+        for variant in self._forms(secret) - {secret}:
             new.setdefault(variant, "secret base64")
         self.needles = new
+
+    def discard(self, secret: str) -> None:
+        """Forget a secret that is dead (an expired token): the needle dict must not grow for the life of the process."""
+        gone = self._forms(secret)
+        self.needles = {k: v for k, v in self.needles.items() if k not in gone}
 
     def hit(self, text: str):
         """Category of the first hit, or None."""

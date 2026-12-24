@@ -72,12 +72,22 @@ class AppTokens:
         self._ids = {}       # owner (lower) -> installation id
         self._tokens = {}    # owner (lower) -> (token, expires_at unix)
         self._login = ""
+        self._short = {}     # JWT / installation token -> unix time it expires (registered with the scanner until then)
         self._key_seen = ""
         self.on_mint = lambda expires_at: None  # the watcher sets this: the expiry gauge follows every mint
 
-    def _seen(self, secret: str) -> None:
-        if self.scanner is not None and secret:
-            self.scanner.add(secret)
+    def _seen(self, secret: str, until=None) -> None:
+        """Register with the scanner. A secret given `until` (unix time it dies) is dropped again once dead, so a long-running watcher stays bounded."""
+        if self.scanner is None or not secret:
+            return
+        self.scanner.add(secret)
+        if until is not None:
+            now = self._clock()
+            with self._lock:
+                for dead in [t for t, u in self._short.items() if u < now]:
+                    del self._short[dead]
+                    self.scanner.discard(dead)
+                self._short[secret] = until
 
     def _register_key(self) -> None:
         """Every key text (and each of its base64 lines: a log might cut it) goes to the scanner; re-read each time so a rotated mount is covered."""
@@ -99,7 +109,7 @@ class AppTokens:
         self._register_key()
         signing_input = f"{head}.{claims}"
         token = f"{signing_input}.{_b64u(self._sign(signing_input.encode()))}"
-        self._seen(token)
+        self._seen(token, now + JWT_TTL_S)
         return token
 
     def _call(self, method, path, step, data=None):
@@ -145,7 +155,7 @@ class AppTokens:
                 exp_ts = None
             if not isinstance(tok, str) or not tok or exp_ts is None:
                 raise StepError(step, "github_api_error", "access_tokens answered without a token or expires_at")
-            self._seen(tok)
+            self._seen(tok, exp_ts)
             self._tokens[key] = (tok, exp_ts)
             try:
                 self.on_mint(self.earliest_expiry())
