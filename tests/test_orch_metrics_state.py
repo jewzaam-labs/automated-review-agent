@@ -432,7 +432,7 @@ class Endpoint(W.Base):
         self.assertIn("\nautoreview_last_poll_success_timestamp_seconds ", out)
         self.assertIn('autoreview_pr_read_failures_total{step="clone",reason="github_api_error"} 1', out)
 
-    def test_cancelled_on_shutdown_abandon(self):
+    def test_shutdown_abandon_is_logged_not_counted(self):
         self.gh.set(1)
         w = self.watcher([W.U % 1])
         w.metrics.set_repos(["o/r"])
@@ -441,7 +441,8 @@ class Endpoint(W.Base):
         w.clock = lambda: next(ticks)
         w.stop.set()
         w.run_forever()
-        self.assertIn('autoreview_reviews_total{repo="o/r",result="cancelled"} 1', w.metrics.render())
+        self.assertNotIn('result="cancelled"', w.metrics.render())  # PR18 round 4 I1: the process exits before a scrape could read it
+        self.assertEqual(len(self.msgs("exiting with reviews running")), 1)
 
 
 if __name__ == "__main__":
