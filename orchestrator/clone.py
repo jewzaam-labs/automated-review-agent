@@ -83,6 +83,8 @@ def clone(runner, log, scanner, meta, token: str, stage: Path, deadline=None) ->
     g("init", ["init", "-q"], 60)
     g("remote add", ["remote", "add", "origin", url], 60)
     g("fetch base", ["fetch", "-q", "--no-tags", "origin", f"+refs/heads/{meta.base_ref}:refs/remotes/origin/{meta.base_ref}"])
+    # the review plugin asks git for the default branch (refs/remotes/origin/HEAD), which only a real `git clone` sets: point it at the base
+    g("origin head", ["symbolic-ref", "refs/remotes/origin/HEAD", f"refs/remotes/origin/{meta.base_ref}"], 30)
     g("fetch pull head", ["fetch", "-q", "--no-tags", "origin", f"pull/{meta.number}/head"])
     g("checkout", ["checkout", "-q", "--detach", "FETCH_HEAD"], 120)
     head = g("rev-parse", ["rev-parse", "HEAD"], 30)
