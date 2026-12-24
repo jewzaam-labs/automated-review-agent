@@ -36,6 +36,7 @@ def retry_delay(failures: int) -> float:
 DISMISS_LABEL = "review-dismissed"
 ERROR_CONTEXT, RUNNING_CONTEXT = STATE_PREFIX + "error", STATE_PREFIX + "running"  # commit statuses; the hub reads RUNNING_CONTEXT (prs.ts)
 REAP_EVERY = 10  # ticks between reaper runs (the first tick is one)
+STATUS_RETRY_S = 1800  # a repo whose status write got a permission 403 is tried again after this long
 COMMENT = re.compile(r"(?:^|\s)#")
 
 
@@ -90,7 +91,7 @@ class Watcher:
         self.heads = {}      # key -> head sha of the review in flight (for the statuses)
         self.ticks = 0
         self.gateway_ok = True
-        self.status_denied = False  # statuses cannot be written (403): the error state falls back to the label alone
+        self.status_denied = {}  # "owner/repo" -> clock time of a permission 403 on a status write: that repo's error state is label-only for STATUS_RETRY_S
         self._tick_thread = None
         self.last_tick = clock()  # liveness: the process counts as alive for a full window after start
 
@@ -217,20 +218,32 @@ class Watcher:
                 self.log.warning("reap failed", sandbox=name, rc=r.rc, timed_out=r.timed_out or None, tail=tail_lines(r.stderr or r.stdout, self.log.scanner, 3))
 
     def _status(self, key: str, sha: str, context: str, state: str, desc: str) -> None:
-        """A commit status on the head (needs statuses: write). Never raises, never changes a review's outcome. 403: warned once, then off."""
-        if not self.cfg.post or not sha or self.status_denied:
+        """A commit status on the head (needs statuses: write). Never raises, never changes a review's outcome.
+        A permission 403 turns statuses off for that repo only, for STATUS_RETRY_S; a rate-limit 403 is an ordinary failure."""
+        if not self.cfg.post or not sha:
             return
         try:
             owner, repo, _ = self._split(key)
+            if self._denied(owner, repo):
+                return
             fail = self.deps.github.set_status(owner, repo, sha, context, state, desc)
         except Exception as e:  # noqa: BLE001
             fail = f"{type(e).__name__}: {e}"
         if fail:
-            if "answered 403" in fail:
-                self.status_denied = True
+            if "answered 403" in fail and "rate limit" not in fail.lower():  # only the message is visible here, not the headers
+                self.status_denied[f"{owner}/{repo}".lower()] = self.clock()
                 self.log.warning("commit statuses not writable, the error state stays label-only (needs statuses: write)", step="label_set", detail=fail)
             else:
                 self.log.warning("status not set", step="label_set", pr=key, context=context, detail=fail)
+
+    def _denied(self, owner: str, repo: str) -> bool:
+        """Statuses are denied for this repo (a permission 403 within the last STATUS_RETRY_S); after that they are tried again."""
+        repo_key = f"{owner}/{repo}".lower()
+        t = self.status_denied.get(repo_key)
+        if t is not None and self.clock() - t >= STATUS_RETRY_S:
+            del self.status_denied[repo_key]
+            return False
+        return t is not None
 
     def _backing_off(self, kind: str, key: str, ident) -> bool:
         """A side effect (heal, error-label repair, error status read) that failed at this (head, labels) waits `retry_delay` before the next try."""
@@ -318,7 +331,7 @@ class Watcher:
                else "failed at this head" if self.failed.get(key) == meta.head_sha
                else "error label" if err and key not in self.failed
                else "reviewed at this head by this process" if self.reviewed.get(key) == meta.head_sha else "")
-        if why == "error label" and not self.status_denied and self.cfg.post:
+        if why == "error label" and not self._denied(owner, repo) and self.cfg.post:
             # The label carries no head: it blocks only a head that has the error status. Otherwise it is stale (a restart, then a push): review.
             ident = (meta.head_sha, tuple(sorted(meta.labels)))
             try:
@@ -353,8 +366,10 @@ class Watcher:
                     self._side("error", key, ident, self._label(key, "error"))
             return
         first = self.seen.get(key)
-        if not (first and first[0] == meta.head_sha and first[0]):  # the wait starts when it is due for THIS head
+        if not first or first[0] not in ("", meta.head_sha):  # no entry, or one from an older real head: the wait starts now
             self.seen[key] = (meta.head_sha, self.clock())
+        elif not first[0]:  # first skipped at capacity: the wait includes the capacity wait, bound to this head from now on
+            self.seen[key] = (meta.head_sha, first[1])
         if not self.gateway_ok:
             self.log.info("skipped", url=url, reason="gateway unreachable", head_sha=meta.head_sha[:7])
             return
