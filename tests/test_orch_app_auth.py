@@ -187,6 +187,16 @@ class Tokens(unittest.TestCase):
         self.assertNotIn(a, sc.needles)  # expired token dropped
         self.assertNotIn(j, sc.needles)
 
+    def test_earliest_expiry_ignores_tokens_that_already_expired(self):
+        p, clock, _ = self.mk()
+        b = []
+        p.on_mint = b.append
+        p.token("b", "r")
+        clock.t += 3700  # b's token is past its hour; owner a keeps refreshing
+        p.token("a", "r")
+        self.assertGreater(b[-1], clock.t)  # the gauge follows a, not b's past expiry
+        self.assertGreater(p.earliest_expiry(), clock.t)
+
     def test_failures_are_github_api_error_with_detail_and_no_secret(self):
         for kw, text in (({"install_status": 404}, "installation answered 404"), ({"token_status": 401}, "access_tokens answered 401")):
             clock = Clock()

@@ -182,7 +182,8 @@ class AppTokens:
 
     def earliest_expiry(self):
         with self._lock:
-            return min((e for _, e in self._tokens.values()), default=None)
+            now = self._clock()  # an owner no longer reviewed keeps an expired entry: it must not pin the gauge in the past
+            return min((e for _, e in self._tokens.values() if e > now), default=None)
 
 
 def _parse_expires(text: str) -> float:
