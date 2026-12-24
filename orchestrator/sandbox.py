@@ -29,7 +29,8 @@ STATUS_SH = (
     "if [ -f rc ]; then echo \"done $(cat rc)\"; exit 0; fi; "
     "p=$(cat pid 2>/dev/null); if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then echo running; else echo dead; fi"
 )
-TAIL_SH = "tail -n 15 /sandbox/run/recipe.log 2>/dev/null || true"
+# recipe.log says which step failed; the review step writes its own reason to /sandbox/files/*.err (login failure, plugin error), so its last lines come too
+TAIL_SH = ("tail -n 15 /sandbox/run/recipe.log 2>/dev/null; for f in /sandbox/files/*.err; do [ -s \"$f\" ] && { echo \"== $(basename \"$f\")\"; tail -n 12 \"$f\"; }; done 2>/dev/null; true")
 MAX_STATUS_FAILURES = 10
 HEARTBEAT_S = 300
 
