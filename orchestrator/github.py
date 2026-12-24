@@ -11,6 +11,8 @@ from .errors import StepError
 PR_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/(?!\.+/)([A-Za-z0-9_.-]+)/pull/(\d+)$")
 DONE_STATES = ("COMMENTED", "CHANGES_REQUESTED", "APPROVED", "PENDING")
 ERROR_BODY_CAP = 2000
+STATE_PREFIX = "automated-review/"  # the hub's REVIEW_LABEL_PREFIX
+STATES = ("pending", "reviewing", "ready", "findings", "error")  # the hub's ReviewLabel
 MARKER = "jewzaam-reviews"  # in the body of every review the plugin posts
 
 
@@ -50,8 +52,12 @@ class _SameHostHttps(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_SameHostHttps)
 
 
-def urllib_http(url, headers, timeout=60):
-    req = urllib.request.Request(url, headers=headers)
+def urllib_http(url, headers, method=None, data=None, timeout=60):
+    """GET by default; method + data (a JSON-able object) for the label writes. Returns (status, body)."""
+    if data is not None:
+        headers = {**headers, "Content-Type": "application/json"}
+        data = json.dumps(data).encode()
+    req = urllib.request.Request(url, headers=headers, method=method, data=data)
     try:
         with _OPENER.open(req, timeout=timeout) as r:
             return r.status, r.read()
@@ -92,6 +98,35 @@ class GitHub:
             raise
         except (OSError, ValueError) as e:  # URLError, timeouts, bad JSON
             raise StepError(step, "github_api_error", f"GET {path.split('?')[0]} failed: {type(e).__name__}")
+
+    def _write(self, method: str, path: str, data=None):
+        """(status, body) of a write; a network error is status 0. Never raises: label calls must not change a review's outcome."""
+        try:
+            try:
+                return self._http(self._api + path, self._headers, method, data)
+            finally:
+                self.beat()
+        except (OSError, ValueError) as e:
+            return 0, type(e).__name__.encode()
+
+    def set_state(self, owner: str, repo: str, number: int, state: str, current=()):
+        """Make `state` the PR's only automated-review/<state> label. current: the PR's labels as last read (no extra GET).
+        Adds the target first (a missing label is created by GitHub), then removes the others (404 = already gone).
+        Returns (labels after, failure text or ""): on a failure the labels are what is believed to be on the PR."""
+        target = STATE_PREFIX + state
+        base = f"/repos/{owner}/{repo}/issues/{number}/labels"
+        have = list(current)
+        if target not in have:
+            status, body = self._write("POST", base, {"labels": [target]})
+            if status not in (200, 201):
+                return tuple(have), f"POST {base} answered {status}{_message(body)}"
+            have.append(target)
+        for name in [x for x in have if x.startswith(STATE_PREFIX) and x[len(STATE_PREFIX):] in STATES and x != target]:
+            status, body = self._write("DELETE", f"{base}/{urllib.parse.quote(name, safe='')}")
+            if status not in (200, 204, 404):
+                return tuple(have), f"DELETE {base}/<label> answered {status}{_message(body)}"
+            have.remove(name)
+        return tuple(have), ""
 
     def pr_meta(self, owner: str, repo: str, number: int, step: str = "clone") -> PRMeta:
         d = self.get(f"/repos/{owner}/{repo}/pulls/{number}", step)

@@ -86,3 +86,11 @@ class InfraRetry(W.Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RetryDelay(unittest.TestCase):
+    def test_delay_is_capped_for_any_failure_count(self):
+        from orchestrator.worklist import BACKOFF_MAX_S, retry_delay
+        self.assertEqual([retry_delay(n) for n in (1, 2, 3)], [60.0, 120.0, 240.0])
+        for n in (6, 100, 1100, 2000, 10 ** 6):  # 2 ** 1100 used to overflow the float conversion
+            self.assertEqual(retry_delay(n), BACKOFF_MAX_S)

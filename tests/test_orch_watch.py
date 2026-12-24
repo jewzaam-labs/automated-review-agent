@@ -42,6 +42,7 @@ class Parse(unittest.TestCase):
 class FakeGH:
     def __init__(self):
         self.meta, self.reviewed, self.fail = {}, set(), set()
+        self.writes, self.label_fail = [], False
 
     def set(self, n, sha="s1", state="open", draft=False, labels=()):
         self.meta[n] = PRMeta("o", "r", n, sha, "main", "t", "b", state, draft, "o/r", U % n, tuple(labels))
@@ -50,6 +51,15 @@ class FakeGH:
         if n in self.fail:
             raise StepError("clone", "github_api_error", "GET answered 500")
         return self.meta[n]
+
+    def set_state(self, owner, repo, n, state, current=()):
+        """Like GitHub.set_state without the HTTP: the PR keeps exactly one state label; `label_fail` simulates a refused write."""
+        self.writes.append((n, state))
+        if self.label_fail:
+            return tuple(current), "POST answered 403"
+        keep = [x for x in current if not x.startswith("automated-review/")]
+        self.set(n, **{"sha": self.meta[n].head_sha}, labels=keep + ["automated-review/" + state])
+        return self.meta[n].labels, ""
 
     def review_at_head(self, owner, repo, n, sha, step="post", login=""):
         return "COMMENTED" if (n, sha) in self.reviewed else None

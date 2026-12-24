@@ -1,7 +1,8 @@
 """Worklist mode: every tick re-read a file of PR URLs (a mounted ConfigMap) and review each listed PR whose head has no automated review yet.
 
 Not ported from the laptop flow (see docs/phase2-orchestrator-oneshot.md): candidate search (the owner lists the PRs), stack order (list order is
-review order), the opt-in label and workflow gate, the on-disk backoff (an in-memory failed-head memory replaces it), commit statuses, labels."""
+review order), the opt-in label and workflow gate, the on-disk backoff (an in-memory failed-head memory replaces it), commit statuses.
+State labels (automated-review/<state>, one per PR) are set here; see _label."""
 import re
 import threading
 import time
@@ -9,7 +10,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .errors import StepError
-from .github import PR_URL, parse_pr_url
+from .github import PR_URL, STATE_PREFIX, STATES, parse_pr_url
 from .run import run_review
 from .scan import tail_lines
 
@@ -24,7 +25,7 @@ BACKOFF_BASE_S, BACKOFF_MAX_S = 60.0, 1800.0
 
 def retry_delay(failures: int) -> float:
     """Seconds to wait after the n-th consecutive failure at one head: 1 min, 2, 4, ... capped at 30 min."""
-    return min(BACKOFF_BASE_S * 2 ** (failures - 1), BACKOFF_MAX_S)
+    return min(BACKOFF_BASE_S * 2 ** min(failures - 1, 16), BACKOFF_MAX_S)  # the exponent is bounded: 2 ** 1100 overflows the float conversion
 
 
 DISMISS_LABEL = "review-dismissed"
@@ -65,6 +66,8 @@ class Watcher:
         self.failed = {}     # key -> head sha of a review that failed with a step error (not retried until the head changes)
         self.reviewed = {}   # key -> head sha this process already reviewed (a dry run posts nothing, so GitHub cannot say)
         self.clone_tries = {}  # key -> (head sha, clone_failed count at that head)
+        self.labels = {}     # key -> the PR's labels as last read or written (so a label change needs no extra GET)
+        self.errored = set()  # keys whose `error` label this process set (if setting it failed, `failed` alone keeps the head skipped)
         self.backoff = {}    # key -> (head sha, consecutive retryable failures at that head, clock time of the next attempt)
         self._tick_thread = None
         self.last_tick = clock()  # liveness: the process counts as alive for a full window after start
@@ -115,6 +118,29 @@ class Watcher:
                     self.log.error("skipped", url=url, reason="unexpected error", **self._crash(e))
         self.last_tick = self.clock()
 
+    def _label(self, key: str, state: str) -> None:
+        """Make `state` the only state label of the PR. Never raises and never changes a review's outcome: a failure is a warning.
+        Dry runs (cfg.post false) touch no labels. Stale `reviewing` needs no lease: one orchestrator, so a PR labelled reviewing
+        with no in-flight review of its key in this process is simply reviewed again (and relabelled)."""
+        if not self.cfg.post:
+            return
+        have = tuple(self.labels.get(key, ()))
+        before = [x[len(STATE_PREFIX):] for x in have if x.startswith(STATE_PREFIX) and x[len(STATE_PREFIX):] in STATES]
+        if before == [state]:
+            return
+        try:
+            owner, rest = key.split("/", 1)
+            repo, n = rest.rsplit("#", 1)
+            now, fail = self.deps.github.set_state(owner, repo, int(n), state, have)
+        except Exception as e:  # noqa: BLE001
+            now, fail = have, f"{type(e).__name__}: {e}"
+        self.labels[key] = tuple(now)
+        if fail:
+            self.log.warning("label not set", step="label_set", pr=key, state=state, detail=fail)
+        if STATE_PREFIX + state in now:
+            self.log.info("label state", pr=key, **{"from": ",".join(before) or "none", "to": state})
+            (self.errored.add if state == "error" else self.errored.discard)(key)
+
     def _consider(self, url: str) -> None:
         owner, repo, n = parse_pr_url(url)
         key = f"{owner}/{repo}#{n}".lower()
@@ -126,8 +152,16 @@ class Watcher:
                 self.log.info("skipped", url=url, reason="at capacity")
                 return
         meta = self.deps.github.pr_meta(owner, repo, n, "clone")
+        self.labels[key] = meta.labels
+        err = STATE_PREFIX + "error" in meta.labels
+        if key in self.errored and not err and self.failed.get(key) == meta.head_sha:  # the owner removed the label: retry this head
+            self.failed.pop(key, None)
+            self.errored.discard(key)
+            self.log.info("error label removed, retrying", url=url, head_sha=meta.head_sha[:7])
+        # The error label survives a restart (`failed` does not); a new head (failed holds another sha) is reviewed, as the design says.
         why = ("closed" if meta.state != "open" else "draft" if meta.draft else "dismissed" if DISMISS_LABEL in meta.labels
                else "failed at this head" if self.failed.get(key) == meta.head_sha
+               else "error label" if err and key not in self.failed
                else "reviewed at this head by this process" if self.reviewed.get(key) == meta.head_sha else "")
         wait = self.backoff[key][2] - self.clock() if key in self.backoff and self.backoff[key][0] == meta.head_sha else 0
         if not why and wait > 0:
@@ -159,21 +193,28 @@ class Watcher:
 
     def _run(self, key: str, url: str, head: str = "") -> None:
         try:
+            self._label(key, "reviewing")
             out = self.review(self.cfg, self.deps, url, self.log)
             head = out.head_sha or head
             if out.ok:
                 self.reviewed[key] = out.head_sha
                 self.failed.pop(key, None)
                 self.backoff.pop(key, None)
+                if out.posted:
+                    self._label(key, "findings" if out.counts.get("critical", 0) + out.counts.get("important", 0) else "ready")
             elif out.reason in INFRA_REASONS or (out.reason == "clone_failed" and out.head_sha and self._clone_try(key, out.head_sha) < CLONE_TRIES):
                 if head:
                     self._note_retry(key, head)
-            elif out.head_sha:
-                self.failed[key] = out.head_sha
+                self._label(key, "pending")
+            else:
+                if out.head_sha:
+                    self.failed[key] = out.head_sha
+                self._label(key, "error")
             self.log.info("finished", url=url, ok=out.ok, step=out.step or None, reason=out.reason or None, posted=out.posted,
                           retry=(not out.ok and self.failed.get(key) != head) or None)
         except Exception as e:  # noqa: BLE001 - run_review reports its own failures; this is the last line of defence
             self.log.error("finished", url=url, ok=False, reason="other", **self._crash(e))
+            self._label(key, "pending")  # not remembered, so it is retried: never left as reviewing
         finally:
             with self.lock:
                 self.inflight.pop(key, None)
@@ -188,6 +229,8 @@ class Watcher:
         while self.inflight and self.clock() < end:
             time.sleep(min(0.5, max(end - self.clock(), 0.0)))
         if self.inflight:
+            for key in list(self.inflight):  # abandoned: the next start reviews them again, so they are pending, not reviewing
+                self._label(key, "pending")
             self.log.warning("exiting with reviews running", count=len(self.inflight))  # their sandboxes stay; the next start reviews again
         return 0
 
