@@ -11,6 +11,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from .cancel import CancelToken
 from .deadline import Deadline
 from .errors import StepError
 from .github import PR_URL, STATE_PREFIX, STATES, parse_pr_url
@@ -73,6 +74,9 @@ class Watcher:
             deps.metrics = Metrics()
         if not hasattr(deps, "live"):
             deps.live = set()
+        if not hasattr(deps, "cancels"):
+            deps.cancels = {}
+        self.cancels = deps.cancels  # key -> CancelToken of the review in flight; guarded by lock
         self.metrics = deps.metrics
         if getattr(cfg, "token_expires_at", None) is not None:  # the configured fallback; a header on a later GET overrides it
             self.metrics.set("autoreview_github_token_expiry_timestamp_seconds", cfg.token_expires_at)
@@ -350,6 +354,17 @@ class Watcher:
         seen = self.at_head.get(key)
         return bool(seen and seen[0] == head and self.ticks - seen[1] < REVIEW_RECHECK)
 
+    def _cancel_if_stale(self, key: str, url: str, meta) -> None:
+        """A review is in flight: stop it when the PR no longer wants it (hub Dismiss = the `review-dismissed` label, closed, draft, or a push).
+        Not implemented: `reviewing` removed by someone while `pending` set by someone else; the orchestrator's own label writes (_label, the
+        stop path, _heal) look the same on GitHub, so the owner's change cannot be told apart."""
+        why = ("closed" if meta.state != "open" else "draft" if meta.draft else "dismissed" if DISMISS_LABEL in meta.labels
+               else "stale head" if self.heads.get(key) and meta.head_sha != self.heads[key] else "")
+        with self.lock:
+            tok = self.cancels.get(key)
+            if why and tok and tok.cancel(why):  # False: already asked, or the post began (too late)
+                self.log.info("cancel requested", url=url, why=why, head_sha=meta.head_sha[:7])
+
     def _consider(self, url: str) -> None:
         owner, repo, n = parse_pr_url(url)
         key = f"{owner}/{repo}#{n}".lower()
@@ -358,9 +373,12 @@ class Watcher:
         if pre and pre["gen"] != self.finished.get(key, 0):
             pre = {}  # a review ended since the reads: they are stale, read again
         with self.lock:
-            if key in self.inflight:
-                self.log.info("skipped", url=url, reason="review already running")
-                return
+            running = key in self.inflight
+        if running:
+            self._cancel_if_stale(key, url, self.deps.github.pr_meta(owner, repo, n, "clone"))  # one GET per in-flight PR per tick
+            self.log.info("skipped", url=url, reason="review already running")
+            return
+        with self.lock:
             if len(self.inflight) >= self.max_parallel:
                 self.seen.setdefault(key, ("", self.clock()))  # the queue wait starts when it first has to wait
                 self.log.info("skipped", url=url, reason="at capacity")
@@ -437,6 +455,8 @@ class Watcher:
             if key in self.inflight or len(self.inflight) >= self.max_parallel:
                 return
             self.inflight[key] = None
+            self.cancels[key] = CancelToken()
+            self.heads[key] = meta.head_sha
             self.metrics.set("autoreview_reviews_in_flight", len(self.inflight))
         self.log.info("started", url=url, head_sha=meta.head_sha[:7])
         t = self.spawn(lambda: self._run(key, url, meta.head_sha))
@@ -464,7 +484,9 @@ class Watcher:
             self._status(key, head, RUNNING_CONTEXT, "pending", "running")
             out = self.review(self.cfg, self.deps, url, self.log)
             head = out.head_sha or head
-            if out.ok:
+            if getattr(out, "cancelled", False):  # run_review logged and counted it; nothing is remembered, no `error`, labels stay (the hub owns dismissed)
+                self._status(key, head, RUNNING_CONTEXT, "success", "cancelled")  # so the hub does not show it as running
+            elif out.ok:
                 self.reviewed[key] = out.head_sha
                 self.failed.pop(key, None)
                 self.backoff.pop(key, None)
@@ -483,7 +505,8 @@ class Watcher:
                 self._status(key, head, ERROR_CONTEXT, "error", out.reason)  # binds the error to this head
                 self._status(key, head, RUNNING_CONTEXT, "error", out.reason)  # the hub shows it as a failed review
             self.log.info("finished", url=url, ok=out.ok, step=out.step or None, reason=out.reason or None, posted=out.posted,
-                          retry=(not out.ok and self.failed.get(key) != head) or None)
+                          retry=(not out.ok and not getattr(out, "cancelled", False) and self.failed.get(key) != head) or None,
+                          cancelled=getattr(out, "cancelled", None) or None, why=getattr(out, "why", None) or None)
         except Exception as e:  # noqa: BLE001 - run_review reports its own failures; this is the last line of defence
             self.log.error("finished", url=url, ok=False, reason="other", **self._crash(e))
             self.metrics.failure(slug, "run", "other")
@@ -494,6 +517,7 @@ class Watcher:
             self.finished[key] = self.finished.get(key, 0) + 1
             with self.lock:
                 self.inflight.pop(key, None)
+                self.cancels.pop(key, None)
                 self.metrics.set("autoreview_reviews_in_flight", len(self.inflight))
 
     def run_forever(self) -> int:

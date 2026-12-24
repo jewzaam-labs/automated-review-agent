@@ -59,7 +59,8 @@ def own_sandboxes(listing: str, prefix: str = NAME_PREFIX) -> list:
 
 class Sandbox:
     def __init__(self, runner, log, scanner, deadline: Deadline, name: str, image: str, provider: str, policy: str,
-                 gateway: str = "", sleep=time.sleep, poll_s: float = 30.0):
+                 gateway: str = "", sleep=time.sleep, poll_s: float = 30.0, cancel=None):
+        self.cancel = cancel  # a CancelToken: checked at every poll of wait()
         self.runner, self.log, self.scanner, self.deadline = runner, log, scanner, deadline
         self.name, self.image, self.provider, self.policy = name, image, provider, policy
         self.sleep, self.poll_s = sleep, poll_s
@@ -122,6 +123,8 @@ class Sandbox:
         failures = 0
         t0 = last_beat = self.deadline.clock()
         while True:
+            if self.cancel:
+                self.cancel.check()
             try:
                 st = self.status(token)
                 failures = 0

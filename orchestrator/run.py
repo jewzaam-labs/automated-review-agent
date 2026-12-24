@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import clone as clone_mod
 from . import outputs
+from .cancel import Cancelled, CancelToken
 from .deadline import Deadline
 from .errors import StepError
 from .github import GitHub, parse_pr_url
@@ -57,6 +58,7 @@ class Deps:
     threads: object = None  # factory (runner, scanner, token, deadline) -> Threads; None = the real one
     metrics: object = None  # a Metrics; None = a throwaway one (one-shot runs expose nothing)
     live: set = field(default_factory=set)  # names of the sandboxes this process is using now (the reaper never touches them)
+    cancels: dict = field(default_factory=dict)  # PR key (owner/repo#n, lower case) -> CancelToken of the review in flight; the watcher sets them
 
 
 @dataclass
@@ -69,6 +71,8 @@ class Outcome:
     posted: bool = False
     head_sha: str = ""
     replied: int = 0
+    cancelled: bool = False  # stopped on request (not a failure: no reason, no step); `why` is dismissed|closed|draft|stale head
+    why: str = ""
 
 
 def sandbox_name(repo: str, pr: int, sha: str, prefix: str = "ra-") -> str:
@@ -81,6 +85,7 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
     deadline = Deadline(cfg.deadline_s, deps.clock)
     m = deps.metrics or Metrics()
     slug = f"{owner}/{repo}"
+    tok = getattr(deps, "cancels", {}).get(f"{owner}/{repo}#{pr}".lower()) or CancelToken()
     step = "clone"
     head_sha = ""
     box = None
@@ -105,10 +110,12 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         def begin(name):
             nonlocal step, open_step
             step, open_step = name, True
+            tok.commit() if name == "post" else tok.check()  # step boundary; `post` is the point of no return
             log.info("step start", step=name)
 
         meta = deps.github.pr_meta(owner, repo, pr)
         head_sha = meta.head_sha
+        tok.check()
         log = log.bind(head_sha=meta.head_sha[:7])
         me = cfg.reviewer_login or deps.github.me("clone")
         th = (deps.threads or Threads)(deps.runner, deps.scanner, lambda: cfg.token_for(owner, repo, "post"), deadline)
@@ -128,7 +135,7 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
 
         name = sandbox_name(f"{owner}/{repo}", pr, meta.head_sha, cfg.sandbox_prefix)
         log = log.bind(sandbox=name)  # the failure line must carry what the other lines carry
-        box = Sandbox(deps.runner, log, deps.scanner, deadline, name, cfg.image, cfg.provider, cfg.policy, cfg.gateway, deps.sleep, cfg.poll_s)
+        box = Sandbox(deps.runner, log, deps.scanner, deadline, name, cfg.image, cfg.provider, cfg.policy, cfg.gateway, deps.sleep, cfg.poll_s, tok)
         begin("create")
         deps.live.add(name)  # before create: the reaper compares after listing, so a sandbox it can see is already protected
         try:
@@ -208,6 +215,10 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
             log.info("dry run: nothing posted", would_post=str(would))
         done("post")
         return outcome
+    except Cancelled as e:  # first: it is no failure
+        m.inc("autoreview_reviews_total", repo=slug, result="cancelled")
+        log.info("cancelled", why=e.why, step=step)
+        return Outcome(False, head_sha=head_sha, cancelled=True, why=e.why)
     except StepError as e:
         failed_step_seconds()
         m.failure(slug, e.step, e.reason)
