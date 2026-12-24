@@ -53,6 +53,25 @@ class RunReview(unittest.TestCase):
                 self.assertEqual([(r["level"], r["why"]) for r in rec], [("info", why)])
                 self.assertFalse([r for r in F.records(buf) if r["msg"] == "step failed"])
 
+    def test_boundary_cancel_reports_the_finished_step_and_records_no_sample(self):
+        tok = CancelToken()
+        real = tok.check
+        calls = []
+
+        def check():
+            calls.append(1)
+            if len(calls) == 3:  # meta read, then the strip and create boundaries: cancel at `create`
+                tok.cancel("closed")
+            return real()
+        tok.check = check
+        cfg, deps, log, buf, runner, poster = F.build(tempfile.mkdtemp(), post=True)
+        deps.cancels[KEY] = tok
+        deps.metrics = Metrics()
+        out = run_review(cfg, deps, F.URL, log)
+        self.assertTrue(out.cancelled)
+        self.assertEqual([r["step"] for r in F.records(buf) if r["msg"] == "cancelled"], ["strip"])  # the last finished step, not the one never started
+        self.assertNotIn('step="create"', deps.metrics.render())
+
     def test_cancel_before_the_first_step(self):
         tok = CancelToken()
         tok.cancel("closed")
