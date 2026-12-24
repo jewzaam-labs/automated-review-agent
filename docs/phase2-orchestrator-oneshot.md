@@ -6,21 +6,11 @@
 
 Added after the first cut (see "Parity with the laptop flow" and "Worklist mode" below): open-thread handling and rebuttals, and `--watch`. Still not done (later phases): labels and the `error` rule, lease and reaper, `/metrics` (the `step` and `reason` values are already the metric labels, see below), hub chips. Deployment: [orchestrator-deploy-contract.md](orchestrator-deploy-contract.md).
 
-## Run it by hand (WSL box)
+## How it runs
 
-Needs `openshell` on PATH with the gateway reachable (`kubectl port-forward` on 8080), `git`, `python3`, and `gh` (the plugin's `post-review.py` calls it). The sandbox image and the plugin checkout (`REVIEWS_PLUGIN_DIR`, default `/opt/jewzaam-reviews`; the script is `skills/review/scripts/post-review.py` under it) must exist. The provider (holds the Claude credential in the gateway) must already exist: this tool does not create providers or profiles (run-by-hand.sh did; a standing provider is the Phase 3+ shape).
+Deployed by Argo CD from `setup-k3s` (`gitops/apps/automated-review`), in `--watch` mode. Nobody runs it by hand, in WSL or through `kubectl`: the only input is the worklist ConfigMap (`automated-review-worklist`, hand-edited, one PR URL per line). That ConfigMap is the blast radius: the orchestrator reviews only the listed PRs, which are dummy PRs of no value that may be broken freely. Real PR search (finding PRs without a list) is the next change and replaces the worklist as the input; deployment, the polling loop and the status checks stay as they are.
 
-```bash
-read -rs GITHUB_TOKEN; export GITHUB_TOKEN          # the only place the token comes from
-export OPENSHELL_GATEWAY=k3s OPENSHELL_IMAGE=ghcr.io/<owner>/automated-review-agent-sandbox@sha256:<digest>
-export OPENSHELL_PROVIDER=<existing provider> OPENSHELL_POLICY=$PWD/spike/policy.yaml
-export REVIEWS_PLUGIN_DIR=$HOME/path/to/jewzaam-reviews-marketplace
-export ORCH_WORK_DIR=$HOME/orchestrator-work         # under $HOME: a snap openshell cannot see /tmp
-python3 -m orchestrator --pr https://github.com/<o>/<r>/pull/<n>           # dry run first
-python3 -m orchestrator --pr https://github.com/<o>/<r>/pull/<n> --post    # then for real
-```
-
-Dry run: everything runs, `<work-dir>/<run>/would-post.json` is the payload `post-review.py --dry-run` produced, nothing is posted (the poster's `post` is never called; its `build` only reads GitHub). `--post` posts with `--automated --submit`, then reads the PR's reviews and succeeds only when this account has a review with the `jewzaam-reviews` marker at the head commit. Exit 0 only on success, 1 on a failed review, 2 on bad configuration.
+`--pr <url>` (one-shot) stays in the code as the unit the watch loop calls, and for tests. Posting is on in the deployment (`ORCH_POST=1`); `ORCH_POST=0` makes the watch loop a dry run that writes `<work-dir>/<run>/would-post.json`. A review posts with `--automated --submit`, then reads the PR's reviews and succeeds only when this account has a review with the `jewzaam-reviews` marker at the head commit. Exit 0 only on success, 1 on a failed review, 2 on bad configuration.
 
 ## Flags and environment
 
@@ -100,7 +90,7 @@ Read from `tools/pr-autoreview.ps1` (the repo copy and the live `_claude\tools` 
 - `run-by-hand.sh`'s status script does not check the token file; the ported one does (as `pr-autoreview.py` does), so an old `rc` is never read as this attempt's.
 - `run-by-hand.sh` creates and deletes the provider and profile per run; Phase 2 expects an existing provider (see above).
 - `pr-origin.py` (which session created a PR, from laptop transcripts) has no meaning on the cluster and is not ported. Thread filtering, rebuttals and `sanitize` are ported, see the next section.
-- Not verified here (no network, no openshell in the test environment): the real `openshell` flags (`sandbox list` (plain, no flags), `exec -n ... --env`, `delete`) are taken from `run-by-hand.sh` and `pr-autoreview.py`; the `OPENSHELL_GATEWAY` env selection is from the design. The first by-hand run is the check.
+- Not verified here (no network, no openshell in the test environment): the real `openshell` flags (`sandbox list` (plain, no flags), `exec -n ... --env`, `delete`) are taken from `run-by-hand.sh` and `pr-autoreview.py`; the `OPENSHELL_GATEWAY` env selection is from the design. The first deployed review of a dummy PR is the check (the JSON log lines carry `step` and `reason`).
 - Tests ran on Windows with `python` 3.14; the symlink strip test is skipped there.
 
 ## Tests
