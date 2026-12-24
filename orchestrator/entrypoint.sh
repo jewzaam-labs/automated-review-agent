@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Orchestrator container entrypoint: register the gateway, then run the worklist loop. All other configuration is environment
-# (docs/orchestrator-deploy-contract.md). Required: GITHUB_TOKEN, OPENSHELL_IMAGE, OPENSHELL_PROVIDER; the loop reports what is missing and exits 2.
+# (docs/orchestrator-deploy-contract.md). Required: GITHUB_TOKEN or the GitHub App pair (GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY_FILE; optional
+# GITHUB_APP_INSTALLATION_ID), OPENSHELL_IMAGE, OPENSHELL_PROVIDER; the loop reports what is missing and exits 2.
 set -euo pipefail
 here="$(dirname "$(readlink -f "$0")")"
 # shellcheck source=register-gateway.sh

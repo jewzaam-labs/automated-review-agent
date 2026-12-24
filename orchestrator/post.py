@@ -12,13 +12,16 @@ SCRIPT = ("skills", "review", "scripts", "post-review.py")
 
 
 class Poster:
-    def __init__(self, runner, scanner, plugin_dir: str, python: str = ""):
-        self.runner, self.scanner = runner, scanner
+    def __init__(self, runner, scanner, plugin_dir: str, python: str = "", on_behalf_of=None):
+        """on_behalf_of: a callable returning a login. Set for a GitHub App: post-review.py must not ask GET /user (an installation token cannot),
+        and `--on-behalf-of <bot login>` also makes the bot the account whose earlier posts count for its already-posted check."""
+        self.runner, self.scanner, self.on_behalf_of = runner, scanner, on_behalf_of
         self.script = Path(plugin_dir).joinpath(*SCRIPT)
         self.python = python or sys.executable
 
     def _argv(self, pr_url, sha, findings, extra):
-        return [self.python, "-I", str(self.script), "--pr", pr_url, "--commit", sha, "--findings", str(findings), "--automated", "--submit", *extra]
+        who = ["--on-behalf-of", self.on_behalf_of()] if self.on_behalf_of else []
+        return [self.python, "-I", str(self.script), "--pr", pr_url, "--commit", sha, "--findings", str(findings), "--automated", "--submit", *who, *extra]
 
     def _run(self, argv, token, cwd, timeout, log=None):
         if not self.script.is_file():

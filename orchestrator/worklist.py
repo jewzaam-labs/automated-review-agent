@@ -73,6 +73,11 @@ class Watcher:
         self.metrics = deps.metrics
         if getattr(cfg, "token_expires_at", None) is not None:  # the configured fallback; a header on a later GET overrides it
             self.metrics.set("autoreview_github_token_expiry_timestamp_seconds", cfg.token_expires_at)
+        if getattr(cfg, "tokens", None) is not None:  # GitHub App: the gauge is the real expires_at of the soonest-expiring installation token
+            cfg.tokens.on_mint = lambda exp: exp is not None and self.metrics.set("autoreview_github_token_expiry_timestamp_seconds", exp)
+            exp = cfg.tokens.earliest_expiry()
+            if exp is not None:
+                self.metrics.set("autoreview_github_token_expiry_timestamp_seconds", exp)
         self.prs_seen = set()  # (state, repo) pairs written to autoreview_prs on the previous tick
         deps.github.on_headers = self.metrics.github_headers  # rate limit and token expiry from every response
         deps.github.beat = self._beat  # every finished GitHub request on the tick thread is progress (a PR with many pages is slow, not stuck)
@@ -298,7 +303,7 @@ class Watcher:
         try:
             me = self.cfg.reviewer_login or self.deps.github.me("clone")
             th = (getattr(self.deps, "threads", None) or Threads)(getattr(self.deps, "runner", None), getattr(self.deps, "scanner", None),
-                                                                   self.cfg.token, Deadline(120, self.clock))
+                                                                   lambda: self.cfg.token_for(meta.owner, meta.repo, "post"), Deadline(120, self.clock))
             opened = th.fetch(meta.url, me)
         except Exception as e:  # noqa: BLE001 - cannot tell findings from ready: leave the label alone
             self.log.warning("label not healed, open threads unreadable", step="label_set", pr=key, **self._crash(e))

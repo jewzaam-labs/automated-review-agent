@@ -38,6 +38,11 @@ class Config:
     cleanup: bool = False  # watch mode: remove the whole run directory after each review
     sandbox_prefix: str = "ra-"  # one-shot and by-hand runs; the watch Deployment uses `rw-` so its reaper never touches anyone else's sandbox
     token_expires_at: object = None  # unix time of the token's expiry from ORCH_GITHUB_TOKEN_EXPIRES_AT; the fallback for the expiry gauge
+    tokens: object = None  # GitHub App provider (appauth.AppTokens): when set, `token` is unused and every use asks token_for() at call time
+
+    def token_for(self, owner: str, repo: str, step: str = "clone") -> str:
+        """The GitHub token to use NOW for this repository: a fresh installation token (App) or the static PAT."""
+        return self.tokens.token(owner, repo, step) if self.tokens is not None else self.token
 
 
 @dataclass
@@ -106,7 +111,7 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         head_sha = meta.head_sha
         log = log.bind(head_sha=meta.head_sha[:7])
         me = cfg.reviewer_login or deps.github.me("clone")
-        th = (deps.threads or Threads)(deps.runner, deps.scanner, cfg.token, deadline)
+        th = (deps.threads or Threads)(deps.runner, deps.scanner, lambda: cfg.token_for(owner, repo, "post"), deadline)
         # Findings of earlier reviews still open as threads (laptop flow: `pr-autoreview-threads.py fetch`); a failed read stops the review, never "no threads".
         prior = th.fetch(meta.url, me)
         log.info("open finding threads", count=len(prior))
@@ -114,7 +119,7 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         log = log.bind(run_id=run_id)
         run_dir = cfg.work_dir / run_id
         stage = run_dir / "stage"
-        repo_dir = clone_mod.clone(deps.runner, log, deps.scanner, meta, cfg.token, stage, deadline)
+        repo_dir = clone_mod.clone(deps.runner, log, deps.scanner, meta, cfg.token_for(owner, repo, "clone"), stage, deadline)
         done("clone")
         begin("strip")
         removed = clone_mod.strip_agent_config(repo_dir)
@@ -180,7 +185,7 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         if prior:
             log.info("threads filtered", detail=th.filter(findings, match, prior_file, replies))
             counts = outputs.count_severities(findings)  # what is posted, not what the sandbox produced
-        payload = deps.poster.build(meta.url, meta.head_sha, findings, cfg.token, run_dir / "poster", timeout=deadline.cap(300), log=log)
+        payload = deps.poster.build(meta.url, meta.head_sha, findings, cfg.token_for(owner, repo, "post"), run_dir / "poster", timeout=deadline.cap(300), log=log)
         text = json.dumps(payload)
         hit = deps.scanner.hit(text)
         if hit:
@@ -189,7 +194,7 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         would.write_text(json.dumps(payload, indent=1), encoding="utf-8")
         outcome = Outcome(True, would_post=str(would), counts=counts, head_sha=head_sha)
         if cfg.post:
-            deps.poster.post(meta.url, meta.head_sha, findings, cfg.token, run_dir / "poster", timeout=deadline.cap(300), log=log)
+            deps.poster.post(meta.url, meta.head_sha, findings, cfg.token_for(owner, repo, "post"), run_dir / "poster", timeout=deadline.cap(300), log=log)
             state = deps.github.review_at_head(owner, repo, pr, meta.head_sha, "post", cfg.reviewer_login)
             if not state:
                 raise StepError("post", "post_not_visible", "post-review.py exited 0 but GitHub shows no review at the head commit")

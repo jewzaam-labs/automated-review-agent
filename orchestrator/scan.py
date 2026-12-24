@@ -33,16 +33,17 @@ def b64_variants(raw: bytes) -> set:
 
 class Scanner:
     def __init__(self, secrets=()):
-        self.needles = {}  # needle -> category
+        self.needles = {}  # needle -> category; replaced whole on add (minted tokens arrive while reviews run: readers never see a dict change size)
         for s in secrets:
             if s and len(s) >= MIN_SECRET_LEN:
                 self.add(s)
 
     def add(self, secret: str) -> None:
         raw = secret.encode()
-        self.needles[secret] = "secret value"
+        new = {**self.needles, secret: "secret value"}
         for variant in b64_variants(raw) | b64_variants(b"x-access-token:" + raw):
-            self.needles[variant] = "secret base64"
+            new.setdefault(variant, "secret base64")
+        self.needles = new
 
     def hit(self, text: str):
         """Category of the first hit, or None."""

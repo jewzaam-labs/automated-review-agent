@@ -103,7 +103,26 @@ OpenShell attaches a *provider* to a sandbox: the credential lives in the gatewa
 
 ### GitHub token
 
-One fine-grained personal access token, owned by the bot account, restricted to the allowlisted repositories, stored as a SealedSecret in `setup-k3s`:
+**A GitHub App** (owner ruling 2026-12-24, replacing the fine-grained PAT): short-lived installation tokens, no 50-repository cap, and the reviews are authored by the App's bot account `<app-slug>[bot]`. Its signing key is stored as a SealedSecret in `setup-k3s` and mounted as a file. How it works (all from docs.github.com, read 2026-12-24):
+
+1. The orchestrator signs a JWT with the key: RS256, claims `iat` (60 s in the past, for clock drift), `exp` (no more than 10 minutes ahead; ours is 9 minutes after now) and `iss` (the App's client ID or application ID); sent as `Authorization: Bearer <jwt>` ([generating a JWT](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app)).
+2. `POST /app/installations/{id}/access_tokens` answers an installation token that "will expire after 1 hour", with its `expires_at` ([authenticating as an installation](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)). The id is `GITHUB_APP_INSTALLATION_ID`, or found per owner with `GET /repos/{owner}/{repo}/installation` (JWT) and cached, one installation per owner ([REST: apps](https://docs.github.com/en/rest/apps/apps)).
+3. Installation tokens cannot call `GET /user` (the REST reference marks that endpoint as unavailable to server-to-server tokens: [users](https://docs.github.com/en/rest/users/users)). The reviewer login is therefore `<slug>[bot]`, the slug from `GET /app` (JWT); nothing calls `/user`. `post-review.py` is given `--on-behalf-of <that login>` so that it does not either (plugin change, see the deploy contract).
+4. git over https takes the token as the password of user `x-access-token` (the docs' own `git clone https://x-access-token:TOKEN@github.com/...` form): the basic-auth `extraheader` the clone already sends is that form, unchanged. `gh` takes it as `GH_TOKEN`.
+
+`orchestrator/appauth.py` is the provider. `token(owner, repo)` is asked **at every use** (REST call, clone, poster, the `gh` calls of the thread helper): it returns the cached token until under 10 minutes of its hour remain, then mints a new one, so a review longer than an hour never sends an expired token. Every minted token, each JWT and the key (whole and line by line, re-read at every signing so a rotated mount is covered) are added to the secret scanner at once; nothing is logged. Failures are `github_api_error` with the HTTP status and GitHub's message, never a credential. **Selection rule:** `GITHUB_APP_ID` set (with `GITHUB_APP_PRIVATE_KEY_FILE`) = App mode and `GITHUB_TOKEN` is ignored; neither set = the static PAT in `GITHUB_TOKEN`, exactly as before (kept for the migration).
+
+**RS256 signing: `openssl dgst -sha256 -sign` (Debian `openssl` package in the image).** Python's stdlib cannot sign RSA. Options weighed:
+
+| Option | For | Against |
+|---|---|---|
+| **a. `openssl` CLI** (chosen) | Debian-signed apt package from the base image's own repository, no pip supply chain, about 1 MB; one subprocess per JWT (hourly); only the key's file PATH is in argv, the message goes on stdin, the signature comes back on stdout, so the key never appears in argv, env or logs. The mounted Secret already is a 0400 file: no copy to a tmpfs, no file descriptor juggling. | A subprocess; the file must be readable by uid 10001 (Secret `defaultMode: 0400` plus `fsGroup`). openssl's own error text is never surfaced. |
+| b. `cryptography` wheel | in-process | a large native wheel with dependencies (`cffi`, `pycparser`), hash pins to keep in a requirements file next to `sandbox/requirements.txt`, the 14-day age check on every bump, the key parsed into the Python heap |
+| c. pure-Python RSA | no dependency | hand-written crypto: rejected |
+
+The children (`git`, `gh`, `post-review.py`) are started without `GITHUB_APP_PRIVATE_KEY_FILE`.
+
+Permissions the App needs (repository permissions; the REST reference lists each endpoint's requirement, checked 2026-12-24 for reviews, review-comment replies, issue labels and commit statuses):
 
 | Permission | Why |
 |---|---|
@@ -112,7 +131,7 @@ One fine-grained personal access token, owned by the bot account, restricted to 
 | Issues: write | labels and label events |
 | Commit statuses: write | `automated-review/running` (the hub reads it) and `automated-review/error` (binds the error state to a head) |
 
-It expires and must be rotated. Expiry is a metric with an alert (below), not a log line.
+Metadata: read is added by GitHub itself. Installation tokens expire after an hour and are never stored. The PAT path (`GITHUB_TOKEN` with the same permissions) still works while `GITHUB_APP_ID` is unset; it expires and must be rotated, expiry is a metric with an alert (below), not a log line.
 
 ### Orchestrator identity at the gateway
 
@@ -148,7 +167,7 @@ Note: `clone_failed` covers git fetch failures, which may be transient network; 
 
 Anything else (error text, exception messages, PR numbers, branch names, SHAs, attempt tokens) is never a label value; it goes in the log line only (see Logging). An unrecognised failure is counted as `other` and logged in full detail, and a recurring `other` is the signal to add a reason to the set. A test in Phase 3 fails if a failure path emits a label value outside the set.
 
-The token expiry gauge comes from the `github-authentication-token-expiration` response header when GitHub returns it (unverified; the header wins when present), and otherwise from an expiry date kept next to the SealedSecret in the Application's config, passed as `ORCH_GITHUB_TOKEN_EXPIRES_AT` (ISO date or RFC3339 timestamp). Either way the metric exists. `autoreview_last_poll_success_timestamp_seconds` is the worklist being read and listed; a listed PR (or its status) that cannot be read does not stop it, it is counted in `autoreview_pr_read_failures_total`. `autoreview_prs` series of a repo that left the worklist (or of an emptied list) are written as 0 on the next tick.
+In App mode the token expiry gauge is the real `expires_at` of the installation token (the soonest of the cached ones), set at every mint. It sawtooths between 1 hour and 10 minutes, so the 14-day and 3-day alerts do not apply; alert instead when the gauge is in the past (no fresh token could be minted). In PAT mode the gauge comes from the `github-authentication-token-expiration` response header when GitHub returns it (unverified; the header wins when present), and otherwise from an expiry date kept next to the SealedSecret in the Application's config, passed as `ORCH_GITHUB_TOKEN_EXPIRES_AT` (ISO date or RFC3339 timestamp). Either way the metric exists. `autoreview_last_poll_success_timestamp_seconds` is the worklist being read and listed; a listed PR (or its status) that cannot be read does not stop it, it is counted in `autoreview_pr_read_failures_total`. `autoreview_prs` series of a repo that left the worklist (or of an emptied list) are written as 0 on the next tick.
 
 Alerts (`PrometheusRule`, shipped with the Application): token expires in under 14 days (warning) and under 3 days (critical); no successful poll for 15 minutes; gateway unreachable for 10 minutes; any PR in `error` for over an hour; a review in flight longer than the deadline; failure rate above a threshold.
 
