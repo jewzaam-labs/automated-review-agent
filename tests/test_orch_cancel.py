@@ -135,7 +135,7 @@ class WatcherCancel(W.Base):
                 self.assertEqual(w.reviewed, {})
                 self.assertEqual(w.backoff, {})
                 self.assertNotIn((1, "error"), self.gh.writes)
-                self.assertEqual(self.gh.statuses[("s1", "automated-review/running")], ("success", "cancelled"))
+                self.assertEqual(self.gh.statuses[("s1", "automated-review/running")], ("success", "stopped"))
                 self.assertNotIn(("s1", "automated-review/error"), self.gh.statuses)
                 self.assertEqual(w.cancels, {})
                 self.assertEqual(self.msgs("finished")[-1].get("cancelled"), True)
