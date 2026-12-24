@@ -216,6 +216,7 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         done("post")
         return outcome
     except Cancelled as e:  # first: it is no failure
+        failed_step_seconds()  # a stop mid-step is a sample of that step too, or the histogram favours reviews that completed
         m.inc("autoreview_reviews_total", repo=slug, result="cancelled")
         log.info("cancelled", why=e.why, step=step)
         return Outcome(False, head_sha=head_sha, cancelled=True, why=e.why)

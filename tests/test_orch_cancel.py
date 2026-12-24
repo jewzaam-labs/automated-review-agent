@@ -48,6 +48,7 @@ class RunReview(unittest.TestCase):
                 self.assertEqual((poster.build_calls, poster.post_calls), (0, 0))
                 self.assertEqual(deps.live, set())
                 self.assertIn('autoreview_reviews_total{repo="other",result="cancelled"} 1', deps.metrics.render())
+                self.assertIn('autoreview_review_duration_seconds_count{repo="other",step="run"} 1', deps.metrics.render())  # the step the cancel stopped is observed
                 rec = [r for r in F.records(buf) if r["msg"] == "cancelled"]
                 self.assertEqual([(r["level"], r["why"]) for r in rec], [("info", why)])
                 self.assertFalse([r for r in F.records(buf) if r["msg"] == "step failed"])
