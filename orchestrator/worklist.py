@@ -358,8 +358,9 @@ class Watcher:
         """A review is in flight: stop it when the PR no longer wants it (hub Dismiss = the `review-dismissed` label, closed, draft, or a push).
         Not implemented: `reviewing` removed by someone while `pending` set by someone else; the orchestrator's own label writes (_label, the
         stop path, _heal) look the same on GitHub, so the owner's change cannot be told apart."""
+        head = self.heads.get(key)  # one read: the review thread pops it when it finishes
         why = ("closed" if meta.state != "open" else "draft" if meta.draft else "dismissed" if DISMISS_LABEL in meta.labels
-               else "stale head" if self.heads.get(key) and meta.head_sha != self.heads[key] else "")
+               else "stale head" if head and meta.head_sha != head else "")
         with self.lock:
             tok = self.cancels.get(key)
             if why and tok and tok.cancel(why):  # False: already asked, or the post began (too late)

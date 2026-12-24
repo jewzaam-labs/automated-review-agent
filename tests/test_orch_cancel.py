@@ -174,6 +174,19 @@ class WatcherCancel(W.Base):
         self.assertFalse(w.cancels["o/r#1"].why)
         self.assertEqual(self.msgs("cancel requested"), [])
 
+    def test_head_dropped_by_the_finishing_review_between_reads_is_not_an_error(self):
+        class Racy(dict):  # the review thread's pop lands right after the first read
+            def get(self, k, d=None):
+                v = super().get(k, d)
+                self.pop(k, None)
+                return v
+
+        w = self.start()
+        w.heads = Racy(w.heads)
+        self.gh.set(1, sha="s2")
+        w.tick()  # must not raise KeyError
+        self.assertEqual(w.cancels["o/r#1"].why, "stale head")
+
 
 if __name__ == "__main__":
     unittest.main()
