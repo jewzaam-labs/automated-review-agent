@@ -3,7 +3,7 @@
 # root as the build context; the cluster pulls it by digest. Contract for the deployer: docs/orchestrator-deploy-contract.md.
 
 # Same plugin commit as sandbox/Containerfile: the review (sandbox) and the post step (here) must come from one version. Bump both together.
-ARG REVIEWS_SHA=33148b0a6b7599df10ad8997d993ba86869dd306
+ARG REVIEWS_SHA=49e292c36fdea60e6b28f16475e6170579ed7163
 # OpenShell CLI = the gateway's appVersion (the CLI has no version negotiation, skew shows up as per-RPC errors). Release v0.1.13 of NVIDIA/OpenShell.
 ARG OPENSHELL_VERSION=0.1.13
 # sha256 of openshell-x86_64-unknown-linux-musl.tar.gz: equal to the release's openshell-checksums-sha256.txt and to the digest in the GitHub release API (checked 2026-12-23).
