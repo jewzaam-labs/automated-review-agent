@@ -163,6 +163,20 @@ class Tokens(unittest.TestCase):
             self.assertEqual(sc.hit("log " + t), "secret value")
             self.assertEqual(sc.hit(F.b64("x-access-token:" + t)), "secret base64")
 
+    def test_expired_tokens_and_jwts_leave_the_scanner_so_it_stays_bounded(self):
+        sc = Scanner([])
+        p, clock, api = self.mk(scanner=sc)
+        a = p.token("o", "r")
+        j = p.jwt()
+        base = len(sc.needles)
+        for _ in range(5):
+            clock.t += 3600  # past the hour of the previous token and the 10 minutes of the previous JWT
+            p.token("o", "r")
+            p.jwt()
+        self.assertLessEqual(len(sc.needles), base + 60)  # a handful of live secrets, not one more dozen per mint
+        self.assertNotIn(a, sc.needles)  # expired token dropped
+        self.assertNotIn(j, sc.needles)
+
     def test_failures_are_github_api_error_with_detail_and_no_secret(self):
         for kw, text in (({"install_status": 404}, "installation answered 404"), ({"token_status": 401}, "access_tokens answered 401")):
             clock = Clock()
