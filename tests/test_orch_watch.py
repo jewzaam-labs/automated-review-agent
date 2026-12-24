@@ -132,6 +132,7 @@ class Ticks(Base):
         for reason in ("gateway_unreachable", "github_api_error"):
             self.outcomes[1] = Outcome(False, "create", reason, head_sha="s1")
             w.tick()
+            self.now[0] += 60  # past the first backoff step
         self.assertEqual(self.calls, [1, 1])
         self.assertTrue(all(r["retry"] for r in self.msgs("finished")))
 

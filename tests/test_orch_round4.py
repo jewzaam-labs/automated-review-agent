@@ -15,6 +15,7 @@ class CloneRetry(W.Base):  # I0
         w = self.watcher([W.U % 1])
         for _ in range(6):
             w.tick()
+            self.now[0] += 3600  # past any backoff step
         self.assertEqual(self.calls, [1, 1, 1])  # CLONE_TRIES, then remembered
         self.assertTrue(self.msgs("finished")[0]["retry"])
         self.assertIsNone(self.msgs("finished")[-1].get("retry"))
