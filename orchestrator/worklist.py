@@ -485,7 +485,7 @@ class Watcher:
             out = self.review(self.cfg, self.deps, url, self.log)
             head = out.head_sha or head
             if getattr(out, "cancelled", False):  # run_review logged and counted it; nothing is remembered, no `error`, labels stay (the hub owns dismissed)
-                self._status(key, head, RUNNING_CONTEXT, "success", "cancelled")  # so the hub does not show it as running
+                self._status(key, head, RUNNING_CONTEXT, "success", "stopped")  # so the hub does not show it as running
             elif out.ok:
                 self.reviewed[key] = out.head_sha
                 self.failed.pop(key, None)
