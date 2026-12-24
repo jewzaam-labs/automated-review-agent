@@ -86,6 +86,7 @@ class Watcher:
         self.errored = set()  # keys whose `error` label this process set (if setting it failed, `failed` alone keeps the head skipped)
         self.backoff = {}    # key -> (head sha, consecutive retryable failures at that head, clock time of the next attempt)
         self.seen = {}       # key -> (head sha or "", clock time it was first due / waiting): the queue wait
+        self.side = {}       # (kind, key) -> (head sha + labels it failed at, consecutive failures, clock time of the next attempt): per-tick side effects
         self.heads = {}      # key -> head sha of the review in flight (for the statuses)
         self.ticks = 0
         self.gateway_ok = True
@@ -231,16 +232,30 @@ class Watcher:
             else:
                 self.log.warning("status not set", step="label_set", pr=key, context=context, detail=fail)
 
-    def _label(self, key: str, state: str) -> None:
+    def _backing_off(self, kind: str, key: str, ident) -> bool:
+        """A side effect (heal, error-label repair, error status read) that failed at this (head, labels) waits `retry_delay` before the next try."""
+        e = self.side.get((kind, key))
+        return bool(e and e[0] == ident and e[2] > self.clock())
+
+    def _side(self, kind: str, key: str, ident, ok: bool) -> None:
+        """Record the outcome: success clears; a failure doubles the wait. A new head or changed labels (the ident) restart the count."""
+        e = self.side.get((kind, key))
+        if ok:
+            self.side.pop((kind, key), None)
+            return
+        n = (e[1] if e and e[0] == ident else 0) + 1
+        self.side[(kind, key)] = (ident, n, self.clock() + retry_delay(n))
+
+    def _label(self, key: str, state: str) -> bool:
         """Make `state` the only state label of the PR. Never raises and never changes a review's outcome: a failure is a warning.
         Dry runs (cfg.post false) touch no labels. Stale `reviewing` needs no lease: one orchestrator, so a PR labelled reviewing
         with no in-flight review of its key in this process is simply reviewed again (and relabelled)."""
         if not self.cfg.post:
-            return
+            return True
         have = tuple(self.labels.get(key, ()))
         before = [x[len(STATE_PREFIX):] for x in have if x.startswith(STATE_PREFIX) and x[len(STATE_PREFIX):] in STATES]
         if before == [state]:
-            return
+            return True
         try:
             owner, repo, n = self._split(key)
             now, fail = self.deps.github.set_state(owner, repo, n, state, have)
@@ -252,13 +267,17 @@ class Watcher:
         if STATE_PREFIX + state in now:
             self.log.info("label state", pr=key, **{"from": ",".join(before) or "none", "to": state})
             (self.errored.add if state == "error" else self.errored.discard)(key)
+        return not fail
 
     def _heal(self, key: str, meta) -> None:
         """A review exists at this head (on GitHub or made by this process) but the PR has no ready/findings label: a final label write failed,
         the review predates the labels, or `reviewing`/`pending` was left behind. Set `findings` when this account still has open finding threads,
         else `ready`. Never for an in-flight PR; a failed thread read leaves the label alone. Not called for closed/draft/dismissed PRs: their
-        label is intentionally untouched. Dry runs touch nothing."""
+        label is intentionally untouched. Dry runs touch nothing. A failed fetch or label write backs off (retry_delay) per head and labels."""
         if not self.cfg.post or any(STATE_PREFIX + s in meta.labels for s in ("ready", "findings")):
+            return
+        ident = (meta.head_sha, tuple(sorted(meta.labels)))
+        if self._backing_off("heal", key, ident):
             return
         with self.lock:
             if key in self.inflight:
@@ -270,8 +289,9 @@ class Watcher:
             opened = th.fetch(meta.url, me)
         except Exception as e:  # noqa: BLE001 - cannot tell findings from ready: leave the label alone
             self.log.warning("label not healed, open threads unreadable", step="label_set", pr=key, **self._crash(e))
+            self._side("heal", key, ident, False)
             return
-        self._label(key, "findings" if opened else "ready")
+        self._side("heal", key, ident, self._label(key, "findings" if opened else "ready"))
 
     def _consider(self, url: str) -> None:
         owner, repo, n = parse_pr_url(url)
@@ -300,14 +320,21 @@ class Watcher:
                else "reviewed at this head by this process" if self.reviewed.get(key) == meta.head_sha else "")
         if why == "error label" and not self.status_denied and self.cfg.post:
             # The label carries no head: it blocks only a head that has the error status. Otherwise it is stale (a restart, then a push): review.
+            ident = (meta.head_sha, tuple(sorted(meta.labels)))
             try:
-                if not self.deps.github.has_status(owner, repo, meta.head_sha, ERROR_CONTEXT, "error"):
+                if self._backing_off("status", key, ident):
+                    pass  # the status read keeps failing: the label keeps blocking without a call per tick
+                elif not self.deps.github.has_status(owner, repo, meta.head_sha, ERROR_CONTEXT, "error"):
                     why, stale_err = "", True
                     self.log.info("stale error label, reviewing", url=url, head_sha=meta.head_sha[:7])
+                    self._side("status", key, ident, True)
+                else:
+                    self._side("status", key, ident, True)
             except Exception as e:  # noqa: BLE001 - cannot tell: keep the old behaviour (the label blocks)
                 step, reason = (e.step, e.reason) if isinstance(e, StepError) else ("clone", "other")
                 self.metrics.inc("autoreview_pr_read_failures_total", step=step, reason=reason)
                 self.log.warning("error status unreadable, label kept", url=url, **self._crash(e))
+                self._side("status", key, ident, False)
         wait = self.backoff[key][2] - self.clock() if key in self.backoff and self.backoff[key][0] == meta.head_sha else 0
         if not why and wait > 0:
             self.seen.pop(key, None)  # not due: no queue wait is running
@@ -321,7 +348,9 @@ class Watcher:
             if why in ("already reviewed at head", "reviewed at this head by this process") and (not err or stale_err):
                 self._heal(key, meta)
             elif why == "failed at this head" and not err:  # the `error` label write failed earlier: the state must not stay false
-                self._label(key, "error")
+                ident = (meta.head_sha, tuple(sorted(meta.labels)))
+                if not self._backing_off("error", key, ident):
+                    self._side("error", key, ident, self._label(key, "error"))
             return
         first = self.seen.get(key)
         if not (first and first[0] == meta.head_sha and first[0]):  # the wait starts when it is due for THIS head
@@ -401,10 +430,10 @@ class Watcher:
         while self.inflight and self.clock() < end:
             time.sleep(min(0.5, max(end - self.clock(), 0.0)))
         if self.inflight:
+            # no `cancelled` count: the process exits before a scrape could read it; the warning below carries the count to the logs
             for key in list(self.inflight):  # abandoned: the next start reviews them again, so they are pending, not reviewing
                 self._label(key, "pending")
                 self._status(key, self.heads.get(key, ""), RUNNING_CONTEXT, "success", "stopped")
-                self.metrics.inc("autoreview_reviews_total", repo=key.rsplit("#", 1)[0], result="cancelled")
             self.log.warning("exiting with reviews running", count=len(self.inflight))  # their sandboxes stay; the next start reviews again
         return 0
 
