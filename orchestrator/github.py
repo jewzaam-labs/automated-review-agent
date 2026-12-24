@@ -17,6 +17,14 @@ REPO_PATH = re.compile(r"^/repos/([^/?]+)/([^/?]+)")
 MARKER = "jewzaam-reviews"  # in the body of every review the plugin posts
 
 
+def bare_login(login) -> str:
+    """The one comparable form of an account login: REST names a GitHub App's account `<slug>[bot]`, GraphQL `author.login` may omit the suffix
+    (unverified, docs.github.com does not say), and logins are case-insensitive. Every login comparison goes through this
+    (tools/pr-autoreview-threads.py has the same rule for the thread helper)."""
+    s = str(login or "").strip().lower()
+    return s[:-5] if s.endswith("[bot]") else s
+
+
 @dataclass
 class PRMeta:
     owner: str
@@ -190,12 +198,12 @@ class GitHub:
 
     def review_at_head(self, owner, repo, number, sha, step: str = "post", login: str = ""):
         """The state of this account's automated review at sha, or None. login: the reviewer account (default: the token's own)."""
-        me = (login or self.me(step)).lower()
+        me = bare_login(login or self.me(step))
         page = 1
         while page <= 20:
             rows = self.get(f"/repos/{owner}/{repo}/pulls/{number}/reviews?per_page=100&page={page}", step)
             for r in rows:
-                if (str((r.get("user") or {}).get("login")).lower() == me and r.get("commit_id") == sha
+                if (bare_login((r.get("user") or {}).get("login")) == me and r.get("commit_id") == sha
                         and MARKER in str(r.get("body") or "") and str(r.get("state")).upper() in DONE_STATES):
                     return str(r["state"]).upper()
             if len(rows) < 100:
