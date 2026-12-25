@@ -350,7 +350,7 @@ class Watcher:
             if key in self.inflight:
                 return
         try:
-            me = self.cfg.reviewer_login or self.deps.github.me("clone")
+            me = self.cfg.reviewer_login or self.deps.github.reviewer("clone")
             th = (getattr(self.deps, "threads", None) or Threads)(getattr(self.deps, "runner", None), getattr(self.deps, "scanner", None),
                                                                    lambda: self.cfg.token_for(meta.owner, meta.repo, "post"), Deadline(120, self.clock))
             opened = th.fetch(meta.url, me)

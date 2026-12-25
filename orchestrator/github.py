@@ -15,6 +15,7 @@ STATE_PREFIX = "automated-review/"  # the hub's REVIEW_LABEL_PREFIX
 STATES = ("pending", "reviewing", "ready", "findings", "error")  # the hub's ReviewLabel
 REPO_PATH = re.compile(r"^/repos/([^/?]+)/([^/?]+)")
 MARKER = "jewzaam-reviews"  # in the body of every review the plugin posts
+ANY_BOT = "type:Bot"  # the reviewer "login" in App mode: ownership is the Bot account type + marker, not a login string (no login contains ':')
 
 
 def bare_login(login) -> str:
@@ -105,6 +106,7 @@ class GitHub:
         self._pat, self._tokens = token, tokens
         self._http, self._api = http, api
         self._me = ""
+        self._observed, self._noted = "", False  # App mode: the REST login seen on our own review
         self.beat = lambda: None  # the watcher sets this: called after every GET (liveness)
         self.on_headers = lambda headers, read: None  # the watcher sets this: response headers of every call (metrics); read = a GET
 
@@ -191,20 +193,41 @@ class GitHub:
             raise StepError(step, "github_api_error", "unexpected pull request JSON shape")
 
     def me(self, step: str = "post") -> str:
+        """The account to name in `--on-behalf-of`: the login seen on our own review once known, else (App) `<GET /app slug>[bot]`, else GET /user."""
+        if self._observed:
+            return self._observed
         if not self._me:  # the token's own account does not change while the process runs
             login = self._tokens.login(step) if self._tokens is not None else None  # an App: <slug>[bot]; installation tokens cannot call /user
             self._me = login or str(self.get("/user", step).get("login") or "")
         return self._me
 
+    def reviewer(self, step: str = "clone") -> str:
+        """What the thread helper compares authors with: ANY_BOT in App mode (the slug login need not be the account's real login), else `me`."""
+        return ANY_BOT if self._tokens is not None else self.me(step)
+
+    def identity_note(self):
+        """(slug-derived login, observed login) once, the first time they were learned to differ or be seen; else None. For one log line."""
+        if self._observed and not self._noted:
+            self._noted = True
+            return self._tokens.login("post"), self._observed
+        return None
+
     def review_at_head(self, owner, repo, number, sha, step: str = "post", login: str = ""):
-        """The state of this account's automated review at sha, or None. login: the reviewer account (default: the token's own)."""
-        me = bare_login(login or self.me(step))
+        """The state of this account's automated review at sha, or None. login: the reviewer account (default: the token's own).
+        App mode without a login: any Bot-type account's marker review counts (shortcut: another bot app using the plugin on the same PR also counts)
+        and its REST login is remembered for `--on-behalf-of`. An explicit login (or PAT mode) is compared as before."""
+        by_type = not login and self._tokens is not None
+        me = bare_login(login or self.me(step))  # in App mode: the slug-derived login still counts (a REST row without `type`)
         page = 1
         while page <= 20:
             rows = self.get(f"/repos/{owner}/{repo}/pulls/{number}/reviews?per_page=100&page={page}", step)
             for r in rows:
-                if (bare_login((r.get("user") or {}).get("login")) == me and r.get("commit_id") == sha
+                u = r.get("user") or {}
+                ours = bare_login(u.get("login")) == me or (by_type and u.get("type") == "Bot")
+                if (ours and r.get("commit_id") == sha
                         and MARKER in str(r.get("body") or "") and str(r.get("state")).upper() in DONE_STATES):
+                    if by_type and not self._observed and u.get("login"):
+                        self._observed = str(u["login"])
                     return str(r["state"]).upper()
             if len(rows) < 100:
                 return None
