@@ -124,6 +124,7 @@ def main(argv=None, deps=None, stream=None) -> int:
                  recipe_poll_s, a.keep_sandbox, post, _env("REVIEWS_PLUGIN_DIR", "/opt/jewzaam-reviews"), _env("ORCH_REVIEWER_LOGIN"))
     cfg.tokens = tokens
     cfg.cleanup = watching
+    cfg.review_request_login = reviewer
     cfg.token_expires_at = expires_at
     if watching:  # the Deployment owns the `rw-` names: its reaper never touches a one-shot or by-hand (`ra-`) sandbox
         cfg.sandbox_prefix = WATCH_PREFIX

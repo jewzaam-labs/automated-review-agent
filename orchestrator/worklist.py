@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .cancel import CancelToken
 from .deadline import Deadline
 from .errors import StepError
-from .github import PR_URL, STATE_PREFIX, STATES, parse_pr_url
+from .github import PR_URL, STATE_PREFIX, STATES, bare_login, parse_pr_url
 from .metrics import Metrics
 from .run import run_review
 from .sandbox import openshell_env, own_sandboxes
@@ -521,7 +521,7 @@ class Watcher:
             self.heads[key] = meta.head_sha
             self.metrics.set("autoreview_reviews_in_flight", len(self.inflight))
         self.log.info("started", url=url, head_sha=meta.head_sha[:7])
-        t = self.spawn(lambda: self._run(key, url, meta.head_sha))
+        t = self.spawn(lambda: self._run(key, url, meta.head_sha, meta))
         with self.lock:
             if key in self.inflight:
                 self.inflight[key] = t
@@ -535,7 +535,30 @@ class Watcher:
         n = (self.backoff[key][1] if key in self.backoff and self.backoff[key][0] == head else 0) + 1  # a new head restarts the count
         self.backoff[key] = (head, n, self.clock() + retry_delay(n))
 
-    def _run(self, key: str, url: str, head: str = "") -> None:
+    def _request_owner(self, key: str, meta, head: str) -> None:
+        """A review ended `ready` and was posted: ask ORCH_REVIEW_REQUESTED_LOGIN to review (the PR's author may be no collaborator, so the
+        agent could not at open). Skipped when empty, the author, already requested (from this review's PR read) or approved at head (one GET).
+        Only at the moment a review finishes here; a PR found already `ready` at start is not asked. Never raises, never touches the label."""
+        login = self.cfg.review_request_login
+        if not login or meta is None or not self.cfg.post:
+            return
+        who = bare_login(login)
+        if who == bare_login(meta.author) or who in {bare_login(x) for x in meta.requested}:
+            return
+        try:
+            owner, repo, n = self._split(key)
+            if self.deps.github.approved_at(owner, repo, n, head, login):
+                return
+            fail = self.deps.github.request_review(owner, repo, n, login)
+        except Exception as e:  # noqa: BLE001
+            fail = f"{type(e).__name__}: {e}"
+        self.metrics.inc("autoreview_review_requests_total", repo=key.rsplit("#", 1)[0], result="failed" if fail else "requested")
+        if fail:
+            self.log.warning("review not requested", step="review_request", pr=key, detail=fail)
+        else:
+            self.log.info("review requested", pr=key, reviewer=login)
+
+    def _run(self, key: str, url: str, head: str = "", meta=None) -> None:
         slug = key.rsplit("#", 1)[0]
         try:
             first = self.seen.pop(key, None)
@@ -553,7 +576,10 @@ class Watcher:
                 self.failed.pop(key, None)
                 self.backoff.pop(key, None)
                 if out.posted:
-                    self._label(key, "findings" if out.counts.get("critical", 0) + out.counts.get("important", 0) else "ready")
+                    found = out.counts.get("critical", 0) + out.counts.get("important", 0)
+                    self._label(key, "findings" if found else "ready")
+                    if not found:
+                        self._request_owner(key, meta, head)
                 self._status(key, head, RUNNING_CONTEXT, "success", "done" if out.posted else "dry run")
             elif out.reason in INFRA_REASONS or (out.reason == "clone_failed" and out.head_sha and self._clone_try(key, out.head_sha) < CLONE_TRIES):
                 if head:

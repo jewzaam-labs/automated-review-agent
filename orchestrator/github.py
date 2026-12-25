@@ -63,6 +63,8 @@ class PRMeta:
     head_repo: str
     url: str
     labels: tuple = ()
+    author: str = ""  # the PR author's login
+    requested: tuple = ()  # logins of the users whose review is requested now
 
 
 def parse_pr_url(url: str):
@@ -218,7 +220,9 @@ class GitHub:
             return PRMeta(owner, repo, number, str(head["sha"]), str(d["base"]["ref"]), str(d.get("title") or ""),
                           str(d.get("body") or ""), str(d["state"]), bool(d.get("draft")),
                           str(((head.get("repo") or {}).get("full_name")) or ""), f"https://github.com/{owner}/{repo}/pull/{number}",
-                          tuple(str(x.get("name")) for x in (d.get("labels") or []) if isinstance(x, dict)))
+                          tuple(str(x.get("name")) for x in (d.get("labels") or []) if isinstance(x, dict)),
+                          str((d.get("user") or {}).get("login") or ""),
+                          tuple(str(x.get("login")) for x in (d.get("requested_reviewers") or []) if isinstance(x, dict)))
         except (KeyError, TypeError, AttributeError):
             raise StepError(step, "github_api_error", "unexpected pull request JSON shape")
 
@@ -255,6 +259,18 @@ class GitHub:
             if bare_login((r.get("user") or {}).get("login")) == me and self._done_at(r, sha):
                 return str(r["state"]).upper()
         return None
+
+    def approved_at(self, owner, repo, number, sha, login: str, step: str = "post") -> bool:
+        """Whether `login` has an APPROVED review at sha (one GET per 100 reviews). Raises StepError like get()."""
+        who = bare_login(login)
+        return any(bare_login((r.get("user") or {}).get("login")) == who and r.get("commit_id") == sha and str(r.get("state")).upper() == "APPROVED"
+                   for r in self._reviews(owner, repo, number, step))
+
+    def request_review(self, owner: str, repo: str, number: int, login: str) -> str:
+        """Request a review from `login` (needs Pull requests: write; 201 on success). Returns "" or the failure text; never raises."""
+        path = f"/repos/{owner}/{repo}/pulls/{number}/requested_reviewers"
+        status, body = self._write("POST", path, {"reviewers": [login]})
+        return "" if status in (200, 201) else f"POST /repos/{owner}/{repo}/pulls/<n>/requested_reviewers answered {status}{_message(body)}"
 
     def review_by_run(self, owner, repo, number, sha, tag: str, step: str = "post"):
         """(state, author login) of the Bot review at sha carrying the marker and OUR run tag (the plugin's `(run <run_id>)`), or None.

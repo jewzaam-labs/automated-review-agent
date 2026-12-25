@@ -10,6 +10,7 @@ from .errors import REASONS, STEPS
 from .github import STATES
 
 RESULTS = ("posted", "failed", "cancelled")
+REQUEST_RESULTS = ("requested", "failed")
 SEVERITIES = ("critical", "important", "suggestion", "needs-review")
 # The `X-RateLimit-Resource` values GitHub documents; anything else is `other`.
 RESOURCES = ("core", "search", "graphql", "code_search", "integration_manifest", "source_import", "code_scanning_upload",
@@ -28,6 +29,7 @@ SPEC = {
     "autoreview_review_duration_seconds": ("histogram", "Seconds spent in a review step", {"repo": None, "step": REVIEW_STEPS}, SLOW),
     "autoreview_reviews_in_flight": ("gauge", "Reviews running now", {}, ()),
     "autoreview_queue_wait_seconds": ("histogram", "Seconds from first seen (pending) to reviewing", {}, SLOW),
+    "autoreview_review_requests_total": ("counter", "Review requests to ORCH_REVIEW_REQUESTED_LOGIN after a ready review", {"repo": None, "result": REQUEST_RESULTS}, ()),
     "autoreview_findings_total": ("counter", "Findings in posted reviews", {"repo": None, "severity": SEVERITIES}, ()),
     "autoreview_sandbox_create_seconds": ("histogram", "Seconds to create a sandbox", {}, CREATE),
     "autoreview_last_poll_success_timestamp_seconds": ("gauge", "Unix time of the last tick that read and listed the worklist", {}, ()),
