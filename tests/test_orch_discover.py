@@ -28,6 +28,7 @@ class FakeSearchGH:
         self.calls, self.queries, self.owners_used = [], [], []
         self.fail_search = self.fail_pulls = self.incomplete = self.fail_install = False
         self.installs = {}  # owner -> full names its installation can access (App mode)
+        self.selection = {}  # owner -> "all" (default "selected")
         self.leak_owner = False  # answer even for PRs outside the queried owner (the code must still drop them)
 
     def add(self, owner, repo, n, **kw):
@@ -46,7 +47,7 @@ class FakeSearchGH:
                 raise StepError(step, "github_api_error", "GET /installation/repositories answered 500")
             page = int(re.search(r"&page=(\d+)", path).group(1))
             names = self.installs[owner]
-            return {"total_count": len(names), "repository_selection": "selected",
+            return {"total_count": len(names), "repository_selection": self.selection.get(owner, "selected"),
                     "repositories": [{"full_name": n} for n in names[(page - 1) * 100:page * 100]]}
         m = re.match(r"/repos/([^/]+)/([^/]+)/pulls\?", path)
         if m:
@@ -66,6 +67,7 @@ class FakeSearchGH:
         self.queries.append(q)
         terms = q.split()
         user = next((t[5:] for t in terms if t.startswith("user:")), None)
+        repos = {t[5:].lower() for t in terms if t.startswith("repo:")}  # several repo: qualifiers are OR-ed
 
         def ok(p):
             if "is:pr" not in terms or "is:open" not in terms:
@@ -77,6 +79,8 @@ class FakeSearchGH:
             if any(t.startswith("-label:") and t[7:] in p["labels"] for t in terms):
                 return False
             if user and p["owner"].lower() != user.lower() and not self.leak_owner:
+                return False
+            if repos and f"{p['owner']}/{p['repo']}".lower() not in repos:
                 return False
             rules = [t for t in terms if t.startswith(("review-requested:", "author:", "label:"))]
             hit = False
@@ -111,7 +115,7 @@ class InstallationRepos(Base):
     """App mode: only PRs of repositories the owner's installation can access are listed."""
 
     def test_selected_repos_filter_and_count(self):
-        self.gh.installs = {"o": ["O/in"]}  # case-insensitive
+        self.gh.installs, self.gh.selection = {"o": ["O/in"]}, {"o": "all"}  # case-insensitive; "all" searches user:o, so the guard does the dropping
         self.gh.add("o", "in", 1, labels=("automated-review",), requested=("rev",))  # matches two rules: counted dropped once per rule
         self.gh.add("o", "out", 2, labels=("automated-review",), requested=("rev",))
         d = self.disc(reviewer="rev", app_mode=True)
@@ -161,6 +165,47 @@ class InstallationRepos(Base):
         self.gh.installs["o"].append("o/r1000")
         _, err, _ = self.disc(app_mode=True).urls()
         self.assertIn("more than 1000", err.detail)
+
+    def test_selected_queries_carry_repo_qualifiers_not_user(self):
+        self.gh.installs = {"o": ["O/in", "o/in2"]}
+        self.gh.add("o", "in", 1, labels=("automated-review",))
+        self.gh.add("o", "out", 2, labels=("automated-review",))
+        self.assertEqual(self.urls(self.disc(app_mode=True)), [UF % ("o", "in", 1)])
+        self.assertEqual(self.gh.queries[0].split()[-3:], ["repo:o/in", "repo:o/in2", "label:automated-review"])
+        self.assertFalse([q for q in self.gh.queries if "user:" in q])
+        self.assertEqual(self.msgs("discovered")[0]["outside_installation"], 0)
+
+    def test_all_selection_keeps_user_qualifier(self):
+        self.gh.installs, self.gh.selection = {"o": ["o/in"]}, {"o": "all"}
+        self.gh.add("o", "new", 1, labels=("automated-review",))
+        self.assertEqual(self.urls(self.disc(app_mode=True)), [])  # the membership guard still applies
+        self.assertTrue(self.gh.queries and all("user:o" in q.split() and "repo:" not in q for q in self.gh.queries))
+        self.assertEqual(self.msgs("discovered")[0]["outside_installation"], 1)
+
+    def test_chunking_at_the_length_limit(self):
+        self.gh.installs = {"o": [f"o/repo-number-{i:03d}" for i in range(200)]}
+        for i in (0, 99, 199):
+            self.gh.add("o", f"repo-number-{i:03d}", i + 1, labels=("automated-review",))
+        got = self.urls(self.disc(reviewer="rev", app_mode=True))
+        self.assertEqual(got, [UF % ("o", f"repo-number-{i:03d}", i + 1) for i in (0, 99, 199)])
+        self.assertGreater(len(self.gh.queries), 4)
+        self.assertEqual(len(self.gh.queries) % 2, 0)  # same chunks for each of the 2 rules
+        self.assertTrue(all(len(q) <= 1500 for q in self.gh.queries))
+        qualifiers = [t for q in self.gh.queries[:len(self.gh.queries) // 2] for t in q.split() if t.startswith("repo:")]
+        self.assertEqual(len(qualifiers), 200)
+
+    def test_zero_selected_repositories_search_nothing(self):
+        self.gh.installs = {"o": []}
+        self.gh.add("o", "r", 1, labels=("automated-review",))
+        urls, err, _ = self.disc(app_mode=True).urls()
+        self.assertEqual((urls, err, self.gh.queries), ([], None, []))
+
+    def test_malformed_or_foreign_names_never_reach_a_query(self):
+        bad = ["o/x repo:evil/y", "p/other", "o/a:b", "noslash", "o/", "o/ok"]
+        self.gh.installs = {"o": bad}
+        self.disc(app_mode=True).urls()
+        self.assertEqual({t for q in self.gh.queries for t in q.split() if t.startswith("repo:")}, {"repo:o/ok"})
+        self.assertFalse([q for q in self.gh.queries if "evil" in q or "p/other" in q])
 
     def test_pat_mode_is_unfiltered(self):
         self.gh.add("o", "any", 1, labels=("automated-review",))
