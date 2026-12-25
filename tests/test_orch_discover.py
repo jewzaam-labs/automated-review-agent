@@ -79,7 +79,7 @@ class FakeSearchGH:
             return hit
 
         rows = [p for p in self.prs if ok(p)]
-        items = [{"html_url": UF % (p["owner"], p["repo"], p["n"]), "pull_request": {}, "number": p["n"]} for p in rows]
+        items = [{"html_url": UF % (p["owner"], p["repo"], p["n"]), "pull_request": {}, "number": p["n"], **({"updated_at": p["updated"]} if "updated" in p else {})} for p in rows]
         return {"total_count": len(items), "incomplete_results": self.incomplete, "items": items[(page - 1) * per:page * per]}
 
 

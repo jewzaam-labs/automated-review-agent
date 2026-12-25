@@ -33,6 +33,7 @@ SPEC = {
     "autoreview_last_poll_success_timestamp_seconds": ("gauge", "Unix time of the last tick that read and listed the worklist", {}, ()),
     "autoreview_pr_read_failures_total": ("counter", "Listed pull requests (or their statuses) that could not be read, by step and reason",
                                           {"step": STEPS, "reason": REASONS}, ()),
+    "autoreview_pr_reads_skipped_total": ("counter", "Listed pull requests not read this tick because the search showed them unchanged since a stable decision", {}, ()),
     "autoreview_gateway_up": ("gauge", "1 when the OpenShell gateway answered the last check", {}, ()),
     "autoreview_github_rate_limit_remaining": ("gauge", "Requests left, from X-RateLimit-Remaining", {"resource": RESOURCES}, ()),
     "autoreview_github_token_expiry_timestamp_seconds": ("gauge", "Unix time the GitHub token expires (header when sent, else ORCH_GITHUB_TOKEN_EXPIRES_AT)", {}, ()),

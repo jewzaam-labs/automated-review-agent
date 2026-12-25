@@ -74,6 +74,8 @@ class Discovery:
             log.warning("discovery has no review-requested login and no author logins: only PRs labelled "
                         f"`{OPT_IN_LABEL}` are found (ORCH_REVIEW_REQUESTED_LOGIN, ORCH_AUTHOR_LOGINS)")
         self._urls, self._err, self._next = [], None, None
+        self.updated = {}  # url.lower() -> `updated_at` the search returned for it (as of the last good refresh): lets the Watcher skip unchanged PRs
+        self._ranks = {}  # repo -> (sorted (number, updated_at) of its candidates, stack rank): a lookup is reused while those are unchanged
         self.fallbacks = []  # (repo, StepError) of the last refresh whose stack lookup failed: the order degraded to PR numbers
 
     def urls(self):
@@ -84,7 +86,7 @@ class Discovery:
             return list(self._urls), self._err, False
         try:
             self.fallbacks = []
-            self._urls, self._err = self._fetch()
+            self._urls, self._err, self.updated = self._fetch()
             self._next = now + (self.interval_s if self._err is None else min(self.interval_s, FAIL_RETRY_S))
         except StepError as e:
             self._err = e
@@ -109,7 +111,7 @@ class Discovery:
 
     def _fetch(self):
         allowed = {o.lower() for o in self.owners}
-        found, counts, err = {}, {}, None
+        found, counts, err, upd = {}, {}, None, {}
         for owner in self.owners:
             try:
                 for name, rule in self.rules:
@@ -120,19 +122,21 @@ class Discovery:
                             continue
                         if found.setdefault(url.lower(), url) is url:
                             counts[name] = counts.get(name, 0) + 1
+                        upd[url.lower()] = max(upd.get(url.lower(), ""), str(it.get("updated_at") or ""))
             except StepError as e:  # one owner failing keeps the others' results; its own PRs stay as last listed
                 err = err or e
                 for u in self._urls:
                     if parse_pr_url(u)[0].lower() == owner.lower():
                         found.setdefault(u.lower(), u)
-        urls = self._order(list(found.values()))
+                        upd[u.lower()] = self.updated.get(u.lower(), "")
+        urls = self._order(list(found.values()), upd)
         if self.log:
             self.log.info("discovered", count=len(urls), **{f"by_{k}": v for k, v in sorted(counts.items())})
-        return urls, err
+        return urls, err, upd
 
-    def _order(self, urls):
+    def _order(self, urls, upd):
         """Per repo, a stack stays together, bottom first (a PR whose base branch is another candidate's head branch goes after it); everything
-        else by PR number. A repo with one candidate needs no lookup; a failed lookup of a repo falls back to PR number order for it."""
+        else by PR number. A repo with one candidate needs no lookup, and a repo whose candidates and their `updated_at` are unchanged reuses its last order; a failed lookup of a repo falls back to PR number order for it."""
         by_repo = {}
         for u in urls:
             o, r, n = parse_pr_url(u)
@@ -141,9 +145,13 @@ class Discovery:
         for repo in sorted(by_repo):
             prs = sorted(by_repo[repo])
             rank = {n: (n, 0) for n, _ in prs}
-            if len(prs) > 1:
+            sig = tuple((n, upd.get(u.lower(), "")) for n, u in prs)
+            if len(prs) > 1 and self._ranks.get(repo, (None,))[0] == sig and all(t for _, t in sig):
+                rank = self._ranks[repo][1]  # same candidates, none changed since: no pull listing
+            elif len(prs) > 1:
                 try:
                     rank = self._stack_rank(prs[0][1], {n for n, _ in prs})
+                    self._ranks[repo] = (sig, rank)
                 except StepError as e:
                     self.fallbacks.append((repo, e))
                     if self.log:

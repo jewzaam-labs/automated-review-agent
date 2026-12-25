@@ -39,6 +39,7 @@ DISMISS_LABEL = "review-dismissed"
 ERROR_CONTEXT, RUNNING_CONTEXT = STATE_PREFIX + "error", STATE_PREFIX + "running"  # commit statuses; the hub reads RUNNING_CONTEXT (prs.ts)
 READ_WORKERS = 8  # threads that read the listed PRs' state at the start of a tick (decisions and writes stay in list order on the tick thread)
 REVIEW_RECHECK = 10  # ticks a posted review at a head is trusted without reading the review pages again
+FULL_PASS_S = 1800  # a PR the search lists unchanged is still read at least this often (a change GitHub did not reflect in `updated_at`)
 REAP_EVERY = 10  # ticks between reaper runs (the first tick is one)
 STATUS_RETRY_S = 1800  # a repo whose status write got a permission 403 is tried again after this long
 COMMENT = re.compile(r"(?:^|\s)#")
@@ -110,6 +111,8 @@ class Watcher:
         self._pre = {}  # url -> future of its prefetch, for this tick
         self._readers = set()  # thread idents of this tick's read workers: their finished requests are progress too
         self.at_head = {}    # key -> (head sha, tick number): this account's review at that head was seen on GitHub (re-read every REVIEW_RECHECK ticks)
+        self.decided = {}    # key -> (search `updated_at`, clock time) of a stable decision: unchanged and under FULL_PASS_S old, the PR is not read
+        self._upd = {}       # url.lower() -> `updated_at` of this tick's search (discovered PRs only; a PR only in the file has none)
         self.finished = {}   # key -> number of reviews of it that ended in this process (a prefetch older than that is stale)
         self.last_tick = clock()  # liveness: the process counts as alive for a full window after start
 
@@ -156,12 +159,18 @@ class Watcher:
                 self._count_found(found)
             for no, why in skipped:
                 self.log.warning("skipped", line=no, reason=why)
-            self.log.info("listed", count=len(urls))
+            self._upd = dict(getattr(self.discovery, "updated", {})) if self.discovery else {}
+            same = {u for u in urls if self._unchanged(u)}
+            self.log.info("listed", count=len(urls), unchanged=len(same))
+            if same:
+                self.metrics.inc("autoreview_pr_reads_skipped_total", len(same))
             pool = ThreadPoolExecutor(max(1, min(READ_WORKERS, len(urls))), initializer=lambda: self._readers.add(threading.get_ident()))
-            self._pre = {url: pool.submit(self._prefetch, url) for url in urls}  # the reads overlap; the decisions below stay in list order
+            self._pre = {url: pool.submit(self._prefetch, url) for url in urls if url not in same}  # the reads overlap; the decisions below stay in list order
             for url in urls:
                 if self.stop.is_set():
                     break
+                if url in same:
+                    continue
                 self.last_tick = self.clock()
                 try:
                     self._consider(url)
@@ -178,6 +187,14 @@ class Watcher:
         if text is not None and derr is None and not self.stop.is_set():
             self.metrics.set("autoreview_last_poll_success_timestamp_seconds", self.wall())
         self.last_tick = self.clock()
+
+    def _unchanged(self, url: str) -> bool:
+        """The PR was decided stably at the `updated_at` the search lists now, less than FULL_PASS_S ago, and no review of it is in flight."""
+        o, r, n = parse_pr_url(url)
+        key = f"{o}/{r}#{n}".lower()
+        d, t = self.decided.get(key), self._upd.get(url.lower())
+        with self.lock:
+            return bool(t and d and d[0] == t and self.clock() - d[1] < FULL_PASS_S and key not in self.inflight)
 
     def _discover(self):
         """(urls, error) from the search; a refresh that failed is counted and logged once (the previous list is returned with it)."""
@@ -402,6 +419,7 @@ class Watcher:
     def _consider(self, url: str) -> None:
         owner, repo, n = parse_pr_url(url)
         key = f"{owner}/{repo}#{n}".lower()
+        self.decided.pop(key, None)  # re-set below only by a stable decision
         fut = self._pre.pop(url, None)
         pre = fut.result() if fut else {}  # waits for this URL's reads
         if pre and pre["gen"] != self.finished.get(key, 0):
@@ -422,7 +440,7 @@ class Watcher:
         meta = pre.get("meta") or self.deps.github.pr_meta(owner, repo, n, "clone")
         self.labels[key] = meta.labels
         err = STATE_PREFIX + "error" in meta.labels
-        stale_err = False
+        stale_err = unsure = False
         if key in self.errored and not err and self.failed.get(key) == meta.head_sha:  # the owner removed the label: retry this head
             self.failed.pop(key, None)
             self.errored.discard(key)
@@ -438,7 +456,7 @@ class Watcher:
             ident = (meta.head_sha, tuple(sorted(meta.labels)))
             try:
                 if self._backing_off("status", key, ident):
-                    pass  # the status read keeps failing: the label keeps blocking without a call per tick
+                    unsure = True  # the status read keeps failing: the label keeps blocking without a call per tick
                 elif not self.deps.github.has_status(owner, repo, meta.head_sha, ERROR_CONTEXT, "error"):
                     why, stale_err = "", True
                     self.log.info("stale error label, reviewing", url=url, head_sha=meta.head_sha[:7])
@@ -450,6 +468,7 @@ class Watcher:
                 self.metrics.inc("autoreview_pr_read_failures_total", step=step, reason=reason)
                 self.log.warning("error status unreadable, label kept", url=url, **self._crash(e))
                 self._side("status", key, ident, False)
+                unsure = True
         wait = self.backoff[key][2] - self.clock() if key in self.backoff and self.backoff[key][0] == meta.head_sha else 0
         if not why and wait > 0:
             self.seen.pop(key, None)  # not due: no queue wait is running
@@ -476,6 +495,15 @@ class Watcher:
                 ident = (meta.head_sha, tuple(sorted(meta.labels)))
                 if not self._backing_off("error", key, ident):
                     self._side("error", key, ident, self._label(key, "error"))
+            # Stable: only a change on the PR (which moves `updated_at`) can alter the decision, and its side effect is done or not needed.
+            # Not stable (never reaches here, or not marked): running, at capacity, retry backoff, gateway down, read failures, a started review.
+            have = self.labels.get(key, ())
+            done = (why in ("closed", "draft", "dismissed") or (why == "error label" and not unsure)
+                    or (why == "failed at this head" and STATE_PREFIX + "error" in have)
+                    or (why in ("already reviewed at head", "reviewed at this head by this process")
+                        and ((err and not stale_err) or not self.cfg.post or any(STATE_PREFIX + s in have for s in ("ready", "findings")))))
+            if done and self._upd.get(url.lower()):
+                self.decided[key] = (self._upd[url.lower()], self.clock())
             return
         first = self.seen.get(key)
         if not first or first[0] not in ("", meta.head_sha):  # no entry, or one from an older real head: the wait starts now
