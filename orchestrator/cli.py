@@ -129,7 +129,8 @@ def main(argv=None, deps=None, stream=None) -> int:
         cfg.sandbox_prefix = WATCH_PREFIX
     if deps is None:
         runner = Runner()
-        deps = Deps(runner, GitHub(token, tokens=tokens), Poster(runner, scanner, cfg.plugin_dir, on_behalf_of=(tokens.login if tokens else None)), scanner)
+        gh = GitHub(token, tokens=tokens)
+        deps = Deps(runner, gh, Poster(runner, scanner, cfg.plugin_dir, on_behalf_of=(gh.me if tokens else None)), scanner)
     if watching:
         disc = Discovery(deps.github, owners, reviewer, authors, search_s, log=log) if searching else None
         return _watch(cfg, deps, log, a.watch, owners, poll_s, max_parallel, grace_s, health_port, disc)

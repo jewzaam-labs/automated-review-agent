@@ -117,7 +117,7 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         head_sha = meta.head_sha
         tok.check()
         log = log.bind(head_sha=meta.head_sha[:7])
-        me = cfg.reviewer_login or deps.github.me("clone")
+        me = cfg.reviewer_login or deps.github.reviewer("clone")
         th = (deps.threads or Threads)(deps.runner, deps.scanner, lambda: cfg.token_for(owner, repo, "post"), deadline)
         # Findings of earlier reviews still open as threads (laptop flow: `pr-autoreview-threads.py fetch`); a failed read stops the review, never "no threads".
         prior = th.fetch(meta.url, me)
@@ -210,6 +210,9 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
             for sev, n in counts.items():
                 m.inc("autoreview_findings_total", n, repo=slug, severity=sev)
             log.info("review posted", state=state)
+            note = deps.github.identity_note()
+            if note:
+                log.info("app identity", slug_login=note[0], observed_login=note[1])
             outcome.replied = _rebut(log, deps, th, meta.url, replies)
         else:
             log.info("dry run: nothing posted", would_post=str(would))
