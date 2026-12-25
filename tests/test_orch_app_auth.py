@@ -58,7 +58,7 @@ class FakeApi:
         if path == "/app":
             return 200, json.dumps({"slug": self.slug}).encode()
         if path.endswith("/installation"):
-            return self.install_status, json.dumps({"id": 42} if self.install_status == 200 else {"message": "Not Found"}).encode()
+            return self.install_status, json.dumps({"id": 42, "repository_selection": "selected"} if self.install_status == 200 else {"message": "Not Found"}).encode()
         if path.endswith("/access_tokens"):
             if self.token_status != 201:
                 return self.token_status, json.dumps({"message": "A JSON web token could not be decoded"}).encode()
@@ -162,6 +162,15 @@ class Tokens(unittest.TestCase):
         p2, _, api2 = self.mk(installation_id="7")
         p2.token("o", "r")
         self.assertEqual(api2.paths(), [("POST", "/app/installations/7/access_tokens")])
+
+    def test_selection_comes_from_the_installation_object_and_is_empty_with_a_fixed_id(self):
+        p, _, api = self.mk()
+        self.assertEqual(p.selection("o"), "")  # nothing looked up yet
+        p.token("o", None)
+        self.assertEqual(p.selection("O"), "selected")
+        p2, _, _ = self.mk(installation_id="7")
+        p2.token("o", None)
+        self.assertEqual(p2.selection("o"), "")
 
     def test_every_minted_token_is_registered_with_the_scanner(self):
         sc = Scanner([])

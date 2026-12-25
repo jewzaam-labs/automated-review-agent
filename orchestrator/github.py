@@ -143,6 +143,10 @@ class GitHub:
             raise StepError(step, "github_api_error", "no repository in the request path: cannot pick an installation token")
         return {**self._base, "Authorization": f"Bearer {self._tokens.token(m.group(1), m.group(2), step)}"}
 
+    def installation_selection(self, owner: str) -> str:
+        """The owner's installation `repository_selection` once a token for it was minted; "" in PAT mode or when unknown."""
+        return self._tokens.selection(owner) if hasattr(self._tokens, "selection") else ""
+
     def _seen(self, body, read: bool) -> None:
         try:
             self.on_headers(getattr(body, "headers", None), read)

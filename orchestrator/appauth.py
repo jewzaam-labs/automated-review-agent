@@ -70,6 +70,7 @@ class AppTokens:
         self._sign = signer or openssl_signer(key_file)
         self._lock = threading.RLock()
         self._ids = {}       # owner (lower) -> installation id
+        self._selection = {}  # owner (lower) -> repository_selection of that installation object ("all" / "selected"); absent with a fixed id
         self._tokens = {}    # owner (lower) -> (token, expires_at unix)
         self._login = ""
         self._short = {}     # JWT / installation token -> unix time it expires (registered with the scanner until then)
@@ -147,7 +148,13 @@ class AppTokens:
             if not doc.get("id"):
                 raise StepError(step, "github_api_error", "installation lookup returned no id (is the App installed on this repository?)")
             self._ids[key] = str(doc["id"])
+            self._selection[key] = str(doc.get("repository_selection") or "")  # required on the installation object
         return self._ids[key]
+
+    def selection(self, owner: str) -> str:
+        """`repository_selection` read with the installation lookup; "" when unknown (fixed installation id: no lookup is made)."""
+        with self._lock:
+            return self._selection.get(owner.lower(), "")
 
     def token(self, owner: str, repo, step: str = "clone") -> str:
         key = owner.lower()
