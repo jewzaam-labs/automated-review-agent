@@ -13,6 +13,10 @@ DONE_STATES = ("COMMENTED", "CHANGES_REQUESTED", "APPROVED", "PENDING")
 ERROR_BODY_CAP = 2000
 STATE_PREFIX = "automated-review/"  # the hub's REVIEW_LABEL_PREFIX
 STATES = ("pending", "reviewing", "ready", "findings", "error")  # the hub's ReviewLabel
+# Colour of each state label (the hub and the org's repos use these); description is the same for all.
+STATE_COLORS = {"pending": "fbca04", "reviewing": "0052cc", "ready": "0e8a16", "findings": "b60205", "error": "d93f0b"}
+STATE_DESCRIPTION = "automated review state"
+DEFAULT_COLOR = "ededed"  # what GitHub gives a label it creates implicitly on `POST .../issues/{n}/labels`
 REPO_PATH = re.compile(r"^/repos/([^/?]+)/([^/?]+)")
 MARKER = "jewzaam-reviews"  # in the body of every review the plugin posts
 
@@ -131,6 +135,8 @@ class GitHub:
         self._pat, self._tokens = token, tokens
         self._http, self._api = http, api
         self._me = ""
+        self._recolored = set()  # (owner/repo, label) a colour fix was tried for in this process, success or not
+        self.on_warn = lambda text: None  # the watcher sets this: a failed colour fix is a warning, never an error
         self.identity = identity or (AppIdentity(tokens.login) if tokens is not None else None)  # App mode only; PAT mode asks GET /user
         self.beat = lambda: None  # the watcher sets this: called after every GET (liveness)
         self.on_headers = lambda headers, read: None  # the watcher sets this: response headers of every call (metrics); read = a GET
@@ -183,9 +189,26 @@ class GitHub:
         except (OSError, ValueError, StepError) as e:  # a token that cannot be minted is a failed label write, like any other
             return 0, type(e).__name__.encode()
 
+    def _recolor(self, owner: str, repo: str, state: str, target: str, body) -> None:
+        """The add answered the issue's labels. If the one just added is GitHub's implicit default grey, it was created by that call: give it the
+        spec colour (once per repo and label per process; PATCH needs Issues or Pull requests write). Any other colour is left alone. Never raises."""
+        try:
+            mark = (f"{owner}/{repo}".lower(), target)
+            cur = next((x for x in json.loads(body) if isinstance(x, dict) and x.get("name") == target), None)
+            if cur is None or str(cur.get("color") or "").lower() != DEFAULT_COLOR or mark in self._recolored:
+                return
+            self._recolored.add(mark)
+            path = f"/repos/{owner}/{repo}/labels/{urllib.parse.quote(target, safe='')}"
+            data = {"color": STATE_COLORS[state], **({} if cur.get("description") else {"description": STATE_DESCRIPTION})}
+            status, resp = self._write("PATCH", path, data)
+            if status != 200:
+                self.on_warn(f"PATCH {path.rsplit('/', 1)[0]}/<label> answered {status}{_message(resp)}")
+        except Exception as e:  # noqa: BLE001 - a bad body or a hook must not fail the label write
+            self.on_warn(f"colour fix failed: {type(e).__name__}")
+
     def set_state(self, owner: str, repo: str, number: int, state: str, current=()):
         """Make `state` the PR's only automated-review/<state> label. current: the PR's labels as last read (no extra GET).
-        Adds the target first (a missing label is created by GitHub), then removes the others (404 = already gone).
+        Adds the target first (a missing label is created by GitHub, grey; then recoloured once), then removes the others (404 = already gone).
         Returns (labels after, failure text or ""): on a failure the labels are what is believed to be on the PR."""
         target = STATE_PREFIX + state
         base = f"/repos/{owner}/{repo}/issues/{number}/labels"
@@ -195,6 +218,7 @@ class GitHub:
             if status not in (200, 201):
                 return tuple(have), f"POST {base} answered {status}{_message(body)}"
             have.append(target)
+            self._recolor(owner, repo, state, target, body)
         for name in [x for x in have if x.startswith(STATE_PREFIX) and x[len(STATE_PREFIX):] in STATES and x != target]:
             status, body = self._write("DELETE", f"{base}/{urllib.parse.quote(name, safe='')}")
             if status not in (200, 204, 404):

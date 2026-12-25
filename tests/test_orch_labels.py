@@ -195,5 +195,44 @@ class RestApi(unittest.TestCase):
         self.assertIn("answered 0", fail)
 
 
+class Recolor(unittest.TestCase):
+    """A label GitHub created implicitly (grey) gets its spec colour once; anything else is left alone."""
+
+    def gh(self, color="ededed", desc=None, patch=(200, b"{}")):
+        self.sent, self.warns = [], []
+
+        def http(url, headers, method=None, data=None):
+            self.sent.append((method, url.split("api.github.com")[1], data))
+            if method == "PATCH":
+                return patch
+            return 200, json.dumps([{"name": "bug", "color": "ff0000"}, {"name": P + "ready", "color": color, "description": desc}]).encode()
+        g = GitHub("t", http)
+        g.on_warn = self.warns.append
+        return g
+
+    def test_default_grey_is_patched_once_with_spec_colour_and_description(self):
+        g = self.gh()
+        g.set_state("o", "r", 7, "ready")
+        self.assertEqual(self.sent[1], ("PATCH", "/repos/o/r/labels/automated-review%2Fready", {"color": "0e8a16", "description": "automated review state"}))
+        g.set_state("o", "r", 8, "ready")
+        self.assertEqual([m for m, _, _ in self.sent], ["POST", "PATCH", "POST"])  # no second PATCH in this repo
+
+    def test_other_colour_makes_no_request_and_existing_description_is_kept(self):
+        self.gh(color="0E8A16").set_state("o", "r", 7, "ready")
+        self.assertEqual([m for m, _, _ in self.sent], ["POST"])
+        self.gh(color="EDEDED", desc="mine").set_state("o", "r", 7, "ready")
+        self.assertEqual(self.sent[1][2], {"color": "0e8a16"})
+
+    def test_patch_failure_warns_and_the_write_still_succeeds_without_retry(self):
+        g = self.gh(patch=(403, b'{"message": "Resource not accessible"}'))
+        have, fail = g.set_state("o", "r", 7, "ready")
+        self.assertEqual(fail, "")
+        self.assertIn(P + "ready", have)
+        self.assertEqual(len(self.warns), 1)
+        g.set_state("o", "r", 8, "ready")
+        self.assertEqual([m for m, _, _ in self.sent].count("PATCH"), 1)
+        self.assertEqual(len(self.warns), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

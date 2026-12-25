@@ -89,6 +89,7 @@ class Watcher:
                 self.metrics.set("autoreview_github_token_expiry_timestamp_seconds", exp)
         self.prs_seen = set()  # (state, repo) pairs written to autoreview_prs on the previous tick
         self.found_seen = set()  # repos written to autoreview_discovered_prs on the previous tick
+        deps.github.on_warn = lambda text: self.log.warning("label colour not set (needs Issues or Pull requests write)", step="label_set", detail=text)
         deps.github.on_headers = self.metrics.github_headers  # rate limit and token expiry from every response
         deps.github.beat = self._beat  # every finished GitHub request on the tick thread is progress (a PR with many pages is slow, not stuck)
         self.spawn = spawn or self._thread
