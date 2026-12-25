@@ -36,7 +36,7 @@ class Config:
     post: bool = False
     plugin_dir: str = "/opt/jewzaam-reviews"
     reviewer_login: str = ""  # the account whose reviews and threads count; empty = the token's own user
-    review_request_login: str = ""  # ORCH_REVIEW_REQUESTED_LOGIN: asked to review when a review ends `ready` (watch mode, post on)
+    review_request_login: str = ""  # ORCH_REVIEW_REQUESTED_LOGIN: asked to review when a review starts (watch mode, post on)
     cleanup: bool = False  # watch mode: remove the whole run directory after each review
     sandbox_prefix: str = "ra-"  # one-shot and by-hand runs; the watch Deployment uses `rw-` so its reaper never touches anyone else's sandbox
     token_expires_at: object = None  # unix time of the token's expiry from ORCH_GITHUB_TOKEN_EXPIRES_AT; the fallback for the expiry gauge
