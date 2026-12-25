@@ -28,7 +28,8 @@ class FakeSearchGH:
         self.calls, self.queries, self.owners_used = [], [], []
         self.fail_search = self.fail_pulls = self.incomplete = self.fail_install = False
         self.installs = {}  # owner -> full names its installation can access (App mode)
-        self.selection = {}  # owner -> "all" (default "selected")
+        self.selection = {}  # owner -> "all" (default "selected"); None = the listing response has no such key
+        self.inst_selection = {}  # owner -> what the installation object says (default: nothing known)
         self.leak_owner = False  # answer even for PRs outside the queried owner (the code must still drop them)
 
     def add(self, owner, repo, n, **kw):
@@ -43,11 +44,12 @@ class FakeSearchGH:
         if path.startswith("/search/issues"):
             return self._search(path)
         if path.startswith("/installation/repositories"):
+            sel = self.selection.get(owner, "selected")
             if self.fail_install:
                 raise StepError(step, "github_api_error", "GET /installation/repositories answered 500")
             page = int(re.search(r"&page=(\d+)", path).group(1))
             names = self.installs[owner]
-            return {"total_count": len(names), "repository_selection": self.selection.get(owner, "selected"),
+            return {"total_count": len(names), **({"repository_selection": sel} if sel else {}),
                     "repositories": [{"full_name": n} for n in names[(page - 1) * 100:page * 100]]}
         m = re.match(r"/repos/([^/]+)/([^/]+)/pulls\?", path)
         if m:
@@ -58,6 +60,9 @@ class FakeSearchGH:
                     for p in self.prs if (p["owner"], p["repo"]) == (m.group(1), m.group(2))]
             return rows[(page - 1) * 100:page * 100]
         raise AssertionError(path)
+
+    def installation_selection(self, owner):
+        return self.inst_selection.get(owner, "")
 
     def _search(self, path):
         if self.fail_search:
@@ -181,6 +186,38 @@ class InstallationRepos(Base):
         self.assertEqual(self.urls(self.disc(app_mode=True)), [])  # the membership guard still applies
         self.assertTrue(self.gh.queries and all("user:o" in q.split() and "repo:" not in q for q in self.gh.queries))
         self.assertEqual(self.msgs("discovered")[0]["outside_installation"], 1)
+
+    def test_installation_object_selected_beats_a_listing_without_the_field(self):
+        self.gh.installs, self.gh.selection, self.gh.inst_selection = {"o": ["o/in"]}, {"o": None}, {"o": "selected"}
+        self.gh.add("o", "in", 1, labels=("automated-review",))
+        self.assertEqual(self.urls(self.disc(app_mode=True)), [UF % ("o", "in", 1)])
+        self.assertTrue(self.gh.queries and all("repo:o/in" in q.split() and "user:o" not in q.split() for q in self.gh.queries))
+
+    def test_installation_object_wins_over_the_listing_field(self):
+        self.gh.installs, self.gh.selection, self.gh.inst_selection = {"o": ["o/in"]}, {"o": "all"}, {"o": "selected"}
+        self.disc(app_mode=True).urls()
+        self.assertFalse([q for q in self.gh.queries if "user:" in q])
+
+    def test_unknown_selection_behaves_as_selected(self):
+        self.gh.installs, self.gh.selection = {"o": ["o/in"]}, {"o": None}
+        self.gh.add("o", "in", 1, labels=("automated-review",))
+        self.assertEqual(self.urls(self.disc(app_mode=True)), [UF % ("o", "in", 1)])
+        self.assertFalse([q for q in self.gh.queries if "user:" in q])
+        self.assertEqual(self.msgs("discovered")[0]["installations"], "o:selected:1")
+
+    def test_installation_object_all_keeps_user_qualifier(self):
+        self.gh.installs, self.gh.selection, self.gh.inst_selection = {"o": ["o/in"]}, {"o": None}, {"o": "all"}
+        self.disc(app_mode=True).urls()
+        self.assertTrue(self.gh.queries and all("user:o" in q.split() and "repo:" not in q for q in self.gh.queries))
+
+    def test_installations_log_field_per_owner_without_names(self):
+        self.gh.installs, self.gh.selection, self.gh.inst_selection = {"a": ["a/x", "a/y"], "b": ["b/z"]}, {"a": "all"}, {"b": "selected"}
+        self.disc(owners=("a", "b"), app_mode=True).urls()
+        self.assertEqual(self.msgs("discovered")[0]["installations"], "a:all:2,b:selected:1")
+
+    def test_pat_mode_has_no_installations_field(self):
+        self.disc().urls()
+        self.assertNotIn("installations", self.msgs("discovered")[0])
 
     def test_chunking_at_the_length_limit(self):
         self.gh.installs = {"o": [f"o/repo-number-{i:03d}" for i in range(200)]}

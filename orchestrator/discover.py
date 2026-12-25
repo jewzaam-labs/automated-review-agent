@@ -8,10 +8,10 @@ Rules, as in tools/pr-autoreview.ps1 and the design's "Detect": open, not draft,
 Search is rate limited (30 requests per minute, resource `search`), so results are cached for `interval_s` between ticks; a failed refresh keeps
 the previous list and reports the error (the Watcher then does not advance last_poll_success). Stdlib only.
 
-Query shape: `... user:<owner> <rule>`. In App mode with an installation limited to selected repositories (`repository_selection` "selected") the
-`user:` qualifier is replaced by `repo:<owner>/<name>` qualifiers (OR-ed by GitHub) for the installation's repositories, split into chunks so a
-query stays at or under MAX_QUERY characters (one query per chunk per rule, results merged); no repositories means no search. Selection "all"
-and PAT mode keep `user:<owner>`. Every result is still checked against the installation's repository list."""
+Query shape: `... user:<owner> <rule>`. In App mode, unless the installation's `repository_selection` is known to be "all" (taken from the
+installation object, else from the listing response), the `user:` qualifier is replaced by `repo:<owner>/<name>` qualifiers (OR-ed by GitHub) for the installation's repositories, split into chunks so a
+query stays at or under MAX_QUERY characters (one query per chunk per rule, results merged); no repositories means no search. An unknown
+selection counts as "selected" (the listing is everything the installation can access). Selection "all" and PAT mode keep `user:<owner>`. Every result is still checked against the installation's repository list."""
 import re
 import time
 import urllib.parse
@@ -139,7 +139,7 @@ class Discovery:
 
     def _scopes(self, owner, repos, selection, room):
         """The query qualifier strings for an owner: `user:<owner>`, or chunks of `repo:` qualifiers (each at most `room` characters)."""
-        if repos is None or selection != "selected":
+        if repos is None or selection == "all":
             return [f"user:{owner}"]
         scopes, cur = [], ""
         for n in sorted(repos):
@@ -153,10 +153,13 @@ class Discovery:
 
     def _fetch(self):
         allowed = {o.lower() for o in self.owners}
-        found, counts, err, upd, outside = {}, {}, None, {}, 0
+        found, counts, err, upd, outside, installs = {}, {}, None, {}, 0, []
         for owner in self.owners:
             try:
                 repos, selection = self._installation_repos(owner) if self.app_mode else (None, "")
+                if repos is not None:  # the installation object (read when the token was minted) wins; the listing's field is the fallback
+                    selection = self.gh.installation_selection(owner) or selection or "selected"
+                    installs.append(f"{owner}:{selection}:{len(repos)}")
                 head = f"is:pr is:open draft:false archived:false -label:{DISMISS_LABEL} "
                 scopes = self._scopes(owner, repos, selection, MAX_QUERY - len(head) - 1 - max(len(r) for _, r in self.rules))
                 for name, rule in self.rules:
@@ -179,7 +182,7 @@ class Discovery:
         urls = self._order(list(found.values()), upd)
         if self.log:
             self.log.info("discovered", count=len(urls), **{f"by_{k}": v for k, v in sorted(counts.items())},
-                          **({"outside_installation": outside} if self.app_mode else {}))
+                          **({"outside_installation": outside, "installations": ",".join(installs)} if self.app_mode else {}))
         return urls, err, upd
 
     def _order(self, urls, upd):
