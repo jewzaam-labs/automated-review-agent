@@ -260,10 +260,10 @@ class GitHub:
                 return str(r["state"]).upper()
         return None
 
-    def approved_at(self, owner, repo, number, sha, login: str, step: str = "post") -> bool:
-        """Whether `login` has an APPROVED review at sha (one GET per 100 reviews). Raises StepError like get()."""
+    def reviewed_at(self, owner, repo, number, sha, login: str, step: str = "post") -> bool:
+        """Whether `login` has any submitted review (approved, changes requested, commented) at sha (one GET per 100 reviews). Raises StepError like get()."""
         who = bare_login(login)
-        return any(bare_login((r.get("user") or {}).get("login")) == who and r.get("commit_id") == sha and str(r.get("state")).upper() == "APPROVED"
+        return any(bare_login((r.get("user") or {}).get("login")) == who and r.get("commit_id") == sha and str(r.get("state")).upper() != "PENDING"
                    for r in self._reviews(owner, repo, number, step))
 
     def request_review(self, owner: str, repo: str, number: int, login: str) -> str:

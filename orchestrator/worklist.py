@@ -536,9 +536,9 @@ class Watcher:
         self.backoff[key] = (head, n, self.clock() + retry_delay(n))
 
     def _request_owner(self, key: str, meta, head: str) -> None:
-        """A review ended `ready` and was posted: ask ORCH_REVIEW_REQUESTED_LOGIN to review (the PR's author may be no collaborator, so the
-        agent could not at open). Skipped when empty, the author, already requested (from this review's PR read) or approved at head (one GET).
-        Only at the moment a review finishes here; a PR found already `ready` at start is not asked. Never raises, never touches the label."""
+        """A review starts (called from _run on the run thread, after the `reviewing` label and `running` status, before the review): ask
+        ORCH_REVIEW_REQUESTED_LOGIN to review, whatever the outcome will be. Skipped when empty, posting off, the author, already requested
+        (from the PR read made for this start) or the login has any review at head (one GET). Never raises, never touches the label."""
         login = self.cfg.review_request_login
         if not login or meta is None or not self.cfg.post:
             return
@@ -547,7 +547,7 @@ class Watcher:
             return
         try:
             owner, repo, n = self._split(key)
-            if self.deps.github.approved_at(owner, repo, n, head, login):
+            if self.deps.github.reviewed_at(owner, repo, n, head, login):
                 return
             fail = self.deps.github.request_review(owner, repo, n, login)
         except Exception as e:  # noqa: BLE001
@@ -567,6 +567,7 @@ class Watcher:
             self.heads[key] = head
             self._label(key, "reviewing")
             self._status(key, head, RUNNING_CONTEXT, "pending", "running")
+            self._request_owner(key, meta, head)  # once per started review; never raises
             out = self.review(self.cfg, self.deps, url, self.log)
             head = out.head_sha or head
             if getattr(out, "cancelled", False):  # run_review logged and counted it; nothing is remembered, no `error`, labels stay (the hub owns dismissed)
@@ -578,8 +579,6 @@ class Watcher:
                 if out.posted:
                     found = out.counts.get("critical", 0) + out.counts.get("important", 0)
                     self._label(key, "findings" if found else "ready")
-                    if not found:
-                        self._request_owner(key, meta, head)
                 self._status(key, head, RUNNING_CONTEXT, "success", "done" if out.posted else "dry run")
             elif out.reason in INFRA_REASONS or (out.reason == "clone_failed" and out.head_sha and self._clone_try(key, out.head_sha) < CLONE_TRIES):
                 if head:
