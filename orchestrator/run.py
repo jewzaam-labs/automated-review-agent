@@ -202,7 +202,16 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         outcome = Outcome(True, would_post=str(would), counts=counts, head_sha=head_sha)
         if cfg.post:
             deps.poster.post(meta.url, meta.head_sha, findings, cfg.token_for(owner, repo, "post"), run_dir / "poster", timeout=deadline.cap(300), log=log)
-            state = deps.github.review_at_head(owner, repo, pr, meta.head_sha, "post", cfg.reviewer_login)
+            state = None
+            ident = deps.github.identity
+            run_tag = outputs.run_tag(findings)
+            if ident is not None and not ident.explicit and run_tag:  # verify our own post by its run tag: the only way the real login is learned
+                hit = deps.github.review_by_run(owner, repo, pr, meta.head_sha, run_tag)
+                if hit:
+                    state = hit[0]
+                    if ident.learn(hit[1], f"run tag {run_tag}"):
+                        log.info("app identity", slug_login=ident.slug_login(), observed_login=ident.observed)
+            state = state or deps.github.review_at_head(owner, repo, pr, meta.head_sha, "post", cfg.reviewer_login)
             if not state:
                 raise StepError("post", "post_not_visible", "post-review.py exited 0 but GitHub shows no review at the head commit")
             outcome.posted = True
@@ -210,9 +219,6 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
             for sev, n in counts.items():
                 m.inc("autoreview_findings_total", n, repo=slug, severity=sev)
             log.info("review posted", state=state)
-            note = deps.github.identity_note()
-            if note:
-                log.info("app identity", slug_login=note[0], observed_login=note[1])
             outcome.replied = _rebut(log, deps, th, meta.url, replies)
         else:
             log.info("dry run: nothing posted", would_post=str(would))

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .appauth import AppTokens
 from .discover import Discovery, owner_ok, parse_logins
-from .github import GitHub, parse_pr_url
+from .github import AppIdentity, GitHub, parse_pr_url
 from .logs import Log
 from .metrics import parse_config_expiry
 from .post import Poster
@@ -129,8 +129,9 @@ def main(argv=None, deps=None, stream=None) -> int:
         cfg.sandbox_prefix = WATCH_PREFIX
     if deps is None:
         runner = Runner()
-        gh = GitHub(token, tokens=tokens)
-        deps = Deps(runner, gh, Poster(runner, scanner, cfg.plugin_dir, on_behalf_of=(gh.me if tokens else None)), scanner)
+        identity = AppIdentity(tokens.login, cfg.reviewer_login) if tokens else None  # the one identity: gh.me, --on-behalf-of and run.py read it
+        gh = GitHub(token, tokens=tokens, identity=identity)
+        deps = Deps(runner, gh, Poster(runner, scanner, cfg.plugin_dir, on_behalf_of=(identity.login if identity else None)), scanner)
     if watching:
         disc = Discovery(deps.github, owners, reviewer, authors, search_s, log=log) if searching else None
         return _watch(cfg, deps, log, a.watch, owners, poll_s, max_parallel, grace_s, health_port, disc)

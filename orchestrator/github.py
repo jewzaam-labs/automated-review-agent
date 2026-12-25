@@ -15,7 +15,6 @@ STATE_PREFIX = "automated-review/"  # the hub's REVIEW_LABEL_PREFIX
 STATES = ("pending", "reviewing", "ready", "findings", "error")  # the hub's ReviewLabel
 REPO_PATH = re.compile(r"^/repos/([^/?]+)/([^/?]+)")
 MARKER = "jewzaam-reviews"  # in the body of every review the plugin posts
-ANY_BOT = "type:Bot"  # the reviewer "login" in App mode: ownership is the Bot account type + marker, not a login string (no login contains ':')
 
 
 def bare_login(login) -> str:
@@ -24,6 +23,30 @@ def bare_login(login) -> str:
     (tools/pr-autoreview-threads.py has the same rule for the thread helper)."""
     s = str(login or "").strip().lower()
     return s[:-5] if s.endswith("[bot]") else s
+
+
+class AppIdentity:
+    """Who "we" are in App mode, one object built once (cli.py) and read at call time by `GitHub.me`, the poster's `--on-behalf-of` and the thread
+    helper, so call order cannot change an answer. The bot account's login can differ from `<GET /app slug>[bot]` (live: `automated-review[bot]` vs
+    `automated-review-bot[bot]`), so: an explicit ORCH_REVIEWER_LOGIN wins exactly; else the login learned from the review carrying OUR run tag
+    (`learn`, once); else the slug login. Nothing else may set it: a foreign Bot's marker review proves nothing.
+    shortcut: not persisted, so after a restart and before our first post the slug login is used unless ORCH_REVIEWER_LOGIN is set; upgrade by storing it."""
+
+    def __init__(self, slug_login, explicit: str = ""):
+        self._slug, self.explicit, self.observed, self.evidence = slug_login, (explicit or "").strip(), "", ""
+
+    def slug_login(self, step: str = "post") -> str:
+        return self._slug(step)
+
+    def login(self, step: str = "post") -> str:
+        return self.explicit or self.observed or self.slug_login(step)
+
+    def learn(self, login: str, evidence: str) -> bool:
+        """Remember the login verified by `evidence`; True only the first time (never replaces an explicit or an earlier verified login)."""
+        if self.explicit or self.observed or not login:
+            return False
+        self.observed, self.evidence = str(login), evidence
+        return True
 
 
 @dataclass
@@ -99,14 +122,14 @@ def _message(body) -> str:
 
 
 class GitHub:
-    def __init__(self, token: str, http=urllib_http, api="https://api.github.com", tokens=None):
+    def __init__(self, token: str, http=urllib_http, api="https://api.github.com", tokens=None, identity=None):
         """tokens: an appauth provider (token(owner, repo, step), login()); without it `token` is the static PAT. Either way the Authorization
         header is built per call, so a token minted after an hour is the one used."""
         self._base = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "automated-review-orchestrator"}
         self._pat, self._tokens = token, tokens
         self._http, self._api = http, api
         self._me = ""
-        self._observed, self._noted = "", False  # App mode: the REST login seen on our own review
+        self.identity = identity or (AppIdentity(tokens.login) if tokens is not None else None)  # App mode only; PAT mode asks GET /user
         self.beat = lambda: None  # the watcher sets this: called after every GET (liveness)
         self.on_headers = lambda headers, read: None  # the watcher sets this: response headers of every call (metrics); read = a GET
 
@@ -193,43 +216,44 @@ class GitHub:
             raise StepError(step, "github_api_error", "unexpected pull request JSON shape")
 
     def me(self, step: str = "post") -> str:
-        """The account to name in `--on-behalf-of`: the login seen on our own review once known, else (App) `<GET /app slug>[bot]`, else GET /user."""
-        if self._observed:
-            return self._observed
-        if not self._me:  # the token's own account does not change while the process runs
-            login = self._tokens.login(step) if self._tokens is not None else None  # an App: <slug>[bot]; installation tokens cannot call /user
-            self._me = login or str(self.get("/user", step).get("login") or "")
+        """The account to name in `--on-behalf-of`: App mode, the AppIdentity's login; else GET /user (cached: the token's account does not change)."""
+        if self.identity is not None:
+            return self.identity.login(step)
+        if not self._me:
+            self._me = str(self.get("/user", step).get("login") or "")
         return self._me
 
     def reviewer(self, step: str = "clone") -> str:
-        """What the thread helper compares authors with: ANY_BOT in App mode (the slug login need not be the account's real login), else `me`."""
-        return ANY_BOT if self._tokens is not None else self.me(step)
+        """What the thread helper compares authors with."""
+        return self.me(step)
 
-    def identity_note(self):
-        """(slug-derived login, observed login) once, the first time they were learned to differ or be seen; else None. For one log line."""
-        if self._observed and not self._noted:
-            self._noted = True
-            return self._tokens.login("post"), self._observed
-        return None
-
-    def review_at_head(self, owner, repo, number, sha, step: str = "post", login: str = ""):
-        """The state of this account's automated review at sha, or None. login: the reviewer account (default: the token's own).
-        App mode without a login: any Bot-type account's marker review counts (shortcut: another bot app using the plugin on the same PR also counts)
-        and its REST login is remembered for `--on-behalf-of`. An explicit login (or PAT mode) is compared as before."""
-        by_type = not login and self._tokens is not None
-        me = bare_login(login or self.me(step))  # in App mode: the slug-derived login still counts (a REST row without `type`)
+    def _reviews(self, owner, repo, number, step):
         page = 1
         while page <= 20:
             rows = self.get(f"/repos/{owner}/{repo}/pulls/{number}/reviews?per_page=100&page={page}", step)
-            for r in rows:
-                u = r.get("user") or {}
-                ours = bare_login(u.get("login")) == me or (by_type and u.get("type") == "Bot")
-                if (ours and r.get("commit_id") == sha
-                        and MARKER in str(r.get("body") or "") and str(r.get("state")).upper() in DONE_STATES):
-                    if by_type and not self._observed and u.get("login"):
-                        self._observed = str(u["login"])
-                    return str(r["state"]).upper()
+            yield from rows
             if len(rows) < 100:
-                return None
+                return
             page += 1
+
+    @staticmethod
+    def _done_at(r, sha) -> bool:
+        return r.get("commit_id") == sha and MARKER in str(r.get("body") or "") and str(r.get("state")).upper() in DONE_STATES
+
+    def review_at_head(self, owner, repo, number, sha, step: str = "post", login: str = ""):
+        """The state of this account's automated review at sha, or None; no side effects. login: the reviewer account (default: `me`).
+        Logins are compared exactly (bare form); a foreign Bot account's marker review is not ours."""
+        me = bare_login(login or self.me(step))
+        for r in self._reviews(owner, repo, number, step):
+            if bare_login((r.get("user") or {}).get("login")) == me and self._done_at(r, sha):
+                return str(r["state"]).upper()
+        return None
+
+    def review_by_run(self, owner, repo, number, sha, tag: str, step: str = "post"):
+        """(state, author login) of the Bot review at sha carrying the marker and OUR run tag (the plugin's `(run <run_id>)`), or None.
+        This is the evidence the AppIdentity learns from; it reads only, the caller calls `identity.learn`."""
+        for r in self._reviews(owner, repo, number, step):
+            u = r.get("user") or {}
+            if u.get("type") == "Bot" and u.get("login") and tag in str(r.get("body") or "") and self._done_at(r, sha):
+                return str(r["state"]).upper(), str(u["login"])
         return None

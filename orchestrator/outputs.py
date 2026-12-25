@@ -70,6 +70,12 @@ def count_severities(findings: Path) -> dict:
     return counts
 
 
+def run_tag(findings: Path) -> str:
+    """The plugin's visible `(run <run_id>)` header text for this findings file (post-review.py run_tag, all findings), or "" without a run_id."""
+    rid = _load(findings).get("run_id")
+    return f"(run {rid})" if rid else ""
+
+
 def validate(out: Path, pr: int):
     """(findings json path, severity counts). Needs the findings json and its .md (the poster reads both) and 03-apply.json with verify PASS."""
     exact = out / f"Findings-review-pr-{pr}.json"
