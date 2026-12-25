@@ -57,7 +57,8 @@ def parse_logins(text: str, what: str, problems: list):
 
 
 class Discovery:
-    def __init__(self, github, owners, reviewer="", authors=(), interval_s=120.0, clock=time.monotonic, log=None):
+    def __init__(self, github, owners, reviewer="", authors=(), interval_s=120.0, clock=time.monotonic, log=None, app_mode=False):
+        self.app_mode = app_mode  # App mode: only repositories the owner's installation can access are listed
         self.gh, self.clock, self.log = github, clock, log
         self.owners = tuple(dict.fromkeys(o.strip() for o in owners if o.strip()))
         bad = [o for o in self.owners if not owner_ok(o)]
@@ -109,16 +110,36 @@ class Discovery:
             self.log.warning("search hit the 1000 result cap, later PRs are not listed", query=q[:120])
         return items
 
+    def _installation_repos(self, owner: str):
+        """Lower-cased full names of every repository the owner's installation can access (`GET /installation/repositories`, owner's token)."""
+        names = set()
+        for page in range(1, MAX_PAGES + 1):
+            d = self.gh.get(f"/installation/repositories?per_page={PER_PAGE}&page={page}", "search", owner)
+            rows = d.get("repositories") if isinstance(d, dict) else None
+            if not isinstance(rows, list):
+                raise StepError("search", "github_api_error", "unexpected installation repositories JSON shape")
+            try:
+                names |= {str(r["full_name"]).lower() for r in rows}
+            except (KeyError, TypeError):
+                raise StepError("search", "github_api_error", "unexpected installation repositories JSON shape")
+            if len(rows) < PER_PAGE:
+                return names
+        raise StepError("search", "github_api_error", "installation lists more than 1000 repositories")  # never a partial set: it would hide PRs
+
     def _fetch(self):
         allowed = {o.lower() for o in self.owners}
-        found, counts, err, upd = {}, {}, None, {}
+        found, counts, err, upd, outside = {}, {}, None, {}, 0
         for owner in self.owners:
             try:
+                repos = self._installation_repos(owner) if self.app_mode else None
                 for name, rule in self.rules:
                     q = f"is:pr is:open draft:false archived:false -label:{DISMISS_LABEL} user:{owner} {rule}"
                     for it in self._search(q, owner):
                         url = str((it or {}).get("html_url") or "").strip() if isinstance(it, dict) and it.get("pull_request") is not None else ""
                         if not PR_URL.match(url) or parse_pr_url(url)[0].lower() not in allowed:  # the allowlist bounds what reaches an agent
+                            continue
+                        if repos is not None and "/".join(parse_pr_url(url)[:2]).lower() not in repos:
+                            outside += 1  # the same PR may be counted once per matching rule
                             continue
                         if found.setdefault(url.lower(), url) is url:
                             counts[name] = counts.get(name, 0) + 1
@@ -131,7 +152,8 @@ class Discovery:
                         upd[u.lower()] = self.updated.get(u.lower(), "")
         urls = self._order(list(found.values()), upd)
         if self.log:
-            self.log.info("discovered", count=len(urls), **{f"by_{k}": v for k, v in sorted(counts.items())})
+            self.log.info("discovered", count=len(urls), **{f"by_{k}": v for k, v in sorted(counts.items())},
+                          **({"outside_installation": outside} if self.app_mode else {}))
         return urls, err, upd
 
     def _order(self, urls, upd):

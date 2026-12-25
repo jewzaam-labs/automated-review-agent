@@ -26,7 +26,8 @@ class FakeSearchGH:
     def __init__(self):
         self.prs = []       # dicts: owner, repo, n, draft, archived, labels, requested, author, head, base, head_repo
         self.calls, self.queries, self.owners_used = [], [], []
-        self.fail_search = self.fail_pulls = self.incomplete = False
+        self.fail_search = self.fail_pulls = self.incomplete = self.fail_install = False
+        self.installs = {}  # owner -> full names its installation can access (App mode)
         self.leak_owner = False  # answer even for PRs outside the queried owner (the code must still drop them)
 
     def add(self, owner, repo, n, **kw):
@@ -40,6 +41,13 @@ class FakeSearchGH:
         self.owners_used.append(owner)
         if path.startswith("/search/issues"):
             return self._search(path)
+        if path.startswith("/installation/repositories"):
+            if self.fail_install:
+                raise StepError(step, "github_api_error", "GET /installation/repositories answered 500")
+            page = int(re.search(r"&page=(\d+)", path).group(1))
+            names = self.installs[owner]
+            return {"total_count": len(names), "repository_selection": "selected",
+                    "repositories": [{"full_name": n} for n in names[(page - 1) * 100:page * 100]]}
         m = re.match(r"/repos/([^/]+)/([^/]+)/pulls\?", path)
         if m:
             if self.fail_pulls:
@@ -89,14 +97,66 @@ class Base(unittest.TestCase):
         self.now = [0.0]
         self.buf = io.StringIO()
 
-    def disc(self, owners=("o",), reviewer="", authors=(), interval_s=120.0):
-        return Discovery(self.gh, owners, reviewer, authors, interval_s, clock=lambda: self.now[0], log=Log(Scanner([]), self.buf))
+    def disc(self, owners=("o",), reviewer="", authors=(), interval_s=120.0, app_mode=False):
+        return Discovery(self.gh, owners, reviewer, authors, interval_s, clock=lambda: self.now[0], log=Log(Scanner([]), self.buf), app_mode=app_mode)
 
     def urls(self, d):
         return d.urls()[0]
 
     def msgs(self, msg):
         return [json.loads(x) for x in self.buf.getvalue().splitlines() if json.loads(x)["msg"] == msg]
+
+
+class InstallationRepos(Base):
+    """App mode: only PRs of repositories the owner's installation can access are listed."""
+
+    def test_selected_repos_filter_and_count(self):
+        self.gh.installs = {"o": ["O/in"]}  # case-insensitive
+        self.gh.add("o", "in", 1, labels=("automated-review",), requested=("rev",))  # matches two rules: counted dropped once per rule
+        self.gh.add("o", "out", 2, labels=("automated-review",), requested=("rev",))
+        d = self.disc(reviewer="rev", app_mode=True)
+        self.assertEqual(self.urls(d), [UF % ("o", "in", 1)])
+        self.assertEqual(self.msgs("discovered")[0]["outside_installation"], 2)
+        self.assertEqual(self.gh.owners_used[0], "o")  # the listing uses the owner's installation token
+
+    def test_two_owners_with_different_sets(self):
+        self.gh.installs = {"a": ["a/x"], "b": ["b/y", "b/z"]}
+        for o, r in (("a", "x"), ("a", "y"), ("b", "x"), ("b", "y"), ("b", "z")):
+            self.gh.add(o, r, 1, labels=("automated-review",))
+        self.assertEqual(self.urls(self.disc(owners=("a", "b"), app_mode=True)),
+                         [UF % ("a", "x", 1), UF % ("b", "y", 1), UF % ("b", "z", 1)])
+
+    def test_list_failure_keeps_previous_results_and_reports(self):
+        self.gh.installs = {"o": ["o/r"]}
+        self.gh.add("o", "r", 1, labels=("automated-review",))
+        d = self.disc(app_mode=True)
+        d.urls()
+        self.now[0] += 121
+        self.gh.fail_install = True
+        self.gh.add("o", "other", 2, labels=("automated-review",))
+        urls, err, fresh = d.urls()
+        self.assertEqual((urls, fresh, err.step), ([UF % ("o", "r", 1)], True, "search"))  # never falls back to all repos
+
+    def test_first_list_failure_is_empty(self):
+        self.gh.fail_install = True
+        self.gh.add("o", "r", 1, labels=("automated-review",))
+        urls, err, _ = self.disc(app_mode=True).urls()
+        self.assertEqual((urls, err is not None), ([], True))
+
+    def test_installation_pagination(self):
+        names = [f"o/r{i}" for i in range(150)]
+        self.gh.installs = {"o": names}
+        self.gh.add("o", "r149", 1, labels=("automated-review",))  # on page 2 of the listing
+        self.gh.add("o", "nope", 2, labels=("automated-review",))
+        self.assertEqual(self.urls(self.disc(app_mode=True)), [UF % ("o", "r149", 1)])
+        self.assertEqual([c for c in self.gh.calls if c.startswith("/installation")],
+                         ["/installation/repositories?per_page=100&page=1", "/installation/repositories?per_page=100&page=2"])
+
+    def test_pat_mode_is_unfiltered(self):
+        self.gh.add("o", "any", 1, labels=("automated-review",))
+        self.assertEqual(self.urls(self.disc()), [UF % ("o", "any", 1)])
+        self.assertFalse([c for c in self.gh.calls if c.startswith("/installation")])
+        self.assertNotIn("outside_installation", self.msgs("discovered")[0])
 
 
 class Rules(Base):
