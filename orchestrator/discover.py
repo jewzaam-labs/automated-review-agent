@@ -6,7 +6,12 @@ Rules, as in tools/pr-autoreview.ps1 and the design's "Detect": open, not draft,
 (already reviewed, failed, error label, ...) stays in worklist.Watcher; this module only produces URLs, bottom-of-stack first.
 
 Search is rate limited (30 requests per minute, resource `search`), so results are cached for `interval_s` between ticks; a failed refresh keeps
-the previous list and reports the error (the Watcher then does not advance last_poll_success). Stdlib only."""
+the previous list and reports the error (the Watcher then does not advance last_poll_success). Stdlib only.
+
+Query shape: `... user:<owner> <rule>`. In App mode with an installation limited to selected repositories (`repository_selection` "selected") the
+`user:` qualifier is replaced by `repo:<owner>/<name>` qualifiers (OR-ed by GitHub) for the installation's repositories, split into chunks so a
+query stays at or under MAX_QUERY characters (one query per chunk per rule, results merged); no repositories means no search. Selection "all"
+and PAT mode keep `user:<owner>`. Every result is still checked against the installation's repository list."""
 import re
 import time
 import urllib.parse
@@ -19,6 +24,8 @@ DISMISS_LABEL = "review-dismissed"
 PER_PAGE, MAX_PAGES = 100, 10  # the search API returns at most 1000 results per query
 FAIL_RETRY_S = 30.0  # after a failed refresh, the next try is this soon at the earliest (or interval_s when that is smaller)
 PULL_PAGES = 5  # open-PR pages read per repo for stack order
+REPO_NAME = re.compile(r"^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$")  # owner/name; nothing that could add a query qualifier
+MAX_QUERY = 1500  # characters per search query (qualifiers do not count against GitHub's documented 256; the upper bound is undocumented)
 LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")  # a GitHub user, org or app name; nothing that could add a query qualifier
 
 
@@ -111,8 +118,9 @@ class Discovery:
         return items
 
     def _installation_repos(self, owner: str):
-        """Lower-cased full names of every repository the owner's installation can access (`GET /installation/repositories`, owner's token)."""
-        names, seen = set(), 0
+        """(lower-cased full names of every repository the owner's installation can access, `repository_selection`) from
+        `GET /installation/repositories` with the owner's token."""
+        names, seen, selection = set(), 0, ""
         for page in range(1, MAX_PAGES + 1):
             d = self.gh.get(f"/installation/repositories?per_page={PER_PAGE}&page={page}", "search", owner)
             rows = d.get("repositories") if isinstance(d, dict) else None
@@ -123,20 +131,36 @@ class Discovery:
             except (KeyError, TypeError):
                 raise StepError("search", "github_api_error", "unexpected installation repositories JSON shape")
             seen += len(rows)
+            selection = str(d.get("repository_selection") or selection)
             total = d.get("total_count")
             if len(rows) < PER_PAGE or (isinstance(total, int) and seen >= total):  # total_count: a full last page is complete, not "more"
-                return names
+                return names, selection
         raise StepError("search", "github_api_error", "installation lists more than 1000 repositories")  # never a partial set: it would hide PRs
+
+    def _scopes(self, owner, repos, selection, room):
+        """The query qualifier strings for an owner: `user:<owner>`, or chunks of `repo:` qualifiers (each at most `room` characters)."""
+        if repos is None or selection != "selected":
+            return [f"user:{owner}"]
+        scopes, cur = [], ""
+        for n in sorted(repos):
+            if not REPO_NAME.match(n) or n.split("/")[0] != owner.lower():  # the owner part must be the owner searched
+                continue
+            if cur and len(cur) + 1 + len(n) + 5 > room:
+                scopes.append(cur)
+                cur = ""
+            cur += ("" if not cur else " ") + "repo:" + n
+        return scopes + ([cur] if cur else [])
 
     def _fetch(self):
         allowed = {o.lower() for o in self.owners}
         found, counts, err, upd, outside = {}, {}, None, {}, 0
         for owner in self.owners:
             try:
-                repos = self._installation_repos(owner) if self.app_mode else None
+                repos, selection = self._installation_repos(owner) if self.app_mode else (None, "")
+                head = f"is:pr is:open draft:false archived:false -label:{DISMISS_LABEL} "
+                scopes = self._scopes(owner, repos, selection, MAX_QUERY - len(head) - 1 - max(len(r) for _, r in self.rules))
                 for name, rule in self.rules:
-                    q = f"is:pr is:open draft:false archived:false -label:{DISMISS_LABEL} user:{owner} {rule}"
-                    for it in self._search(q, owner):
+                    for it in (i for sc in scopes for i in self._search(f"{head}{sc} {rule}", owner)):
                         url = str((it or {}).get("html_url") or "").strip() if isinstance(it, dict) and it.get("pull_request") is not None else ""
                         if not PR_URL.match(url) or parse_pr_url(url)[0].lower() not in allowed:  # the allowlist bounds what reaches an agent
                             continue
