@@ -152,6 +152,16 @@ class InstallationRepos(Base):
         self.assertEqual([c for c in self.gh.calls if c.startswith("/installation")],
                          ["/installation/repositories?per_page=100&page=1", "/installation/repositories?per_page=100&page=2"])
 
+    def test_exactly_1000_repositories_is_complete_and_1001_fails(self):
+        self.gh.installs = {"o": [f"o/r{i}" for i in range(1000)]}
+        self.gh.add("o", "r999", 1, labels=("automated-review",))
+        urls, err, _ = self.disc(app_mode=True).urls()
+        self.assertEqual((urls, err), ([UF % ("o", "r999", 1)], None))
+        self.assertEqual(len([c for c in self.gh.calls if c.startswith("/installation")]), 10)
+        self.gh.installs["o"].append("o/r1000")
+        _, err, _ = self.disc(app_mode=True).urls()
+        self.assertIn("more than 1000", err.detail)
+
     def test_pat_mode_is_unfiltered(self):
         self.gh.add("o", "any", 1, labels=("automated-review",))
         self.assertEqual(self.urls(self.disc()), [UF % ("o", "any", 1)])
