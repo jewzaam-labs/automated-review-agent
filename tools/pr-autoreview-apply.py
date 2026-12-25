@@ -15,7 +15,19 @@ stage = clone / ".tmp-review" / "20-findings"
 doc = json.loads(rendered.read_text(encoding="utf-8-sig"))
 findings = {f["content_hash"]: f for f in doc["findings"]}
 graded = {h for h, f in findings.items() if f.get("severity") in ("critical", "important")}
-verdicts = json.loads(Path(adj_path).read_text(encoding="utf-8-sig")).get("verdicts") or []
+
+
+def load_model_json(path):
+    """The verdict file is written by a model, which may leave text after the JSON (a second line, a note). Take the first document, report the rest; a file with no JSON still fails."""
+    text = Path(path).read_text(encoding="utf-8-sig")
+    obj, end = json.JSONDecoder().raw_decode(text.lstrip())
+    rest = text.lstrip()[end:].strip()
+    if rest:
+        print(f"WARNING {path}: ignored {len(rest)} chars after the JSON document: {rest[:200]!r}")
+    return obj
+
+
+verdicts = load_model_json(adj_path).get("verdicts") or []
 removes = {v.get("content_hash"): v for v in verdicts if v.get("verdict") == "remove"}
 
 
