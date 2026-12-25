@@ -84,17 +84,17 @@ class Discovery:
             return list(self._urls), self._err, False
         try:
             self.fallbacks = []
-            self._urls, self._err = self._fetch(), None
-            self._next = now + self.interval_s
+            self._urls, self._err = self._fetch()
+            self._next = now + (self.interval_s if self._err is None else min(self.interval_s, FAIL_RETRY_S))
         except StepError as e:
             self._err = e
             self._next = now + min(self.interval_s, FAIL_RETRY_S)
         return list(self._urls), self._err, True
 
-    def _search(self, q: str):
+    def _search(self, q: str, owner: str):
         items = []
         for page in range(1, MAX_PAGES + 1):
-            d = self.gh.get(f"/search/issues?q={urllib.parse.quote(q, safe=':')}&per_page={PER_PAGE}&page={page}", "search")
+            d = self.gh.get(f"/search/issues?q={urllib.parse.quote(q, safe=':')}&per_page={PER_PAGE}&page={page}", "search", owner)
             rows = d.get("items") if isinstance(d, dict) else None
             if not isinstance(rows, list):
                 raise StepError("search", "github_api_error", "unexpected search JSON shape")
@@ -109,20 +109,26 @@ class Discovery:
 
     def _fetch(self):
         allowed = {o.lower() for o in self.owners}
-        found, counts = {}, {}
+        found, counts, err = {}, {}, None
         for owner in self.owners:
-            for name, rule in self.rules:
-                q = f"is:pr is:open draft:false archived:false -label:{DISMISS_LABEL} user:{owner} {rule}"
-                for it in self._search(q):
-                    url = str((it or {}).get("html_url") or "").strip() if isinstance(it, dict) and it.get("pull_request") is not None else ""
-                    if not PR_URL.match(url) or parse_pr_url(url)[0].lower() not in allowed:  # the allowlist bounds what reaches an agent
-                        continue
-                    if found.setdefault(url.lower(), url) is url:
-                        counts[name] = counts.get(name, 0) + 1
+            try:
+                for name, rule in self.rules:
+                    q = f"is:pr is:open draft:false archived:false -label:{DISMISS_LABEL} user:{owner} {rule}"
+                    for it in self._search(q, owner):
+                        url = str((it or {}).get("html_url") or "").strip() if isinstance(it, dict) and it.get("pull_request") is not None else ""
+                        if not PR_URL.match(url) or parse_pr_url(url)[0].lower() not in allowed:  # the allowlist bounds what reaches an agent
+                            continue
+                        if found.setdefault(url.lower(), url) is url:
+                            counts[name] = counts.get(name, 0) + 1
+            except StepError as e:  # one owner failing keeps the others' results; its own PRs stay as last listed
+                err = err or e
+                for u in self._urls:
+                    if parse_pr_url(u)[0].lower() == owner.lower():
+                        found.setdefault(u.lower(), u)
         urls = self._order(list(found.values()))
         if self.log:
             self.log.info("discovered", count=len(urls), **{f"by_{k}": v for k, v in sorted(counts.items())})
-        return urls
+        return urls, err
 
     def _order(self, urls):
         """Per repo, a stack stays together, bottom first (a PR whose base branch is another candidate's head branch goes after it); everything

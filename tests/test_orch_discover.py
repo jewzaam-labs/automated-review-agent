@@ -25,7 +25,7 @@ class FakeSearchGH:
 
     def __init__(self):
         self.prs = []       # dicts: owner, repo, n, draft, archived, labels, requested, author, head, base, head_repo
-        self.calls, self.queries = [], []
+        self.calls, self.queries, self.owners_used = [], [], []
         self.fail_search = self.fail_pulls = self.incomplete = False
         self.leak_owner = False  # answer even for PRs outside the queried owner (the code must still drop them)
 
@@ -35,8 +35,9 @@ class FakeSearchGH:
         d.update(kw)
         self.prs.append(d)
 
-    def get(self, path, step):
+    def get(self, path, step, owner=""):
         self.calls.append(path)
+        self.owners_used.append(owner)
         if path.startswith("/search/issues"):
             return self._search(path)
         m = re.match(r"/repos/([^/]+)/([^/]+)/pulls\?", path)
@@ -223,10 +224,10 @@ class Cache(Base):
         real = self.gh.get
         self.now[0] += 500
 
-        def flaky(path, step):
+        def flaky(path, step, owner=""):
             if "page=2" in path:
                 raise StepError("search", "github_api_error", "boom")
-            return real(path, step)
+            return real(path, step, owner)
         self.gh.get = flaky
         urls, err, _ = d.urls()
         self.assertEqual(len(urls), 150)  # the earlier complete list, not page 1 alone
