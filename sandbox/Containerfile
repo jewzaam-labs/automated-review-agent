@@ -4,7 +4,7 @@
 
 ARG CLAUDE_VERSION=2.1.352
 # jewzaam/jewzaam-reviews at 0.12.21: the first version whose review agents inherit CLAUDE_CODE_OAUTH_TOKEN and CLAUDE_CONFIG_DIR (jewzaam-reviews#111). Bump deliberately, in its own commit.
-ARG REVIEWS_SHA=49e292c36fdea60e6b28f16475e6170579ed7163
+ARG REVIEWS_SHA=b41bda1c1e111e5c42c36e976ed4064c17c65944
 
 # node 22 bookworm-slim, index digest checked 2026-12-21 (a Containerfile FROM line takes no trailing comment)
 FROM docker.io/library/node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS build
