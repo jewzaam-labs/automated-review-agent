@@ -9,7 +9,7 @@ import json, re, subprocess, sys
 
 HDR = re.compile(r"^#### ([CI])[0-9]+:")
 Q = """query($o:String!,$n:String!,$p:Int!,$c:String){repository(owner:$o,name:$n){pullRequest(number:$p){
-reviewThreads(first:100,after:$c){nodes{id isResolved comments(first:50){nodes{databaseId author{login __typename} body}}}
+reviewThreads(first:100,after:$c){nodes{id isResolved comments(first:50){nodes{databaseId author{login} body}}}
 pageInfo{hasNextPage endCursor}}}}}"""
 
 
@@ -46,11 +46,7 @@ def _bare(login):
     return login[:-5] if login.endswith("[bot]") else login
 
 
-ANY_BOT = "type:Bot"  # as `me`: a GitHub App's own login need not equal its slug (live), so any Bot author with the `#### C/I<n>:` header is ours
-
-
 def fetch(url, me):
-    anybot = me == ANY_BOT
     me = _bare(me)  # a GitHub App's REST login is `<slug>[bot]`; whether GraphQL author.login carries the suffix is unverified: compare bare, lowercase
     o, n, p = pr_parts(url)
     out, cur = [], None
@@ -63,7 +59,7 @@ def fetch(url, me):
             cs = th["comments"]["nodes"]
             def mine(c):
                 a = c["author"] or {}
-                return a.get("__typename") == "Bot" if anybot else _bare(a.get("login")) == me
+                return _bare(a.get("login")) == me
             if th["isResolved"] or not cs or not mine(cs[0]) or not HDR.match(cs[0]["body"]):
                 continue
             rep = [{"by": me if mine(c) else _bare((c["author"] or {}).get("login")) or "?", "body": c["body"]} for c in cs[1:]]
