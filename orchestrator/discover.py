@@ -112,7 +112,7 @@ class Discovery:
 
     def _installation_repos(self, owner: str):
         """Lower-cased full names of every repository the owner's installation can access (`GET /installation/repositories`, owner's token)."""
-        names = set()
+        names, seen = set(), 0
         for page in range(1, MAX_PAGES + 1):
             d = self.gh.get(f"/installation/repositories?per_page={PER_PAGE}&page={page}", "search", owner)
             rows = d.get("repositories") if isinstance(d, dict) else None
@@ -122,7 +122,9 @@ class Discovery:
                 names |= {str(r["full_name"]).lower() for r in rows}
             except (KeyError, TypeError):
                 raise StepError("search", "github_api_error", "unexpected installation repositories JSON shape")
-            if len(rows) < PER_PAGE:
+            seen += len(rows)
+            total = d.get("total_count")
+            if len(rows) < PER_PAGE or (isinstance(total, int) and seen >= total):  # total_count: a full last page is complete, not "more"
                 return names
         raise StepError("search", "github_api_error", "installation lists more than 1000 repositories")  # never a partial set: it would hide PRs
 
