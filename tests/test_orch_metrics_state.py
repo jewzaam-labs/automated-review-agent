@@ -31,6 +31,7 @@ DESIGN = {
     "autoreview_sandbox_create_seconds": ("histogram", ()),
     "autoreview_last_poll_success_timestamp_seconds": ("gauge", ()),
     "autoreview_pr_read_failures_total": ("counter", ("step", "reason")),
+    "autoreview_pr_reads_skipped_total": ("counter", ()),
     "autoreview_gateway_up": ("gauge", ()),
     "autoreview_github_rate_limit_remaining": ("gauge", ("resource",)),
     "autoreview_github_token_expiry_timestamp_seconds": ("gauge", ()),
