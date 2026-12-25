@@ -294,6 +294,81 @@ class PerCallUse(unittest.TestCase):
         self.assertNotIn("--on-behalf-of", Poster(F.FakeRunner(), Scanner([]), "/x")._argv("u", "s", "f", []))
 
 
+class SearchNeedsNoRepo(unittest.TestCase):
+    """GET /search/issues has no repo in its path: App mode uses the queried owner's own installation token."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.key = os.path.join(self.tmp, "app.key")
+        with open(self.key, "w") as f:
+            f.write(PEM)
+        self.bad = set()  # owners whose search answers 500
+
+    def _http(self, seen, org_404=()):
+        def http(url, headers, method=None, data=None, timeout=60):
+            path = url.split("api.github.com")[1]
+            if path.startswith("/orgs/") and path.split("/")[2] in org_404:
+                return 404, b'{"message": "Not Found"}'
+            if path.endswith("/installation"):
+                return 200, json.dumps({"id": {"a": 1, "b": 2}[path.split("/")[2]]}).encode()
+            if path.endswith("/access_tokens"):
+                n = path.split("/")[3]
+                return 201, json.dumps({"token": f"ghs_tok{n}xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "expires_at": iso(T0 + 3600)}).encode()
+            if path.startswith("/search/issues"):
+                q = path.split("q=")[1].split("&")[0]
+                owner = "a" if "user:a" in q else "b"
+                seen.append((owner, headers["Authorization"]))
+                if owner in self.bad:
+                    return 500, b"{}"
+                return 200, json.dumps({"items": [{"html_url": f"https://github.com/{owner}/r/pull/1", "pull_request": {}}]}).encode()
+            raise AssertionError(path)
+        return http
+
+    def _disc(self, http, owners=("a", "b"), app=True):
+        from orchestrator.discover import Discovery
+        tokens = provider(clock=Clock(), api=http, key_file=self.key)[0] if app else None  # one fake serves the App and the REST calls
+        return Discovery(GitHub("", http, tokens=tokens), owners, "me", (), 120.0, clock=lambda: 0.0)
+
+    def test_two_owners_each_use_their_own_installation_token(self):
+        seen = []
+        urls, err, _ = self._disc(self._http(seen)).urls()
+        self.assertIsNone(err)
+        self.assertEqual(urls, ["https://github.com/a/r/pull/1", "https://github.com/b/r/pull/1"])
+        self.assertEqual(sorted(set(seen)), [("a", "Bearer ghs_tok1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"), ("b", "Bearer ghs_tok2xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")])
+
+    def test_user_account_owner_falls_back_to_the_users_installation_endpoint(self):
+        calls = []
+        inner = self._http([], org_404=("a",))
+
+        def http(url, h, m=None, d=None, timeout=60):
+            calls.append(url.split("api.github.com")[1])
+            return inner(url, h, m, d)
+        self.assertIsNone(self._disc(http, ("a",)).urls()[1])
+        self.assertIn("/orgs/a/installation", calls)
+        self.assertIn("/users/a/installation", calls)
+
+    def test_one_owner_failing_keeps_the_other_and_reports_the_error(self):
+        self.bad = {"a"}
+        urls, err, _ = self._disc(self._http([])).urls()
+        self.assertEqual(urls, ["https://github.com/b/r/pull/1"])
+        self.assertEqual((err.step, err.reason), ("search", "github_api_error"))
+
+    def test_pat_mode_is_unchanged(self):
+        seen = []
+
+        def http(url, headers, method=None, data=None, timeout=60):
+            seen.append(headers["Authorization"])
+            return 200, b'{"items": []}'
+        urls, err, _ = self._disc(http, app=False).urls()
+        self.assertEqual((urls, err, set(seen)), ([], None, {"Bearer "}))
+
+    def test_a_pathless_get_without_owner_still_fails(self):
+        p, _, _ = provider(key_file=self.key)
+        with self.assertRaises(StepError):
+            GitHub("", lambda *a, **k: (200, b"{}"), tokens=p).get("/search/issues?q=x", "search")
+
+
 class Selection(unittest.TestCase):
     def run_cli(self, argv, env, deps=None):
         buf = io.StringIO()

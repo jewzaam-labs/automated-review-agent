@@ -133,9 +133,11 @@ class GitHub:
         self.beat = lambda: None  # the watcher sets this: called after every GET (liveness)
         self.on_headers = lambda headers, read: None  # the watcher sets this: response headers of every call (metrics); read = a GET
 
-    def _headers_for(self, path: str, step: str) -> dict:
+    def _headers_for(self, path: str, step: str, owner: str = "") -> dict:
         if self._tokens is None:
             return {**self._base, "Authorization": f"Bearer {self._pat}"}
+        if owner:  # a call with no repo in its path (search): the owner's own installation token
+            return {**self._base, "Authorization": f"Bearer {self._tokens.token(owner, None, step)}"}
         m = REPO_PATH.match(path)
         if not m:
             raise StepError(step, "github_api_error", "no repository in the request path: cannot pick an installation token")
@@ -147,10 +149,11 @@ class GitHub:
         except Exception:  # noqa: BLE001 - metrics never fail a request
             pass
 
-    def get(self, path: str, step: str):
+    def get(self, path: str, step: str, owner: str = ""):
+        """owner: only for a path with no repository in it (App mode picks that owner's installation token; PAT mode ignores it)."""
         try:
             try:
-                status, body = self._http(self._api + path, self._headers_for(path, step))
+                status, body = self._http(self._api + path, self._headers_for(path, step, owner))
                 self._seen(body, True)
             finally:
                 self.beat()

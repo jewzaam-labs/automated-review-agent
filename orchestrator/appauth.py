@@ -130,18 +130,26 @@ class AppTokens:
             raise StepError(step, "github_api_error", f"{what} answered {status}" + (f": {msg}" if msg else ""))
         return doc if isinstance(doc, dict) else {}
 
-    def _installation(self, owner: str, repo: str, step: str) -> str:
+    def _installation(self, owner: str, repo, step: str) -> str:
         if self.fixed_id:
             return self.fixed_id
         key = owner.lower()
         if key not in self._ids:
-            doc = self._call("GET", f"/repos/{owner}/{repo}/installation", step)
+            if repo:
+                doc = self._call("GET", f"/repos/{owner}/{repo}/installation", step)
+            else:  # no repository (search): the owner's own installation; an org first, a user account when that 404s
+                try:
+                    doc = self._call("GET", f"/orgs/{owner}/installation", step)
+                except StepError as e:
+                    if "answered 404" not in e.detail:
+                        raise
+                    doc = self._call("GET", f"/users/{owner}/installation", step)
             if not doc.get("id"):
                 raise StepError(step, "github_api_error", "installation lookup returned no id (is the App installed on this repository?)")
             self._ids[key] = str(doc["id"])
         return self._ids[key]
 
-    def token(self, owner: str, repo: str, step: str = "clone") -> str:
+    def token(self, owner: str, repo, step: str = "clone") -> str:
         key = owner.lower()
         with self._lock:
             have = self._tokens.get(key)
