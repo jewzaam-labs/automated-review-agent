@@ -42,9 +42,12 @@ COPY sandbox/claude-user.md /opt/recipe/claude-user.md
 COPY tools/pr-autoreview-adjudicate.txt /opt/recipe/adjudicate.txt
 COPY tools/pr-autoreview-match.txt /opt/recipe/match.txt
 COPY tools/pr-autoreview-apply.py /opt/recipe/apply.py
+# Managed settings (root-owned, so the sandbox user cannot change them): deny the model families reviews must not use. Only managed settings honour
+# deniedModels (CLI 2.1.283+); a denied --model or agent model falls back to an allowed one (Default steps down to Sonnet).
+COPY sandbox/managed-settings.json /etc/claude-code/managed-settings.json
 RUN chmod 0755 /usr/local/bin/recipe.sh \
     && node --version && claude --version && git --version && python3 -c 'import jsonschema, referencing; from referencing.jsonschema import DRAFT202012' \
-    && test -f /opt/jewzaam-reviews/orchestrator/cli.py
+    && test -f /opt/jewzaam-reviews/orchestrator/cli.py \n    && jq -e '.deniedModels | length > 0' /etc/claude-code/managed-settings.json >/dev/null
 # Non-root identity, as in the spike (the k8s driver picks its own uid; 10001 observed).
 RUN useradd -m -u 10001 -s /bin/bash -d /sandbox sandbox
 USER sandbox
