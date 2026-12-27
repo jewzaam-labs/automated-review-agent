@@ -47,7 +47,8 @@ COPY tools/pr-autoreview-apply.py /opt/recipe/apply.py
 COPY sandbox/managed-settings.json /etc/claude-code/managed-settings.json
 RUN chmod 0755 /usr/local/bin/recipe.sh \
     && node --version && claude --version && git --version && python3 -c 'import jsonschema, referencing; from referencing.jsonschema import DRAFT202012' \
-    && test -f /opt/jewzaam-reviews/orchestrator/cli.py \n    && jq -e '.deniedModels | length > 0' /etc/claude-code/managed-settings.json >/dev/null
+    && test -f /opt/jewzaam-reviews/orchestrator/cli.py \
+    && jq -e '.deniedModels | length > 0' /etc/claude-code/managed-settings.json >/dev/null
 # Non-root identity, as in the spike (the k8s driver picks its own uid; 10001 observed).
 RUN useradd -m -u 10001 -s /bin/bash -d /sandbox sandbox
 USER sandbox
