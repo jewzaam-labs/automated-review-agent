@@ -2,6 +2,7 @@
 import base64
 import configparser
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -153,14 +154,19 @@ def submodules(repo_dir: Path, owner: str) -> list:
         cp.read_string(gm.read_text(encoding="utf-8", errors="replace"))
     except (OSError, configparser.Error):
         return []
+    text = gm.read_text(encoding="utf-8", errors="replace")
+    heads = re.findall(r'^\s*\[submodule\s+"([^"\n]*)"\s*\]', text, re.M)
+    dup_names = {n for n in heads if heads.count(n) > 1}  # configparser merges these; git picks the last url: not vettable
     found = []
     for sec in cp.sections():
         path, url = cp.get(sec, "path", fallback="").strip(), cp.get(sec, "url", fallback="").strip()
         if re.fullmatch(r"\.\./[A-Za-z0-9._-]+", url):
             url = f"https://github.com/{owner}/{url[3:]}"
         if path and SAFE_SUBPATH.match(path) and ".." not in path.split("/"):
-            found.append((path, url))
-    return found
+            m = re.fullmatch(r'submodule\s+"([^"]*)"', sec)
+            found.append((m.group(1) if m else sec, path, url))
+    paths = [posixpath.normpath(p).lower() for _, p, _ in found]
+    return [(n, p, u, n in dup_names or paths.count(posixpath.normpath(p).lower()) > 1) for n, p, u in found]
 
 
 def init_submodules(runner, log, scanner, repo_dir: Path, owner: str, token_for, owners, deadline=None, _depth=0, admit=None) -> dict:
@@ -174,7 +180,10 @@ def init_submodules(runner, log, scanner, repo_dir: Path, owner: str, token_for,
     allowed = {o.lower() for o in owners}
     if _depth > 5:
         return res
-    for path, url in submodules(repo_dir, owner):
+    for name, path, url, ambiguous in submodules(repo_dir, owner):
+        if ambiguous:
+            skip("ambiguous")
+            continue
         m = GH_URL.match(url)
         if not m or m.group(1).lower() not in allowed:
             skip("url_not_allowed")
@@ -187,7 +196,8 @@ def init_submodules(runner, log, scanner, repo_dir: Path, owner: str, token_for,
         try:
             tok = token_for(o, r)
             env = git_env(tok)
-            _git(runner, log, ["-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "submodule", "update", "--init", "--depth", "1", "--", path],
+            # pin the vetted url: git resolves the url by name/path, never by the section vetted here
+            _git(runner, log, ["-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", f"submodule.{name}.url={url}", "submodule", "update", "--init", "--depth", "1", "--", path],
                  repo_dir, env, 300, scanner, "submodule update", deadline)
         except StepError as e:
             if e.step == "deadline":
