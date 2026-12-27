@@ -14,7 +14,10 @@ ERROR_BODY_CAP = 2000
 STATE_PREFIX = "automated-review/"  # the hub's REVIEW_LABEL_PREFIX
 STATES = ("pending", "reviewing", "ready", "findings", "error")  # the hub's ReviewLabel
 # Colour of each state label (the hub and the org's repos use these); description is the same for all.
-STATE_COLORS = {"pending": "fbca04", "reviewing": "0052cc", "ready": "0e8a16", "findings": "b60205", "error": "d93f0b"}
+STATE_COLORS = {"pending": "fbca04", "reviewing": "0052cc", "ready": "0e8a16", "findings": "b60205", "error": "d93f0b",
+                # `skipped` is set by others (the hub files it as ready), never by the orchestrator: not in STATES, so set_state never strips it.
+                "skipped": "0e8a55"}
+SKIP_LABEL = STATE_PREFIX + "skipped"  # "no automated review needed": never reviewed, never removed or replaced here
 STATE_DESCRIPTION = "automated review state"
 DEFAULT_COLOR = "ededed"  # what GitHub gives a label it creates implicitly on `POST .../issues/{n}/labels`
 REPO_PATH = re.compile(r"^/repos/([^/?]+)/([^/?]+)")

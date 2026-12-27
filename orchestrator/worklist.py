@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .cancel import CancelToken
 from .deadline import Deadline
 from .errors import StepError
-from .github import PR_URL, STATE_PREFIX, STATES, bare_login, parse_pr_url
+from .github import PR_URL, SKIP_LABEL, STATE_PREFIX, STATES, bare_login, parse_pr_url
 from .metrics import Metrics
 from .run import run_review
 from .sandbox import openshell_env, own_sandboxes
@@ -392,7 +392,7 @@ class Watcher:
         except Exception as e:  # noqa: BLE001
             pre["meta_err"] = e
             return pre
-        if (meta.state == "open" and not meta.draft and DISMISS_LABEL not in meta.labels and STATE_PREFIX + "error" not in meta.labels
+        if (meta.state == "open" and not meta.draft and DISMISS_LABEL not in meta.labels and SKIP_LABEL not in meta.labels and STATE_PREFIX + "error" not in meta.labels
                 and self.failed.get(key) != meta.head_sha and self.reviewed.get(key) != meta.head_sha and not self._at_head(key, meta.head_sha)):
             try:
                 pre["review"] = self.deps.github.review_at_head(owner, repo, n, meta.head_sha, "clone", self.cfg.reviewer_login)
@@ -411,6 +411,7 @@ class Watcher:
         stop path, _heal) look the same on GitHub, so the owner's change cannot be told apart."""
         head = self.heads.get(key)  # one read: the review thread pops it when it finishes
         why = ("closed" if meta.state != "open" else "draft" if meta.draft else "dismissed" if DISMISS_LABEL in meta.labels
+               else "skipped" if SKIP_LABEL in meta.labels
                else "stale head" if head and meta.head_sha != head else "")
         with self.lock:
             tok = self.cancels.get(key)
@@ -449,6 +450,7 @@ class Watcher:
             self.log.info("error label removed, retrying", url=url, head_sha=meta.head_sha[:7])
         # The error label survives a restart (`failed` does not); a new head (failed holds another sha) is reviewed, as the design says.
         why = ("closed" if meta.state != "open" else "draft" if meta.draft else "dismissed" if DISMISS_LABEL in meta.labels
+               else "skipped" if SKIP_LABEL in meta.labels
                else "failed at this head" if self.failed.get(key) == meta.head_sha
                else "error label" if err and key not in self.failed
                else "reviewed at this head by this process" if self.reviewed.get(key) == meta.head_sha else "")
@@ -499,7 +501,7 @@ class Watcher:
             # Stable: only a change on the PR (which moves `updated_at`) can alter the decision, and its side effect is done or not needed.
             # Not stable (never reaches here, or not marked): running, at capacity, retry backoff, gateway down, read failures, a started review.
             have = self.labels.get(key, ())
-            done = (why in ("closed", "draft", "dismissed") or (why == "error label" and not unsure)
+            done = (why in ("closed", "draft", "dismissed", "skipped") or (why == "error label" and not unsure)
                     or (why == "failed at this head" and STATE_PREFIX + "error" in have)
                     or (why in ("already reviewed at head", "reviewed at this head by this process")
                         and ((err and not stale_err) or not self.cfg.post or any(STATE_PREFIX + s in have for s in ("ready", "findings")))))

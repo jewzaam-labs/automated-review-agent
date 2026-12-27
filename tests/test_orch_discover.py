@@ -275,7 +275,7 @@ class Rules(Base):
         d.urls()
         self.assertEqual(len(self.gh.queries), 2 * 4)
         for q in self.gh.queries:
-            for t in ("is:pr", "is:open", "draft:false", "archived:false", "-label:review-dismissed"):
+            for t in ("is:pr", "is:open", "draft:false", "archived:false", "-label:review-dismissed", "-label:automated-review/skipped"):
                 self.assertIn(t, q.split())
         self.assertEqual(sorted({t for q in self.gh.queries for t in q.split() if t.startswith("user:")}), ["user:o", "user:p"])
         self.assertIn("author:app/dependabot", {t for q in self.gh.queries for t in q.split()})
@@ -283,6 +283,7 @@ class Rules(Base):
     def test_filters(self):
         self.gh.add("o", "r", 1, labels=("automated-review", "review-dismissed"))
         self.gh.add("o", "r", 2, labels=("automated-review",), draft=True)
+        self.gh.add("o", "r", 6, labels=("automated-review", "automated-review/skipped"))
         self.gh.add("o", "r", 3, labels=("automated-review",), archived=True)
         self.gh.add("o", "r", 4, labels=("automated-review",))
         self.gh.add("evil", "r", 5, labels=("automated-review",))
