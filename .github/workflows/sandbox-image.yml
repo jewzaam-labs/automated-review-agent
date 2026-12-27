@@ -41,6 +41,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/automated-review-agent-sandbox
     steps:
@@ -63,3 +65,12 @@ jobs:
           labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
       - name: Digest
         run: echo "Deploy ${IMAGE}@${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+  # Opens or updates the setup-k3s PR that pins this digest (OPENSHELL_IMAGE).
+  bump:
+    needs: publish
+    uses: ./.github/workflows/bump-setup-k3s.yml
+    with:
+      image: automated-review-agent-sandbox
+      digest: ${{ needs.publish.outputs.digest }}
+      files: gitops/apps/automated-review/configmap-config.yaml
+    secrets: inherit
