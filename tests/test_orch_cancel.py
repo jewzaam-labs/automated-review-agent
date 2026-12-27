@@ -139,7 +139,7 @@ class WatcherCancel(W.Base):
         return before
 
     def test_each_trigger_sets_the_token_and_the_review_ends_cancelled(self):
-        cases = {"dismissed": dict(labels=("review-dismissed",)), "closed": dict(state="closed"), "draft": dict(draft=True), "stale head": dict(sha="s2")}
+        cases = {"dismissed": dict(labels=("review-dismissed",)), "skipped": dict(labels=("automated-review/skipped",)), "closed": dict(state="closed"), "draft": dict(draft=True), "stale head": dict(sha="s2")}
         for why, change in cases.items():
             with self.subTest(why=why):
                 self.setUp()

@@ -12,6 +12,7 @@ LABELS=(
   "automated-review/ready|0e8a16|automated review state"
   "automated-review/findings|b60205|automated review state"
   "automated-review/error|d93f0b|automated review state"
+  "automated-review/skipped|0e8a55|No automated review needed (set by others, never by the orchestrator)"
   "automated-review|0e8a16|Opt this PR in to automatic review"
   "review-dismissed|111111|Dismissed from the review lists: no automatic review"
 )

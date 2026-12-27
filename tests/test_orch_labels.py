@@ -177,6 +177,12 @@ class RestApi(unittest.TestCase):
                                      ("DELETE", "/repos/o/r/issues/7/labels/automated-review%2Freviewing", None)])
         self.assertEqual(sorted(have), ["automated-review", P + "ready", "bug"])
 
+    def test_skipped_label_is_kept(self):
+        have, fail = self.gh().set_state("o", "r", 7, "reviewing", (P + "skipped", P + "ready"))
+        self.assertEqual(fail, "")
+        self.assertEqual([m for m, *_ in self.sent if m == "DELETE"], ["DELETE"])  # only `ready` goes
+        self.assertIn(P + "skipped", have)
+
     def test_already_in_state_makes_no_call(self):
         self.gh().set_state("o", "r", 7, "ready", (P + "ready",))
         self.assertEqual(self.sent, [])

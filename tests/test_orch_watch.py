@@ -120,6 +120,13 @@ class Ticks(Base):
         self.assertEqual(self.reasons(), ["closed", "draft", "dismissed", "already reviewed at head"])
         self.assertEqual([r["url"] for r in self.msgs("started")], [U % 5])
 
+    def test_skipped_label_is_not_reviewed(self):
+        self.gh.set(1, labels=("automated-review/skipped",))
+        w = self.watcher([U % 1])
+        w.tick()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.reasons(), ["skipped"])
+
     def test_reviewed_head_is_not_reviewed_again_until_it_changes(self):
         self.gh.set(1)
         w = self.watcher([U % 1])

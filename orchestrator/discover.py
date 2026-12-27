@@ -17,7 +17,7 @@ import time
 import urllib.parse
 
 from .errors import StepError
-from .github import PR_URL, parse_pr_url
+from .github import PR_URL, SKIP_LABEL, parse_pr_url
 
 OPT_IN_LABEL = "automated-review"
 DISMISS_LABEL = "review-dismissed"
@@ -160,7 +160,7 @@ class Discovery:
                 if repos is not None:  # the installation object (read when the token was minted) wins; the listing's field is the fallback
                     selection = self.gh.installation_selection(owner) or selection or "selected"
                     installs.append(f"{owner}:{selection}:{len(repos)}")
-                head = f"is:pr is:open draft:false archived:false -label:{DISMISS_LABEL} "
+                head = f"is:pr is:open draft:false archived:false -label:{DISMISS_LABEL} -label:{SKIP_LABEL} "
                 scopes = self._scopes(owner, repos, selection, MAX_QUERY - len(head) - 1 - max(len(r) for _, r in self.rules))
                 for name, rule in self.rules:
                     for it in (i for sc in scopes for i in self._search(f"{head}{sc} {rule}", owner)):
