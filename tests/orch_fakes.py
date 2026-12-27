@@ -146,12 +146,17 @@ class FakePoster:
         self.timeouts.append(timeout)
 
 
-def make_http(state="open", reviews=None, head=SHA):
+def make_http(state="open", reviews=None, head=SHA, repos=None):
+    """repos: {"owner/repo": {"private": bool, "size": KB}} for GET /repos/{owner}/{repo}; any other repo is public and tiny."""
     def http(url, headers):
         path = url.split("api.github.com")[1]
         if path.endswith("/pulls/7"):
             return 200, json.dumps({"head": {"sha": head, "repo": {"full_name": "o/r"}}, "base": {"ref": "main"}, "title": "T\nitle",
                                     "body": "body", "state": state, "draft": False}).encode()
+        parts = path.split("/")
+        if len(parts) == 4 and parts[1] == "repos":
+            d = (repos or {}).get(f"{parts[2]}/{parts[3]}", {"private": False, "size": 1})
+            return (200, json.dumps(d).encode()) if d else (404, b"")
         if path == "/user":
             return 200, b'{"login": "bot"}'
         if "/reviews" in path:

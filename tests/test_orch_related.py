@@ -7,10 +7,12 @@ from pathlib import Path
 import orch_fakes as F
 from orchestrator import clone as clone_mod
 from orchestrator import outputs, related
+from orchestrator.errors import StepError
 from orchestrator.proc import Result
 from orchestrator.run import run_review
 
 OWNERS = ("o", "dep")
+ADMIT = lambda o, r: ("", 0)  # noqa: E731
 WORKFLOW = """jobs:
   a:
     steps:
@@ -242,10 +244,74 @@ class Pipeline(unittest.TestCase):
         tree(tmp / "pr", {".github/workflows/ci.yml": "- uses: dep/one@v1\n- uses: dep/two@v1\n"})
         log = F.Log(F.Scanner([F.TOKEN]), __import__("io").StringIO())
         runner = F.FakeRunner()
-        got = related.build_context(runner, log, F.Scanner([F.TOKEN]), lambda o, r: F.TOKEN, OWNERS, tmp / "pr", "o/r", tmp / "ctx", None, 0)
+        got = related.build_context(runner, log, F.Scanner([F.TOKEN]), lambda o, r: F.TOKEN, OWNERS, tmp / "pr", "o/r", tmp / "ctx", None, 0, ADMIT)
         self.assertEqual(got, [])  # a repo that does not fit the byte budget is skipped
-        got = related.build_context(runner, log, F.Scanner([F.TOKEN]), lambda o, r: F.TOKEN, OWNERS, tmp / "pr", "o/r", tmp / "ctx2", None, 10_000_000)
+        got = related.build_context(runner, log, F.Scanner([F.TOKEN]), lambda o, r: F.TOKEN, OWNERS, tmp / "pr", "o/r", tmp / "ctx2", None, 10_000_000, ADMIT)
         self.assertEqual(got, ["dep/one", "dep/two"])
+
+
+def info_of(repos):
+    def info(o, r):
+        d = repos.get(f"{o}/{r}")
+        if d is None:
+            raise StepError("clone", "github_api_error", "404")
+        return d
+    return info
+
+
+class Admission(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.log = F.Log(F.Scanner([F.TOKEN]), __import__("io").StringIO())
+
+    def ctx(self, workflow, repos, self_slug="o/r", max_bytes=10_000_000):
+        tree(self.tmp / "pr", {".github/workflows/ci.yml": workflow})
+        runner = F.FakeRunner()
+        got = related.build_context(runner, self.log, F.Scanner([F.TOKEN]), lambda o, r: F.TOKEN, OWNERS, self.tmp / "pr", self_slug, self.tmp / "ctx", None,
+                                    max_bytes, related.make_admit(info_of(repos), self_slug))
+        return got, runner
+
+    def skipped(self):
+        return json.loads(json.loads(self.log.stream.getvalue().splitlines()[-1])["skipped"])
+
+    def test_private_related_repo_only_into_private_same_owner_pr_repo(self):
+        wf = "- uses: dep/priv@v1\n"
+        pub, priv = {"private": False, "size": 1}, {"private": True, "size": 1}
+        got, runner = self.ctx(wf, {"o/r": pub, "dep/priv": priv})
+        self.assertEqual(got, [])  # public PR repo
+        self.assertEqual((runner.calls, self.skipped()), ([], {"private": 1}))
+        self.assertEqual(self.ctx(wf, {"o/r": priv, "dep/priv": priv})[0], [])  # private but another owner
+        self.assertEqual(self.ctx(wf, {"dep/r": priv, "dep/priv": priv}, "dep/r")[0], ["dep/priv"])  # private, same owner
+        self.assertEqual(self.ctx(wf, {"dep/priv": priv}, "dep/r")[0], [])  # PR repo lookup fails: treated as public
+
+    def test_api_failure_is_unreadable_not_a_failed_review(self):
+        self.assertEqual(self.ctx("- uses: dep/gone@v1\n", {"o/r": {"private": False}})[0], [])
+        self.assertEqual(self.skipped(), {"unreadable": 1})
+
+    def test_admit_reasons_and_size(self):
+        admit = related.make_admit(info_of({"o/r": {"private": False, "size": 1}, "dep/p": {"private": True, "size": 1}, "dep/big": {"private": False, "size": 2048},
+                                            "dep/odd": {"size": 1}}), "o/r")
+        self.assertEqual(admit("dep/p".split("/")[0], "p"), ("private", 0))
+        self.assertEqual(admit("dep", "gone"), ("unreadable", 0))
+        self.assertEqual(admit("dep", "odd"), ("unreadable", 0))  # no boolean `private`: never assume public
+        self.assertEqual(admit("dep", "big"), ("", 2048 * 1024))
+
+    def test_api_size_skips_before_fetch(self):
+        got, runner = self.ctx("- uses: dep/big@v1\n", {"dep/big": {"private": False, "size": 2048}}, max_bytes=1_000_000)
+        self.assertEqual(got, [])
+        self.assertEqual((runner.calls, self.skipped()), ([], {"too_large": 1}))  # nothing was run: no init, no fetch
+
+    def test_dot_names_are_rejected_and_do_not_abort(self):
+        tree(self.tmp / "pr", {".github/workflows/ci.yml": "- uses: dep/../x@v1\n- uses: dep/.hid@v1\n- uses: dep/.@v1\n"})
+        found, _, skipped, _ = related.discover(self.tmp / "pr", "o/r", OWNERS, None)
+        self.assertEqual((found, skipped.get("bad_name")), ({}, 3))  # dep/.. (from dep/../x), dep/.hid, dep/.
+
+    def test_oserror_in_clone_is_unreadable(self):
+        (self.tmp / "ctx" / "dep").mkdir(parents=True)
+        (self.tmp / "ctx" / "dep" / "lib").write_text("a file where the directory goes")
+        self.assertEqual(self.ctx("- uses: dep/lib@v1\n", {"dep/lib": {"private": False, "size": 1}})[0], [])
+        self.assertEqual(self.skipped(), {"unreadable": 1})
 
 
 if __name__ == "__main__":

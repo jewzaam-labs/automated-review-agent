@@ -132,14 +132,16 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         run_dir = cfg.work_dir / run_id
         stage = run_dir / "stage"
         repo_dir = clone_mod.clone(deps.runner, log, deps.scanner, meta, cfg.token_for(owner, repo, "clone"), stage, deadline)
-        subs = clone_mod.init_submodules(deps.runner, log, deps.scanner, repo_dir, owner, lambda o, r: cfg.token_for(o, r, "clone"), cfg.allowed_owners, deadline)
+        admit = related_mod.make_admit(lambda o, r: deps.github.get(f"/repos/{o}/{r}", "clone"), f"{owner}/{repo}")
+        subs = clone_mod.init_submodules(deps.runner, log, deps.scanner, repo_dir, owner, lambda o, r: cfg.token_for(o, r, "clone"), cfg.allowed_owners, deadline,
+                                         admit=admit)
         if subs["initialised"] or subs["skipped"]:
             clone_mod.check_no_credentials(repo_dir / ".git", cfg.token_for(owner, repo, "clone"), deps.scanner)  # .git/modules too
             log.info("submodules", initialised=subs["initialised"], skipped=json.dumps(subs["skipped"]))
         ctx_in = run_dir / "ctx-in"
         context = ctx_in / "context"
         related = related_mod.build_context(deps.runner, log, deps.scanner, lambda o, r: cfg.token_for(o, r, "clone"), cfg.allowed_owners, repo_dir,
-                                            f"{owner}/{repo}", context, deadline, cfg.context_max_bytes, deps.oci_http or related_mod.ghcr_http)
+                                            f"{owner}/{repo}", context, deadline, cfg.context_max_bytes, admit, deps.oci_http or related_mod.ghcr_http)
         done("clone")
         begin("strip")
         removed = clone_mod.strip_agent_config(repo_dir)  # submodule trees are inside repo_dir
