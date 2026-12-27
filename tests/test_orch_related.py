@@ -176,6 +176,31 @@ class Submodules(unittest.TestCase):
         self.assertTrue(all("GIT_CONFIG_VALUE_0" in e and "tok-" not in " ".join(a[0]) for e, a in zip(r.envs, r.calls)))
         self.assertTrue(r.calls[1][1].endswith("a"))  # the nested one runs inside the submodule
 
+    def _run(self, gitmodules):
+        (self.tmp / ".gitmodules").write_text(gitmodules)
+
+        class R:
+            calls = []
+
+            def run(self, argv, *, timeout, env=None, cwd=None):
+                self.calls.append(argv)
+                return Result(0)
+        r = R()
+        return r, clone_mod.init_submodules(r, None, F.Scanner([F.TOKEN]), self.tmp, "o", lambda o, n: "tok", OWNERS)
+
+    def test_duplicate_path_or_name_is_ambiguous(self):
+        r, res = self._run('[submodule "good"]\n\tpath = libs/x\n\turl = https://github.com/dep/a\n'
+                           '[submodule "other"]\n\tpath = libs/x\n\turl = https://github.com/dep/private\n'
+                           '[submodule "same"]\n\tpath = libs/y\n\turl = https://github.com/dep/a\n'
+                           '[submodule "same"]\n\tpath = libs/y\n\turl = https://github.com/dep/private\n')
+        self.assertEqual(r.calls, [])
+        self.assertEqual(res, {"initialised": 0, "skipped": {"ambiguous": 3}})
+
+    def test_fetch_pins_vetted_url(self):
+        r, res = self._run('[submodule "a"]\n\tpath = libs/a\n\turl = https://github.com/dep/a.git\n')
+        self.assertEqual(res["initialised"], 1)
+        self.assertIn("submodule.a.url=https://github.com/dep/a.git", r.calls[0])
+
     def test_strip_walks_into_submodule_dirs(self):
         sub = self.tmp / "vendor" / "sub"
         tree(sub, {".git": "gitdir: ../../.git/modules/sub", "CLAUDE.md": "x", ".claude/settings.json": "{}", "deep/AGENTS.md": "x", "keep.py": "1"})
