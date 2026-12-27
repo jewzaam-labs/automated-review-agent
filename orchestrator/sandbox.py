@@ -98,6 +98,10 @@ class Sandbox:
         # destination is the PARENT: the uploaded directory's name is the target name (gotcha 11); --no-git-ignore keeps pr-context.md.
         self._run("upload", "upload_failed", ["sandbox", "upload", self.name, "--no-git-ignore", str(repo_dir), "/sandbox/source"], 600, "upload")
 
+    def upload_context(self, context_dir) -> None:
+        """<context_dir> (named `context`, holding <owner>/<repo> trees) lands at /sandbox/context: beside the checkout, so the PR's diff never sees it."""
+        self._run("upload", "upload_failed", ["sandbox", "upload", self.name, "--no-git-ignore", str(context_dir), "/sandbox"], 600, "context upload")
+
     def upload_prior(self, prior_dir) -> str:
         """Upload <prior_dir> (holding prior.json) beside the checkout; returns the path of prior.json inside the sandbox."""
         self._run("upload", "upload_failed", ["sandbox", "upload", self.name, "--no-git-ignore", str(prior_dir), "/sandbox/source"], 300, "prior upload")

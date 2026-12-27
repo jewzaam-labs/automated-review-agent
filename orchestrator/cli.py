@@ -69,6 +69,7 @@ def main(argv=None, deps=None, stream=None) -> int:
     problems = []
     deadline_s = _num("--deadline-s" if a.deadline_s is not None else "ORCH_DEADLINE_S", 7200.0, float, problems, 1, raw=a.deadline_s)
     max_out = _num("--max-out-bytes" if a.max_out_bytes is not None else "ORCH_MAX_OUT_BYTES", 50 * 1024 * 1024, int, problems, 1, raw=a.max_out_bytes)
+    context_max = _num("ORCH_CONTEXT_MAX_BYTES", 1024 ** 3, int, problems, 0)
     recipe_poll_s = _num("ORCH_POLL_INTERVAL_S", 30.0, float, problems, 0.1)
     poll_s = _num("ORCH_POLL_S", 60.0, float, problems, 1)
     max_parallel = _num("ORCH_MAX_PARALLEL", 2, int, problems, 1, 64)
@@ -124,6 +125,8 @@ def main(argv=None, deps=None, stream=None) -> int:
                  recipe_poll_s, a.keep_sandbox, post, _env("REVIEWS_PLUGIN_DIR", "/opt/jewzaam-reviews"), _env("ORCH_REVIEWER_LOGIN"))
     cfg.tokens = tokens
     cfg.cleanup = watching
+    cfg.allowed_owners = owners
+    cfg.context_max_bytes = context_max
     cfg.review_request_login = reviewer
     cfg.token_expires_at = expires_at
     if watching:  # the Deployment owns the `rw-` names: its reaper never touches a one-shot or by-hand (`ra-`) sandbox

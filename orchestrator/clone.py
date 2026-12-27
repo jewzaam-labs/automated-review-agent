@@ -1,5 +1,6 @@
 """Clone the PR head with the token only in the child's environment, prove none of it landed on disk, strip agent config."""
 import base64
+import configparser
 import os
 import re
 import shutil
@@ -136,3 +137,62 @@ def strip_agent_config(root: Path) -> int:
     if left:
         raise StepError("strip", "agent_config_strip_failed", f"agent config still present after removal: {os.path.relpath(left[0], root)[:120]}")
     return n
+
+
+GH_URL = re.compile(r"^https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+?)(?:\.git)?/?$")
+SAFE_SUBPATH = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._/-]*$")
+
+
+def submodules(repo_dir: Path, owner: str) -> list:
+    """(path, url) of every entry in <repo_dir>/.gitmodules; `../name` is resolved to the same owner. A path git could take for an option or that leaves the tree is dropped."""
+    gm = repo_dir / ".gitmodules"
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        if gm.is_symlink() or not gm.is_file():
+            return []
+        cp.read_string(gm.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, configparser.Error):
+        return []
+    found = []
+    for sec in cp.sections():
+        path, url = cp.get(sec, "path", fallback="").strip(), cp.get(sec, "url", fallback="").strip()
+        if re.fullmatch(r"\.\./[A-Za-z0-9._-]+", url):
+            url = f"https://github.com/{owner}/{url[3:]}"
+        if path and SAFE_SUBPATH.match(path) and ".." not in path.split("/"):
+            found.append((path, url))
+    return found
+
+
+def init_submodules(runner, log, scanner, repo_dir: Path, owner: str, token_for, owners, deadline=None, _depth=0) -> dict:
+    """Shallow, recursive. Only github.com/<allowed owner>/<repo> over https that the App can read; each one is fetched with ITS owner's token in the child env
+    (nothing on disk), one submodule per git call, and the recursion is mine so a nested URL is vetted too. Returns {"initialised": n, "skipped": {reason: n}}."""
+    res = {"initialised": 0, "skipped": {}}
+
+    def skip(reason):
+        res["skipped"][reason] = res["skipped"].get(reason, 0) + 1
+
+    allowed = {o.lower() for o in owners}
+    if _depth > 5:
+        return res
+    for path, url in submodules(repo_dir, owner):
+        m = GH_URL.match(url)
+        if not m or m.group(1).lower() not in allowed:
+            skip("url_not_allowed")
+            continue
+        o, r = m.group(1), m.group(2)
+        try:
+            tok = token_for(o, r)
+            env = git_env(tok)
+            _git(runner, log, ["-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "submodule", "update", "--init", "--depth", "1", "--", path],
+                 repo_dir, env, 300, scanner, "submodule update", deadline)
+        except StepError as e:
+            if e.step == "deadline":
+                raise
+            skip("unreadable")
+            continue
+        res["initialised"] += 1
+        sub = init_submodules(runner, log, scanner, repo_dir / path, o, token_for, owners, deadline, _depth + 1)
+        res["initialised"] += sub["initialised"]
+        for k, n in sub["skipped"].items():
+            res["skipped"][k] = res["skipped"].get(k, 0) + n
+    return res
