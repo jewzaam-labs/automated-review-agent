@@ -224,6 +224,17 @@ class Submodules(unittest.TestCase):
         self.assertIn("no such remote", json.dumps(nf))
         self.assertEqual([x["path"] for x in w if x["msg"] == "submodule skipped"], ["libs/b"])
 
+    def test_credentials_in_submodule_url_never_reach_the_log(self):
+        import io
+        (self.tmp / ".gitmodules").write_text('[submodule "x"]\n\tpath = libs/x\n\turl = https://bob:hunter2pass@evil.example/x.git\n')
+        log = F.Log(F.Scanner([F.TOKEN]), io.StringIO())
+        res = clone_mod.init_submodules(None, log, F.Scanner([F.TOKEN]), self.tmp, "o", lambda o, n: "tok", OWNERS)
+        self.assertEqual(res["skipped"], {"url_not_allowed": 1})
+        out = log.stream.getvalue()
+        self.assertNotIn("hunter2pass", out)
+        self.assertNotIn("bob:", out)
+        self.assertIn("evil.example/x.git", out)
+
     def test_duplicate_path_or_name_is_ambiguous(self):
         r, res = self._run('[submodule "good"]\n\tpath = libs/x\n\turl = https://github.com/dep/a\n'
                            '[submodule "other"]\n\tpath = libs/x\n\turl = https://github.com/dep/private\n'

@@ -191,14 +191,14 @@ def init_submodules(runner, log, scanner, repo_dir: Path, owner: str, token_for,
         m = GH_URL.match(url)
         if not m or m.group(1).lower() not in allowed:
             if log:
-                log.warning("submodule skipped", path=path, url=url, reason="url_not_allowed")
+                log.warning("submodule skipped", path=path, url=URL_CREDS.sub("://", url), reason="url_not_allowed")
             skip("url_not_allowed")
             continue
         o, r = m.group(1), m.group(2)
         why = admit(o, r)[0] if admit else ""  # related.make_admit: a private repo never enters a public PR repo's review
         if why:
             if why != "unreadable" and log:  # make_admit logged the failed lookup
-                log.warning("submodule skipped", path=path, url=url, reason=why)
+                log.warning("submodule skipped", path=path, url=URL_CREDS.sub("://", url), reason=why)
             skip(why)
             continue
         try:
@@ -211,7 +211,7 @@ def init_submodules(runner, log, scanner, repo_dir: Path, owner: str, token_for,
             if e.step == "deadline":
                 raise
             if log:
-                log.warning("submodule not fetched", path=path, url=url, step=e.step, reason=e.reason, detail=e.detail, tail=e.tail or None)
+                log.warning("submodule not fetched", path=path, url=URL_CREDS.sub("://", url), step=e.step, reason=e.reason, detail=e.detail, tail=e.tail or None)
             skip("unreadable")
             continue
         res["initialised"] += 1
