@@ -134,10 +134,30 @@ class Oci(unittest.TestCase):
         self.assertEqual(c.exception.args[0], "no_label")
         with self.assertRaises(related.Unresolved) as c:
             related.oci_source("dep", "img", "9.9", oci_http({}))
-        self.assertEqual(c.exception.args[0], "image_unavailable")
+        self.assertEqual(c.exception.args[0], "image_http_404")
         with self.assertRaises(related.Unresolved) as c:
             related.oci_source("dep", "img", "1.2", oci_http({"org.opencontainers.image.source": "https://gitlab.com/a/b"}))
         self.assertEqual(c.exception.args[0], "label_not_github")
+
+
+class OciLogging(unittest.TestCase):  # I0
+    def lookup(self, http):
+        buf = __import__("io").StringIO()
+        log = F.Log(F.Scanner([F.TOKEN]), buf)
+        with self.assertRaises(related.Unresolved) as c:
+            related.oci_source("dep", "img", "1.2", http, log)
+        return c.exception.args[0], [json.loads(x) for x in buf.getvalue().splitlines()]
+
+    def test_http_status_is_the_reason_and_logged_once(self):
+        why, lines = self.lookup(lambda url, h: (429, b""))
+        self.assertEqual(why, "image_http_429")
+        self.assertEqual([(x["level"], x["image"], x.get("status"), x["reason"]) for x in lines], [("warning", "dep/img:1.2", 429, "image_http_429")])
+
+    def test_network_error_is_image_network(self):
+        def http(url, h):
+            raise TimeoutError("slow")
+        why, lines = self.lookup(http)
+        self.assertEqual((why, len(lines), lines[0]["reason"]), ("image_network", 1, "image_network"))
 
 
 class Submodules(unittest.TestCase):
@@ -313,6 +333,19 @@ class Admission(unittest.TestCase):
     def test_api_failure_is_unreadable_not_a_failed_review(self):
         self.assertEqual(self.ctx("- uses: dep/gone@v1\n", {"o/r": {"private": False}})[0], [])
         self.assertEqual(self.skipped(), {"unreadable": 1})
+
+    def test_failed_lookup_is_logged_once_with_status_and_class(self):  # I1
+        def info(o, r):
+            if r == "gone":
+                raise StepError("clone", "github_api_error", "GET /repos/dep/gone answered 404")
+            raise OSError("down")
+        admit = related.make_admit(info, "o/r", self.log)
+        self.assertEqual(admit("dep", "gone"), ("unreadable", 0))
+        self.assertEqual(admit("dep", "gone"), ("unreadable", 0))  # cached: no second line
+        self.assertEqual(admit("dep", "net"), ("unreadable", 0))
+        lines = [json.loads(x) for x in self.log.stream.getvalue().splitlines()]
+        self.assertEqual([(x["level"], x["repo"], x["error"], x.get("status")) for x in lines],
+                         [("warning", "dep/gone", "StepError", 404), ("warning", "dep/net", "OSError", None)])
 
     def test_admit_reasons_and_size(self):
         admit = related.make_admit(info_of({"o/r": {"private": False, "size": 1}, "dep/p": {"private": True, "size": 1}, "dep/big": {"private": False, "size": 2048},
