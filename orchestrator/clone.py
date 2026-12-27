@@ -144,7 +144,7 @@ GH_URL = re.compile(r"^https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-
 SAFE_SUBPATH = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._/-]*$")
 
 
-def submodules(repo_dir: Path, owner: str) -> list:
+def submodules(repo_dir: Path, owner: str, log=None) -> list:
     """(path, url) of every entry in <repo_dir>/.gitmodules; `../name` is resolved to the same owner. A path git could take for an option or that leaves the tree is dropped."""
     gm = repo_dir / ".gitmodules"
     cp = configparser.ConfigParser(interpolation=None, strict=False)
@@ -152,7 +152,9 @@ def submodules(repo_dir: Path, owner: str) -> list:
         if gm.is_symlink() or not gm.is_file():
             return []
         cp.read_string(gm.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, configparser.Error):
+    except (OSError, configparser.Error) as e:
+        if log:
+            log.warning("submodules not read", error=type(e).__name__)
         return []
     text = gm.read_text(encoding="utf-8", errors="replace")
     heads = re.findall(r'^\s*\[submodule\s+"([^"\n]*)"\s*\]', text, re.M)
@@ -180,17 +182,23 @@ def init_submodules(runner, log, scanner, repo_dir: Path, owner: str, token_for,
     allowed = {o.lower() for o in owners}
     if _depth > 5:
         return res
-    for name, path, url, ambiguous in submodules(repo_dir, owner):
+    for name, path, url, ambiguous in submodules(repo_dir, owner, log):
         if ambiguous:
+            if log:
+                log.warning("submodule skipped", path=path, reason="ambiguous")
             skip("ambiguous")
             continue
         m = GH_URL.match(url)
         if not m or m.group(1).lower() not in allowed:
+            if log:
+                log.warning("submodule skipped", path=path, url=url, reason="url_not_allowed")
             skip("url_not_allowed")
             continue
         o, r = m.group(1), m.group(2)
         why = admit(o, r)[0] if admit else ""  # related.make_admit: a private repo never enters a public PR repo's review
         if why:
+            if why != "unreadable" and log:  # make_admit logged the failed lookup
+                log.warning("submodule skipped", path=path, url=url, reason=why)
             skip(why)
             continue
         try:
@@ -202,6 +210,8 @@ def init_submodules(runner, log, scanner, repo_dir: Path, owner: str, token_for,
         except StepError as e:
             if e.step == "deadline":
                 raise
+            if log:
+                log.warning("submodule not fetched", path=path, url=url, step=e.step, reason=e.reason, detail=e.detail, tail=e.tail or None)
             skip("unreadable")
             continue
         res["initialised"] += 1

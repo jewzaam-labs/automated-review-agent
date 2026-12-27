@@ -36,7 +36,7 @@ class Unresolved(Exception):
 
 # ---- discovery ------------------------------------------------------------------------------------------------------------------------------------
 
-def _files(root: Path):
+def _files(root: Path, log=None):
     """(posix relative path, text) of every candidate file. .git pruned; a submodule directory (it holds a `.git` file) is not part of the PR repo's own tree."""
     for cur, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d != ".git")
@@ -52,18 +52,19 @@ def _files(root: Path):
                 if p.is_symlink() or p.stat().st_size > MAX_FILE:
                     continue
                 yield p.relative_to(root).as_posix(), p.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
+            except OSError as e:
+                if log:
+                    log.warning("related candidate file unreadable", path=p.relative_to(root).as_posix(), error=type(e).__name__)
 
 
 def _image(m):
     return m.group(1), m.group(2).rstrip("./-"), m.group(4) or m.group(3) or "latest"
 
 
-def candidates(root: Path):
+def candidates(root: Path, log=None):
     """[(case, owner, repo_or_image, ref_or_tag)] in a fixed order (workflows, pip, images, Dockerfiles), files sorted: the first ref of a repo wins."""
     out = {c: [] for c in CASES}
-    for rel, text in _files(root):
+    for rel, text in _files(root, log):
         base = rel.rsplit("/", 1)[-1].lower()
         if rel.startswith(".github/workflows/") and base.endswith((".yml", ".yaml")):
             out["workflow"] += [(o, r, ref) for o, r, ref in USES.findall(text)]
@@ -82,7 +83,7 @@ def candidates(root: Path):
     return [(c, *t) for c in CASES for t in out[c]]
 
 
-def discover(root: Path, self_slug: str, owners, resolve):
+def discover(root: Path, self_slug: str, owners, resolve, log=None):
     """({"owner/repo": (ref, case)}, {case: n}, {reason: n}). `resolve(owner, image, tag) -> (source "owner/repo", revision or "")`, raising Unresolved(reason)."""
     allowed = {o.lower() for o in owners}
     found, by_case, skipped, conflicts = {}, {}, {}, []
@@ -91,7 +92,7 @@ def discover(root: Path, self_slug: str, owners, resolve):
     def skip(why):
         skipped[why] = skipped.get(why, 0) + 1
 
-    for case, o, name, ref in candidates(root):
+    for case, o, name, ref in candidates(root, log):
         if o.lower() not in allowed:
             skip("owner")
             continue
@@ -114,6 +115,8 @@ def discover(root: Path, self_slug: str, owners, resolve):
         else:
             slug = f"{o}/{name}"
         if slug.split("/")[1].startswith("."):  # "." and ".." would make the clone directory the context root or its parent
+            if log:
+                log.warning("related candidate skipped", repo=slug, reason="bad_name")
             skip("bad_name")
             continue
         ref = ref if ref and clone_mod.SAFE_REF.match(ref) and ".." not in ref else ""
@@ -168,16 +171,17 @@ def oci_source(owner: str, image: str, tag: str, http=ghcr_http, log=None):
         except ValueError:
             doc = None
         if not isinstance(doc, dict):
-            if log:
-                log.warning("related image lookup failed", image=f"{name}:{tag}", reason=why, status=status)
-            raise Unresolved(why)
+            fail(why, status)
         return doc
+
+    def fail(why, status=None):  # every Unresolved is logged once here, with the image and the reason
+        if log:
+            log.warning("related image lookup failed", image=f"{name}:{tag}", reason=why, status=status)
+        raise Unresolved(why)
 
     tok = get_json(f"https://ghcr.io/token?scope=repository:{urllib.parse.quote(name, safe='')}:pull", {}).get("token")
     if not isinstance(tok, str) or not tok:
-        if log:
-            log.warning("related image lookup failed", image=f"{name}:{tag}", reason="image_unavailable", status=200)
-        raise Unresolved("image_unavailable")
+        fail("image_unavailable", 200)
     hdr = {"Authorization": "Bearer " + tok, "Accept": MANIFESTS}
     base = f"https://ghcr.io/v2/{name}"
     m = get_json(f"{base}/manifests/{tag}", hdr)
@@ -186,19 +190,19 @@ def oci_source(owner: str, image: str, tag: str, http=ghcr_http, log=None):
         pick = next((x for x in m["manifests"] if isinstance(x, dict) and (x.get("platform") or {}).get("os") == "linux"
                      and (x.get("platform") or {}).get("architecture") == "amd64" and DIGEST.match(str(x.get("digest")))), None)
         if not pick:
-            raise Unresolved("image_unavailable")
+            fail("image_unavailable", 200)
         m = get_json(f"{base}/manifests/{pick['digest']}", hdr)
         notes = {**notes, **(m.get("annotations") or {})}
     digest = str((m.get("config") or {}).get("digest"))
     if not DIGEST.match(digest):
-        raise Unresolved("image_unavailable")
+        fail("image_unavailable", 200)
     labels = (get_json(f"{base}/blobs/{digest}", hdr).get("config") or {}).get("Labels") or {}
     src = labels.get("org.opencontainers.image.source") or notes.get("org.opencontainers.image.source")
     if not src:
-        raise Unresolved("no_label")
+        fail("no_label", 200)
     g = SOURCE_URL.match(str(src).strip())
     if not g:
-        raise Unresolved("label_not_github")
+        fail("label_not_github", 200)
     rev = str(labels.get("org.opencontainers.image.revision") or notes.get("org.opencontainers.image.revision") or "")
     return f"{g.group(1)}/{g.group(2)}", rev if SHA.match(rev) else ""
 
@@ -266,14 +270,17 @@ def make_admit(info, self_slug: str, log=None):
 def build_context(runner, log, scanner, token_for, owners, repo_dir: Path, self_slug: str, ctx_root: Path, deadline, max_bytes: int, admit, http=ghcr_http) -> list:
     """Clone every related repo to <ctx_root>/<owner>/<repo>; returns the slugs. Logs one `related` line. The caller strips agent config over ctx_root (fail closed).
     admit: see make_admit. The API size skips a repo before it is fetched; the size of the cloned tree is the backstop."""
-    found, by_case, skipped, conflicts = discover(repo_dir, self_slug, owners, lambda o, i, t: oci_source(o, i, t, http, log))
+    found, by_case, skipped, conflicts = discover(repo_dir, self_slug, owners, lambda o, i, t: oci_source(o, i, t, http, log), log)
     done, used = [], 0
     for slug, (ref, case) in found.items():
         o, r = slug.split("/")
         dest = ctx_root / o / r
         why, est = admit(o, r)
+        if why == "private":  # "unreadable" was logged by make_admit
+            log.warning("related repo not fetched", repo=slug, reason="private")
         if not why and used + est > max_bytes:
             why = "too_large"
+            log.warning("related repo not fetched", repo=slug, reason="too_large", estimate_bytes=est, used_bytes=used, max_bytes=max_bytes)
         made = False
         if not why:
             try:
@@ -283,10 +290,15 @@ def build_context(runner, log, scanner, token_for, owners, repo_dir: Path, self_
                 size = _tree_bytes(dest)
                 if used + size > max_bytes:
                     why = "too_large"
+                    log.warning("related repo not fetched", repo=slug, reason="too_large", size_bytes=size, used_bytes=used, max_bytes=max_bytes)
             except (StepError, OSError) as e:
                 if isinstance(e, StepError) and e.step == "deadline":
                     raise
                 why = "unreadable"
+                if isinstance(e, StepError):
+                    log.warning("related repo not fetched", repo=slug, step=e.step, reason=e.reason, detail=e.detail, tail=e.tail or None)
+                else:
+                    log.warning("related repo not fetched", repo=slug, error=type(e).__name__, detail=str(e))
         if why:
             skipped[why] = skipped.get(why, 0) + 1
             by_case[case] -= 1
