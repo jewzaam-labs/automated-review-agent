@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import clone as clone_mod
 from . import outputs
+from . import related as related_mod
 from .cancel import Cancelled, CancelToken
 from .deadline import Deadline
 from .errors import StepError
@@ -40,6 +41,8 @@ class Config:
     cleanup: bool = False  # watch mode: remove the whole run directory after each review
     sandbox_prefix: str = "ra-"  # one-shot and by-hand runs; the watch Deployment uses `rw-` so its reaper never touches anyone else's sandbox
     token_expires_at: object = None  # unix time of the token's expiry from ORCH_GITHUB_TOKEN_EXPIRES_AT; the fallback for the expiry gauge
+    allowed_owners: tuple = ()  # ORCH_ALLOWED_OWNERS: the only owners whose submodules and related repos are cloned
+    context_max_bytes: int = 1024 ** 3  # ORCH_CONTEXT_MAX_BYTES: total size of the related repos' files; a repo that would pass it is skipped (by size, never by count)
     tokens: object = None  # GitHub App provider (appauth.AppTokens): when set, `token` is unused and every use asks token_for() at call time
 
     def token_for(self, owner: str, repo: str, step: str = "clone") -> str:
@@ -59,6 +62,7 @@ class Deps:
     threads: object = None  # factory (runner, scanner, token, deadline) -> Threads; None = the real one
     metrics: object = None  # a Metrics; None = a throwaway one (one-shot runs expose nothing)
     live: set = field(default_factory=set)  # names of the sandboxes this process is using now (the reaper never touches them)
+    oci_http: object = None  # (url, headers) -> (status, body) for the GHCR label lookup; None = the real one
     cancels: dict = field(default_factory=dict)  # PR key (owner/repo#n, lower case) -> CancelToken of the review in flight; the watcher sets them
 
 
@@ -128,9 +132,19 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         run_dir = cfg.work_dir / run_id
         stage = run_dir / "stage"
         repo_dir = clone_mod.clone(deps.runner, log, deps.scanner, meta, cfg.token_for(owner, repo, "clone"), stage, deadline)
+        subs = clone_mod.init_submodules(deps.runner, log, deps.scanner, repo_dir, owner, lambda o, r: cfg.token_for(o, r, "clone"), cfg.allowed_owners, deadline)
+        if subs["initialised"] or subs["skipped"]:
+            clone_mod.check_no_credentials(repo_dir / ".git", cfg.token_for(owner, repo, "clone"), deps.scanner)  # .git/modules too
+            log.info("submodules", initialised=subs["initialised"], skipped=json.dumps(subs["skipped"]))
+        ctx_in = run_dir / "ctx-in"
+        context = ctx_in / "context"
+        related = related_mod.build_context(deps.runner, log, deps.scanner, lambda o, r: cfg.token_for(o, r, "clone"), cfg.allowed_owners, repo_dir,
+                                            f"{owner}/{repo}", context, deadline, cfg.context_max_bytes, deps.oci_http or related_mod.ghcr_http)
         done("clone")
         begin("strip")
-        removed = clone_mod.strip_agent_config(repo_dir)
+        removed = clone_mod.strip_agent_config(repo_dir)  # submodule trees are inside repo_dir
+        if related:
+            removed += clone_mod.strip_agent_config(context)
         log.info("agent config stripped", removed=removed)
         done("strip")
 
@@ -153,6 +167,8 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         done("create")
         begin("upload")
         box.upload(repo_dir)
+        if related:
+            box.upload_context(context)
         prior_path = ""
         prior_file = run_dir / "prior.json"
         if prior:
@@ -185,6 +201,10 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         match = out / "match.json"
         if prior and not match.is_file():  # without it the findings already open in threads would be posted again
             raise StepError("validate", "outputs_missing", "threads are open but the sandbox returned no match.json")
+        dropped = outputs.drop_context(findings, f"/sandbox/source/{repo}")
+        if dropped:
+            counts = outputs.count_severities(findings)
+            log.info("findings on related code dropped", count=dropped)
         log.info("outputs valid", findings=sum(counts.values()), by_severity=json.dumps(counts))
         done("validate")
 
@@ -250,6 +270,7 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
             # a dry run keeps would-post.json, the file it reports; a failed run has none, so its dir goes too
             whole = cfg.cleanup and (cfg.post or not (run_dir / "would-post.json").exists())
             shutil.rmtree(run_dir if whole else run_dir / "stage", ignore_errors=True)
+            shutil.rmtree(run_dir / "ctx-in", ignore_errors=True)  # the related repos: untrusted too
         if box and not cfg.keep_sandbox:
             deps.live.discard(box.name)  # after the delete: until then the reaper must leave it alone
 

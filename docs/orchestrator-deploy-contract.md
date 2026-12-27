@@ -56,6 +56,7 @@ Orchestrator Deployment:
 | `ORCH_DEADLINE_S` | `7200` | Overall limit for one review. |
 | `ORCH_POLL_INTERVAL_S` | `30` | Seconds between status checks of a running recipe (not the worklist poll). |
 | `ORCH_MAX_OUT_BYTES` | `52428800` | Cap on what a sandbox may send back. |
+| `ORCH_CONTEXT_MAX_BYTES` | `1073741824` | Total size of the related repositories' files (see "Related code") per review. A related repo that would pass it is skipped and logged (`skipped.too_big`); there is no limit on how many repos. |
 | `ORCH_GITHUB_TOKEN_EXPIRES_AT` | unset | Expiry of `GITHUB_TOKEN`: an ISO date (`2027-03-01`, midnight UTC) or an RFC3339 timestamp (`2027-03-01T12:00:00Z`; no offset = UTC). Feeds `autoreview_github_token_expiry_timestamp_seconds` when GitHub sends no `github-authentication-token-expiration` header (the header wins when present). Take it from the token's rotation date. A value that is neither exits 2. Example (Application config, next to the SealedSecret; not a secret): `ORCH_GITHUB_TOKEN_EXPIRES_AT: "2027-03-01"` in the ConfigMap that supplies the other `ORCH_*` values, or a plain `env` entry. The `setup-k3s` side is not part of this repository. |
 | `ORCH_GRACE_S` | `25` | On SIGTERM/SIGINT: seconds to wait for running reviews, then exit 0. Keep `terminationGracePeriodSeconds` above it. |
 | `ORCH_WORK_DIR` | `/work` | Clones and run outputs. |
@@ -146,9 +147,21 @@ At the first tick and every 10th, the orchestrator lists sandboxes (`openshell s
 
 Requests: cpu `250m`, memory `512Mi`. Memory limit `1Gi` (a sandbox's output archive of up to 50 MiB is held in memory several times over; clones are on disk). No CPU limit (cluster standard). `/work` emptyDir: `sizeLimit` of at least `5Gi` (full-history clone of the PR's repo, twice at `ORCH_MAX_PARALLEL=2`; the clone is deleted after each review, outputs stay). `/tmp` and `.config` tmpfs: `64Mi` is plenty. The sandboxes run in `openshell-sandboxes`, not in this pod.
 
+## Related code (context for the review)
+
+The review session also gets the code of repositories the PR's repo depends on, found in the PR head tree (no list to configure), read-only at `/sandbox/context/<owner>/<repo>` in the sandbox, beside the checkout (`/sandbox/source/<repo>`), so the PR's diff never contains it.
+
+- **Submodules** of the PR repo are initialised recursively and shallow after the head checkout, each with its owner's installation token in the child environment only (nothing on disk). A submodule whose URL is not `https://github.com/<owner in ORCH_ALLOWED_OWNERS>/<repo>` (or `../<repo>`), or that the App cannot read, is skipped and logged (`submodules` line). Submodule trees are inside the checkout, so the agent-config strip covers them (fails closed like the main repo).
+- **Related repos** (depth 1, the dependencies of a related repo are not followed): `uses: <owner>/<repo>[/path]@<ref>` in `.github/workflows/*.yml|yaml`; `git+https://github.com/<owner>/<repo>[.git][@<ref>]` in `pyproject.toml` and `requirements*.txt`; any `ghcr.io/<owner>/<name>[:tag][@sha256:...]` in a `*.yml|yaml` line (not a comment) or a Dockerfile/Containerfile `FROM`. An image is mapped to its source repo by the OCI label `org.opencontainers.image.source` (anonymous GHCR token, manifest, first linux/amd64 manifest of an index, config blob), never by name; the label `org.opencontainers.image.revision` is the ref, else the default branch; no label: skipped. Only image owners in `ORCH_ALLOWED_OWNERS` are looked up. Copied files with a pinned source are not followed; reverse dependencies are not built (issue #39).
+- Filters: owner in `ORCH_ALLOWED_OWNERS`, not the PR repo itself, deduplicated by `owner/repo` (first ref wins, conflicts logged). A repo the installation cannot read (or whose ref cannot be fetched and whose default branch cannot either) is skipped and logged, the review never fails for it. **No count limit; the size budget is `ORCH_CONTEXT_MAX_BYTES`.**
+- Each is cloned shallow at its ref with that owner's installation token (same environment-only handling), `.git` removed, symlinks removed, agent config stripped (a failure fails the review), then uploaded as one directory. One `related` log line per review: `repos`, `count`, `by_case` (workflow, pip, image, dockerfile), `skipped` (by reason: `owner`, `self`, `duplicate`, `unreadable`, `too_big`, `no_label`, `image_unavailable`, `label_not_github`), `conflicts`, `bytes`.
+- The recipe appends a note to the intent file (after the PR description) listing the directories, saying to read them and never review them. The orchestrator also drops (`findings on related code dropped`) any finding whose every cited path is under `/sandbox/context/`; the apply step cannot keep one either (its evidence check reads the checkout).
+- Disk: `/work` holds one extra clone per related repo during a review (removed with the run directory); size `/work` for the sum of the related repos too. The sandbox disk is whatever the OpenShell sandbox pod gets from the cluster; this repository sets no limit for it, so check the cluster's ephemeral-storage default for `openshell-sandboxes`.
+
 ## Network the container needs
 
 - Egress to GitHub over https: `api.github.com:443` (REST, GraphQL via `gh`) and `github.com:443` (git fetch).
+- Egress to `ghcr.io:443` (anonymous `GET /token` and `/v2/...` manifest and config-blob reads, plus the blob redirect target) to map an image to its source repository (see "Related code"). Unreachable: those images are skipped and logged, the review goes on.
 - Egress to the OpenShell gateway Service (`openshell.openshell.svc.cluster.local:8080`, mTLS), and cluster DNS.
 - Nothing else: no registry pulls from the pod, no Anthropic access (the sandbox has it, through the provider).
 

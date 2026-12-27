@@ -1,6 +1,7 @@
 """The sandbox's output is untrusted input to the privileged side: vet the archive, extract only what is expected, parse against a shape."""
 import io
 import json
+import posixpath
 import re
 import tarfile
 from pathlib import Path, PurePosixPath
@@ -68,6 +69,23 @@ def count_severities(findings: Path) -> dict:
     for i in _load(findings).get("findings", []):
         counts[i["severity"]] = counts.get(i["severity"], 0) + 1
     return counts
+
+
+def drop_context(findings: Path, clone_dir: str) -> int:
+    """Remove the findings whose every cited path is related code (/sandbox/context/...): that code is reference only, a finding must be about the PR's files.
+    Paths are resolved against the checkout like the sandbox does. Returns how many were dropped."""
+    doc = _load(findings)
+    keep, dropped = [], 0
+    for f in doc["findings"]:
+        paths = [posixpath.normpath(posixpath.join(clone_dir, str(loc.get("path", "")))) for loc in (f.get("locations") or []) if isinstance(loc, dict)]
+        if paths and all(p.startswith("/sandbox/context/") for p in paths):
+            dropped += 1
+        else:
+            keep.append(f)
+    if dropped:
+        doc["findings"] = keep
+        findings.write_text(json.dumps(doc, indent=2) + chr(10), encoding="utf-8")
+    return dropped
 
 
 def run_tag(findings: Path) -> str:

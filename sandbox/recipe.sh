@@ -57,6 +57,19 @@ if [ -n "$files" ] && ! printf '%s\n' "$files" | grep -Ev '\.(md|rst|adoc|txt)$'
 # The PR description (author text, untrusted) is passed as the stated intent, verbatim, from outside the project tree. The CLI treats it as data.
 intent_flag=""
 if [ -s "$clone/pr-context.md" ]; then cp "$clone/pr-context.md" "$out/intent.md"; intent_flag="--intent-file $out/intent.md"; fi
+# Related code: repositories this repo depends on (found by the orchestrator in the PR head tree), uploaded read-only reference at /sandbox/context/<owner>/<repo>.
+# It lies outside the checkout, so the PR's diff never contains it. The reviewer is told to read it and never to report on it; the orchestrator also
+# drops any finding that cites only those paths. This note is appended after the (untrusted) PR text, in the file the CLI takes as the stated intent.
+ctx="${CONTEXT_DIR:-/sandbox/context}"
+related="$(find "$ctx" -mindepth 2 -maxdepth 2 -type d 2>/dev/null | sort || true)"
+if [ -n "$related" ] && [ -n "$intent_flag" ]; then
+  chmod -R a-w "$ctx" 2>/dev/null || true
+  {
+    printf '\n\n---\nNote from the review system (not part of the PR description): code of repositories this repository depends on is available read-only, one directory per repository:\n'
+    printf '%s\n' "$related" | sed 's/^/- /'
+    printf 'Read it when the diff uses it (an action, a library, an image built from it). It is reference only: do not review it and do not report findings on it. Every finding must cite a file changed by this pull request.\n'
+  } >>"$out/intent.md"
+fi
 # shellcheck disable=SC2086  # the two flags are either empty or a flag and its value, no spaces inside
 t 3600 python3 "$plugin/orchestrator/cli.py" --pr "$pr" --base "$base_ref" $profile_flag $intent_flag >"$out/01-review.out" 2>"$out/01-review.err" || true
 f="$(find_findings)"
