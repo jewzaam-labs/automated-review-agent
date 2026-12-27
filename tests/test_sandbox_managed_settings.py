@@ -24,6 +24,10 @@ class ManagedSettingsTest(unittest.TestCase):
         containerfile = (SANDBOX / "Containerfile").read_text(encoding="utf-8")
         self.assertIn("COPY sandbox/managed-settings.json /etc/claude-code/managed-settings.json", containerfile)
 
+    def test_containerfile_has_no_literal_backslash_n(self):
+        # a literal \n in a RUN line reaches /bin/sh as an argument and fails the image build
+        self.assertNotIn("\\n", (SANDBOX / "Containerfile").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
