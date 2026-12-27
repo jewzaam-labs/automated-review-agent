@@ -68,9 +68,12 @@ jobs:
   # Opens or updates the setup-k3s PR that pins this digest (OPENSHELL_IMAGE).
   bump:
     needs: publish
-    uses: ./.github/workflows/bump-setup-k3s.yml
+    uses: jewzaam-labs/standards/.github/workflows/gitops-image-bump.yml@2c233804b88d75d6d7b20da3c9f8feaab31e3859
     with:
-      image: automated-review-agent-sandbox
+      image: ghcr.io/jewzaam-labs/automated-review-agent-sandbox
       digest: ${{ needs.publish.outputs.digest }}
       files: gitops/apps/automated-review/configmap-config.yaml
-    secrets: inherit
+      scope: automated-review
+      client-id: ${{ vars.IMAGE_BUMP_CLIENT_ID }}
+    secrets:
+      private-key: ${{ secrets.IMAGE_BUMP_PRIVATE_KEY }}
