@@ -113,6 +113,9 @@ def discover(root: Path, self_slug: str, owners, resolve):
                 continue
         else:
             slug = f"{o}/{name}"
+        if slug.split("/")[1].startswith("."):  # "." and ".." would make the clone directory the context root or its parent
+            skip("bad_name")
+            continue
         ref = ref if ref and clone_mod.SAFE_REF.match(ref) and ".." not in ref else ""
         if slug.lower() == self_slug.lower():
             skip("self")
@@ -219,26 +222,64 @@ def _fetch(runner, log, scanner, slug, ref, token, dest: Path, deadline):
                 os.unlink(os.path.join(cur, n))
 
 
-def build_context(runner, log, scanner, token_for, owners, repo_dir: Path, self_slug: str, ctx_root: Path, deadline, max_bytes: int, http=ghcr_http) -> list:
-    """Clone every related repo to <ctx_root>/<owner>/<repo>; returns the slugs. Logs one `related` line. The caller strips agent config over ctx_root (fail closed)."""
+def make_admit(info, self_slug: str):
+    """admit(owner, repo) -> (reason, bytes). `info(owner, repo)` is GET /repos/{owner}/{repo} with that owner's token (raises StepError/OSError).
+    reason "" = admitted; "unreadable" = the lookup failed; "private" = a private repo is admitted only into a private PR repo of the same owner.
+    bytes = the API `size` (KB) * 1024, an estimate. A failed lookup of the PR repo itself counts as public (fail closed)."""
+    cache = {}
+
+    def meta(o, r):
+        k = f"{o}/{r}".lower()
+        if k not in cache:
+            try:
+                d = info(o, r)
+                cache[k] = (d["private"], int(d.get("size") or 0) * 1024) if isinstance(d.get("private"), bool) else None
+            except (StepError, OSError, ValueError, TypeError, KeyError, AttributeError):
+                cache[k] = None
+        return cache[k]
+
+    def admit(o, r):
+        got = meta(o, r)
+        if got is None:
+            return "unreadable", 0
+        if got[0]:
+            so, sr = self_slug.split("/")
+            me = meta(so, sr)
+            if not (me and me[0] and o.lower() == so.lower()):
+                return "private", 0
+        return "", got[1]
+    return admit
+
+
+def build_context(runner, log, scanner, token_for, owners, repo_dir: Path, self_slug: str, ctx_root: Path, deadline, max_bytes: int, admit, http=ghcr_http) -> list:
+    """Clone every related repo to <ctx_root>/<owner>/<repo>; returns the slugs. Logs one `related` line. The caller strips agent config over ctx_root (fail closed).
+    admit: see make_admit. The API size skips a repo before it is fetched; the size of the cloned tree is the backstop."""
     found, by_case, skipped, conflicts = discover(repo_dir, self_slug, owners, lambda o, i, t: oci_source(o, i, t, http))
     done, used = [], 0
     for slug, (ref, case) in found.items():
         o, r = slug.split("/")
         dest = ctx_root / o / r
-        try:
-            dest.mkdir(parents=True)
-            _fetch(runner, log, scanner, slug, ref, token_for(o, r), dest, deadline)
-            size = _tree_bytes(dest)
-            if used + size > max_bytes:
-                raise OverflowError
-        except (StepError, OverflowError) as e:
-            if isinstance(e, StepError) and e.step == "deadline":
-                raise
-            why = "too_big" if isinstance(e, OverflowError) else "unreadable"
+        why, est = admit(o, r)
+        if not why and used + est > max_bytes:
+            why = "too_large"
+        made = False
+        if not why:
+            try:
+                dest.mkdir(parents=True)
+                made = True
+                _fetch(runner, log, scanner, slug, ref, token_for(o, r), dest, deadline)
+                size = _tree_bytes(dest)
+                if used + size > max_bytes:
+                    why = "too_large"
+            except (StepError, OSError) as e:
+                if isinstance(e, StepError) and e.step == "deadline":
+                    raise
+                why = "unreadable"
+        if why:
             skipped[why] = skipped.get(why, 0) + 1
             by_case[case] -= 1
-            shutil.rmtree(dest, ignore_errors=True)
+            if made:
+                shutil.rmtree(dest, ignore_errors=True)
             continue
         used += size
         done.append(slug)

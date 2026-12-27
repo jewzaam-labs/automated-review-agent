@@ -163,7 +163,7 @@ def submodules(repo_dir: Path, owner: str) -> list:
     return found
 
 
-def init_submodules(runner, log, scanner, repo_dir: Path, owner: str, token_for, owners, deadline=None, _depth=0) -> dict:
+def init_submodules(runner, log, scanner, repo_dir: Path, owner: str, token_for, owners, deadline=None, _depth=0, admit=None) -> dict:
     """Shallow, recursive. Only github.com/<allowed owner>/<repo> over https that the App can read; each one is fetched with ITS owner's token in the child env
     (nothing on disk), one submodule per git call, and the recursion is mine so a nested URL is vetted too. Returns {"initialised": n, "skipped": {reason: n}}."""
     res = {"initialised": 0, "skipped": {}}
@@ -180,6 +180,10 @@ def init_submodules(runner, log, scanner, repo_dir: Path, owner: str, token_for,
             skip("url_not_allowed")
             continue
         o, r = m.group(1), m.group(2)
+        why = admit(o, r)[0] if admit else ""  # related.make_admit: a private repo never enters a public PR repo's review
+        if why:
+            skip(why)
+            continue
         try:
             tok = token_for(o, r)
             env = git_env(tok)
@@ -191,7 +195,7 @@ def init_submodules(runner, log, scanner, repo_dir: Path, owner: str, token_for,
             skip("unreadable")
             continue
         res["initialised"] += 1
-        sub = init_submodules(runner, log, scanner, repo_dir / path, o, token_for, owners, deadline, _depth + 1)
+        sub = init_submodules(runner, log, scanner, repo_dir / path, o, token_for, owners, deadline, _depth + 1, admit)
         res["initialised"] += sub["initialised"]
         for k, n in sub["skipped"].items():
             res["skipped"][k] = res["skipped"].get(k, 0) + n
