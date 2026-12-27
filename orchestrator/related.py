@@ -152,22 +152,31 @@ def ghcr_http(url, headers, timeout=30):
     return 0, b""
 
 
-def oci_source(owner: str, image: str, tag: str, http=ghcr_http):
+def oci_source(owner: str, image: str, tag: str, http=ghcr_http, log=None):
     """(source "owner/repo", revision) from the image's OCI labels (anonymous pull token; an index is resolved to its first linux/amd64 manifest)."""
     name = f"{owner}/{image}"
 
     def get_json(url, headers):
+        why, status = "image_unavailable", None  # reason values stay bounded: they may become counter labels
         try:
             status, body = http(url, headers)
             doc = json.loads(body) if status == 200 else None
-        except (OSError, ValueError):
+            if status != 200:
+                why = f"image_http_{status}"
+        except OSError:
+            doc, why = None, "image_network"
+        except ValueError:
             doc = None
         if not isinstance(doc, dict):
-            raise Unresolved("image_unavailable")
+            if log:
+                log.warning("related image lookup failed", image=f"{name}:{tag}", reason=why, status=status)
+            raise Unresolved(why)
         return doc
 
     tok = get_json(f"https://ghcr.io/token?scope=repository:{urllib.parse.quote(name, safe='')}:pull", {}).get("token")
     if not isinstance(tok, str) or not tok:
+        if log:
+            log.warning("related image lookup failed", image=f"{name}:{tag}", reason="image_unavailable", status=200)
         raise Unresolved("image_unavailable")
     hdr = {"Authorization": "Bearer " + tok, "Accept": MANIFESTS}
     base = f"https://ghcr.io/v2/{name}"
@@ -222,7 +231,7 @@ def _fetch(runner, log, scanner, slug, ref, token, dest: Path, deadline):
                 os.unlink(os.path.join(cur, n))
 
 
-def make_admit(info, self_slug: str):
+def make_admit(info, self_slug: str, log=None):
     """admit(owner, repo) -> (reason, bytes). `info(owner, repo)` is GET /repos/{owner}/{repo} with that owner's token (raises StepError/OSError).
     reason "" = admitted; "unreadable" = the lookup failed; "private" = a private repo is admitted only into a private PR repo of the same owner.
     bytes = the API `size` (KB) * 1024, an estimate. A failed lookup of the PR repo itself counts as public (fail closed)."""
@@ -234,8 +243,11 @@ def make_admit(info, self_slug: str):
             try:
                 d = info(o, r)
                 cache[k] = (d["private"], int(d.get("size") or 0) * 1024) if isinstance(d.get("private"), bool) else None
-            except (StepError, OSError, ValueError, TypeError, KeyError, AttributeError):
+            except (StepError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
                 cache[k] = None
+                m = re.search(r"answered (\d{3})", e.detail) if isinstance(e, StepError) else None  # github.get puts the status in the detail
+                if log:
+                    log.warning("related repo lookup failed", repo=k, error=type(e).__name__, status=int(m.group(1)) if m else None)
         return cache[k]
 
     def admit(o, r):
@@ -254,7 +266,7 @@ def make_admit(info, self_slug: str):
 def build_context(runner, log, scanner, token_for, owners, repo_dir: Path, self_slug: str, ctx_root: Path, deadline, max_bytes: int, admit, http=ghcr_http) -> list:
     """Clone every related repo to <ctx_root>/<owner>/<repo>; returns the slugs. Logs one `related` line. The caller strips agent config over ctx_root (fail closed).
     admit: see make_admit. The API size skips a repo before it is fetched; the size of the cloned tree is the backstop."""
-    found, by_case, skipped, conflicts = discover(repo_dir, self_slug, owners, lambda o, i, t: oci_source(o, i, t, http))
+    found, by_case, skipped, conflicts = discover(repo_dir, self_slug, owners, lambda o, i, t: oci_source(o, i, t, http, log))
     done, used = [], 0
     for slug, (ref, case) in found.items():
         o, r = slug.split("/")

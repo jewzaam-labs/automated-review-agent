@@ -132,7 +132,7 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         run_dir = cfg.work_dir / run_id
         stage = run_dir / "stage"
         repo_dir = clone_mod.clone(deps.runner, log, deps.scanner, meta, cfg.token_for(owner, repo, "clone"), stage, deadline)
-        admit = related_mod.make_admit(lambda o, r: deps.github.get(f"/repos/{o}/{r}", "clone"), f"{owner}/{repo}")
+        admit = related_mod.make_admit(lambda o, r: deps.github.get(f"/repos/{o}/{r}", "clone"), f"{owner}/{repo}", log)
         subs = clone_mod.init_submodules(deps.runner, log, deps.scanner, repo_dir, owner, lambda o, r: cfg.token_for(o, r, "clone"), cfg.allowed_owners, deadline,
                                          admit=admit)
         if subs["initialised"] or subs["skipped"]:
