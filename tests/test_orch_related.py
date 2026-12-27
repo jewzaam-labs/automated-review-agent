@@ -208,6 +208,22 @@ class Submodules(unittest.TestCase):
         r = R()
         return r, clone_mod.init_submodules(r, None, F.Scanner([F.TOKEN]), self.tmp, "o", lambda o, n: "tok", OWNERS)
 
+    def test_submodule_failure_is_logged_with_path_url_and_tail(self):
+        import io
+        (self.tmp / ".gitmodules").write_text('[submodule "a"]\n\tpath = libs/a\n\turl = https://github.com/dep/a\n[submodule "b"]\n\tpath = libs/b\n\turl = https://evil/x\n')
+
+        class Bad:
+            def run(self, argv, *, timeout, env=None, cwd=None):
+                return Result(1, "", "fatal: no such remote")
+        log = F.Log(F.Scanner([F.TOKEN]), io.StringIO())
+        res = clone_mod.init_submodules(Bad(), log, F.Scanner([F.TOKEN]), self.tmp, "o", lambda o, n: "tok", OWNERS)
+        self.assertEqual(res["skipped"], {"unreadable": 1, "url_not_allowed": 1})
+        w = [x for x in map(json.loads, log.stream.getvalue().splitlines()) if x["level"] == "warning"]
+        nf = [x for x in w if x["msg"] == "submodule not fetched"]
+        self.assertEqual([(x["path"], x["url"]) for x in nf], [("libs/a", "https://github.com/dep/a")])
+        self.assertIn("no such remote", json.dumps(nf))
+        self.assertEqual([x["path"] for x in w if x["msg"] == "submodule skipped"], ["libs/b"])
+
     def test_duplicate_path_or_name_is_ambiguous(self):
         r, res = self._run('[submodule "good"]\n\tpath = libs/x\n\turl = https://github.com/dep/a\n'
                            '[submodule "other"]\n\tpath = libs/x\n\turl = https://github.com/dep/private\n'
@@ -370,6 +386,36 @@ class Admission(unittest.TestCase):
         (self.tmp / "ctx" / "dep" / "lib").write_text("a file where the directory goes")
         self.assertEqual(self.ctx("- uses: dep/lib@v1\n", {"dep/lib": {"private": False, "size": 1}})[0], [])
         self.assertEqual(self.skipped(), {"unreadable": 1})
+
+    def warnings(self):
+        return [x for x in map(json.loads, self.log.stream.getvalue().splitlines()) if x["level"] == "warning"]
+
+    def test_clone_failure_is_logged_with_step_reason_and_tail(self):
+        tree(self.tmp / "pr", {".github/workflows/ci.yml": "- uses: dep/lib@v1\n"})
+
+        class Bad:
+            def run(self, argv, *, timeout, env=None, cwd=None):
+                return Result(1, "", "fatal: repository not found")
+        got = related.build_context(Bad(), self.log, F.Scanner([F.TOKEN]), lambda o, r: F.TOKEN, OWNERS, self.tmp / "pr", "o/r", self.tmp / "ctx", None,
+                                    10_000_000, related.make_admit(info_of({"dep/lib": {"private": False, "size": 1}}), "o/r"))
+        self.assertEqual((got, self.skipped()), ([], {"unreadable": 1}))
+        w = [x for x in self.warnings() if x["msg"] == "related repo not fetched"]
+        self.assertEqual(len(w), 1)
+        self.assertEqual((w[0]["repo"], w[0]["step"]), ("dep/lib", "clone"))
+        self.assertIn("repository not found", json.dumps(w[0]))
+
+    def test_oserror_in_clone_is_logged_with_class(self):
+        (self.tmp / "ctx" / "dep").mkdir(parents=True)
+        (self.tmp / "ctx" / "dep" / "lib").write_text("x")
+        self.ctx("- uses: dep/lib@v1\n", {"dep/lib": {"private": False, "size": 1}})
+        w = [x for x in self.warnings() if x["msg"] == "related repo not fetched"]
+        self.assertEqual([(x["repo"], x["error"]) for x in w], [("dep/lib", "FileExistsError")])
+
+    def test_private_and_too_large_skips_are_logged(self):
+        self.ctx("- uses: dep/priv@v1\n", {"o/r": {"private": False}, "dep/priv": {"private": True}})
+        self.ctx("- uses: dep/big@v1\n", {"dep/big": {"private": False, "size": 2048}}, max_bytes=1000)
+        self.assertEqual([(x["repo"], x["reason"]) for x in self.warnings() if x["msg"] == "related repo not fetched"],
+                         [("dep/priv", "private"), ("dep/big", "too_large")])
 
 
 if __name__ == "__main__":
