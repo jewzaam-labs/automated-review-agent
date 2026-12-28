@@ -11,6 +11,8 @@ from .github import STATES
 
 RESULTS = ("posted", "failed", "cancelled")
 REQUEST_RESULTS = ("requested", "failed")
+REAP_KINDS = ("gateway", "cr")
+REAP_RESULTS = ("deleted", "failed", "dry_run", "skipped")
 SEVERITIES = ("critical", "important", "suggestion", "needs-review")
 # The `X-RateLimit-Resource` values GitHub documents; anything else is `other`.
 RESOURCES = ("core", "search", "graphql", "code_search", "integration_manifest", "source_import", "code_scanning_upload",
@@ -30,6 +32,7 @@ SPEC = {
     "autoreview_reviews_in_flight": ("gauge", "Reviews running now", {}, ()),
     "autoreview_queue_wait_seconds": ("histogram", "Seconds from first seen (pending) to reviewing", {}, SLOW),
     "autoreview_review_requests_total": ("counter", "Review requests to ORCH_REVIEW_REQUESTED_LOGIN when a review starts", {"repo": None, "result": REQUEST_RESULTS}, ()),
+    "autoreview_orphan_reaps_total": ("counter", "Orphaned sandboxes: gateway-known and idle (kind gateway) or a CR with no gateway record (kind cr)", {"kind": REAP_KINDS, "result": REAP_RESULTS}, ()),
     "autoreview_findings_total": ("counter", "Findings in posted reviews", {"repo": None, "severity": SEVERITIES}, ()),
     "autoreview_sandbox_create_seconds": ("histogram", "Seconds to create a sandbox", {}, CREATE),
     "autoreview_last_poll_success_timestamp_seconds": ("gauge", "Unix time of the last tick that read and listed the worklist", {}, ()),

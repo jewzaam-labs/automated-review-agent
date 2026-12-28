@@ -17,7 +17,7 @@ from .errors import StepError
 from .github import PR_URL, SKIP_LABEL, STATE_PREFIX, STATES, bare_login, parse_pr_url
 from .metrics import Metrics
 from .run import run_review
-from .sandbox import openshell_env, own_sandboxes
+from .sandbox import MARKER, openshell_env, own_sandboxes
 from .scan import tail_lines
 from .threads import Threads
 
@@ -268,26 +268,38 @@ class Watcher:
             self.log.warning("gateway unreachable", step="create", reason="gateway_unreachable", rc=r.rc, timed_out=r.timed_out or None,
                              tail=tail_lines(r.stderr or r.stdout, self.log.scanner))
         elif due and not self.cfg.keep_sandbox:
-            self._reap(runner, env, r.stdout)
+            self._reap(runner, env)
 
-    def _reap(self, runner, env, listing: str) -> None:
-        """Delete this Deployment's sandboxes (`cfg.sandbox_prefix` + 12 hex, `rw-` in watch mode) it is not using: left by a crash, a SIGTERM abandon
-        or a closed PR. Other prefixes (one-shot `ra-`, by hand, anyone else's) are never touched. `live` is read after the listing, so a sandbox
-        created since is protected (run_review registers the name before it creates)."""
+    def _reap(self, runner, env) -> None:
+        """Delete this Deployment's sandboxes that this orchestrator created (the creator marker, via `sandbox list --selector`) and does not
+        use: left by a crash, a SIGTERM abandon or a closed PR. Unmarked sandboxes (made by hand, by anyone else, or before the marker) are never
+        touched; the prefix check stays as a second guard. `live` is read after the listing, so a sandbox created since is protected (run_review
+        registers the name before it creates, and releases it only after its delete, i.e. after collect)."""
+        try:
+            r = runner.run(["openshell", "sandbox", "list", "--selector", MARKER], timeout=30, env=env)
+        except Exception as e:  # noqa: BLE001
+            self.log.warning("reap listing failed", **self._crash(e))
+            return
+        if r.rc != 0 or r.timed_out:
+            self.log.warning("reap listing failed", rc=r.rc, timed_out=r.timed_out or None, tail=tail_lines(r.stderr or r.stdout, self.log.scanner, 3))
+            return
         live = set(self.deps.live)
-        for name in own_sandboxes(listing, self.cfg.sandbox_prefix):
+        for name in own_sandboxes(r.stdout, self.cfg.sandbox_prefix):
             if name in live or self.stop.is_set():
                 continue
             try:
                 r = runner.run(["openshell", "sandbox", "delete", name], timeout=60, env=env)
             except Exception as e:  # noqa: BLE001 - the reaper is best effort
                 self.log.warning("reap failed", sandbox=name, **self._crash(e))
+                self.metrics.inc("autoreview_orphan_reaps_total", kind="gateway", result="failed")
                 continue
             self.last_tick = self.clock()
             if r.rc == 0:
                 self.log.info("reaped sandbox", sandbox=name, rc=r.rc, timed_out=r.timed_out or None)
+                self.metrics.inc("autoreview_orphan_reaps_total", kind="gateway", result="deleted")
             else:
                 self.log.warning("reap failed", sandbox=name, rc=r.rc, timed_out=r.timed_out or None, tail=tail_lines(r.stderr or r.stdout, self.log.scanner, 3))
+                self.metrics.inc("autoreview_orphan_reaps_total", kind="gateway", result="failed")
 
     def _status(self, key: str, sha: str, context: str, state: str, desc: str) -> None:
         """A commit status on the head (needs statuses: write). Never raises, never changes a review's outcome.

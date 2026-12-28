@@ -47,6 +47,10 @@ def openshell_env(gateway: str = "") -> dict:
 NAME_PREFIX = "ra-"  # one-shot / by-hand; the watch Deployment names (and reaps) `rw-` (Config.sandbox_prefix)
 WATCH_PREFIX = "rw-"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# Creator marker: set on every sandbox this orchestrator creates (`sandbox create --label`, openshell v0.1.13 main.rs:1699), so the reaper lists only
+# `sandbox list --selector` (main.rs:1783) matches. A name prefix alone proves nothing about who made a sandbox.
+MARKER = "created-by=automated-review"
+EXISTS = re.compile(r"already ?exists", re.I)
 
 
 def own_sandboxes(listing: str, prefix: str = NAME_PREFIX) -> list:
@@ -66,6 +70,7 @@ class Sandbox:
         self.sleep, self.poll_s = sleep, poll_s
         self.env = openshell_env(gateway)
         self.created = False
+        self.on_exists = None  # (attempt start, unix time) -> True when it removed the orphan CR behind a 409 AlreadyExists; create is then retried once
 
     def _run(self, step, reason, argv, timeout, what, capped=True):
         r = self.runner.run(["openshell", *argv], timeout=self.deadline.cap(timeout) if capped else timeout, env=self.env)
@@ -87,12 +92,21 @@ class Sandbox:
     def create(self) -> None:
         left = self.runner.run(["openshell", "sandbox", "delete", self.name], timeout=self.deadline.cap(60), env=self.env)  # a leftover of an earlier attempt
         self.log.info("leftover sandbox cleanup", sandbox=self.name, rc=left.rc, timed_out=left.timed_out or None)  # rc != 0 is the normal "none there"
-        t0 = time.monotonic()
+        t0, started = time.monotonic(), time.time()
         self.created = True  # delete even if create half-succeeded
-        self._run("create", "sandbox_create_failed",
-                  ["sandbox", "create", "--name", self.name, "--from", self.image, "--provider", self.provider, "--policy", self.policy,
-                   "--detach", "--", "sleep", str(int(self.deadline.remaining()) + 300)], 600, "sandbox create")
+        argv = ["sandbox", "create", "--name", self.name, "--label", MARKER, "--from", self.image, "--provider", self.provider, "--policy", self.policy,
+                "--detach", "--", "sleep", str(int(self.deadline.remaining()) + 300)]
+        try:
+            self._run("create", "sandbox_create_failed", argv, 600, "sandbox create")
+        except StepError as e:
+            if not (self.on_exists and any(EXISTS.search(x) for x in e.tail) and self.on_exists(started)):
+                raise
+            self._run("create", "sandbox_create_failed", argv, 600, "sandbox create")
         self.log.info("sandbox created", sandbox=self.name, seconds=round(time.monotonic() - t0, 1))
+
+    def listed(self) -> set:
+        """Names of this prefix the gateway lists now; raises when it cannot list (never an empty answer from a failed call)."""
+        return set(own_sandboxes(self._run("create", "gateway_unreachable", ["sandbox", "list"], 30, "sandbox list"), self.name[:3]))
 
     def upload(self, repo_dir) -> None:
         # destination is the PARENT: the uploaded directory's name is the target name (gotcha 11); --no-git-ignore keeps pr-context.md.
