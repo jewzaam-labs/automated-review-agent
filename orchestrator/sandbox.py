@@ -195,7 +195,8 @@ class Sandbox:
         script = f"cd /sandbox/files && find turns.jsonl costs.json -maxdepth 0 2>/dev/null | tar cf - -T - 2>/dev/null | head -c {cap + 1} | base64 -w0"
         try:
             raw = base64.b64decode(self._exec("collect", "outputs_missing", script, (), (), 60, "turns fetch", capped=False).strip().encode(), validate=True)
-        except Exception:  # noqa: BLE001 - never changes the review's outcome
+        except Exception as e:  # noqa: BLE001 - never changes the review's outcome
+            self.log.warning("turn data not fetched", step="collect", detail=type(e).__name__ + (f": {e.reason}" if isinstance(e, StepError) else ""))
             return b""
         return raw if len(raw) <= cap else b""
 
