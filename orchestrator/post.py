@@ -9,12 +9,15 @@ from .proc import clean_env
 from .scan import tail_lines
 
 SCRIPT = ("skills", "review", "scripts", "post-review.py")
+# The person the review header names (owner's choice), not the posting account. The plugin's already-posted check then trusts only this
+# login, which never matters here: every run has a fresh run_id and the orchestrator never re-posts a run.
+ON_BEHALF_OF = "jewzaam"
 
 
 class Poster:
     def __init__(self, runner, scanner, plugin_dir: str, python: str = "", on_behalf_of=None):
         """on_behalf_of: a callable returning a login. Set for a GitHub App: post-review.py must not ask GET /user (an installation token cannot),
-        and `--on-behalf-of <bot login>` also makes the bot the account whose earlier posts count for its already-posted check."""
+        the orchestrator passes ON_BEHALF_OF."""
         self.runner, self.scanner, self.on_behalf_of = runner, scanner, on_behalf_of
         self.script = Path(plugin_dir).joinpath(*SCRIPT)
         self.python = python or sys.executable
