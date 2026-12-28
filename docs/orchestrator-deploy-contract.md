@@ -137,7 +137,9 @@ Token permissions in full: Contents read; Pull requests read and write; Issues w
 
 ## Reaper
 
-At the first tick and every 10th, the orchestrator lists sandboxes (`openshell sandbox list`, workspace `OPENSHELL_WORKSPACE`) and deletes those named `rw-<12 hex>` that it is not using: leftovers of a crash, a SIGTERM abandon or a closed PR. The watch Deployment names its own sandboxes `rw-<12 hex>`, and the single replica owns that namespace: never run a second replica against the same workspace, and give nothing else that name shape. One-shot and by-hand runs use `ra-<12 hex>` and other names are never touched. The listing format is not verified: names are found as whole words, not by column.
+At the first tick and every 10th, the orchestrator lists the sandboxes it marked (`openshell sandbox list --selector created-by=automated-review`, workspace `OPENSHELL_WORKSPACE`) and deletes those named `rw-<12 hex>` that it is not using: leftovers of a crash, a SIGTERM abandon or a closed PR. A sandbox without the label is never reaped. A Sandbox CR the gateway has no record of is handled separately, see `ORCH_ORPHAN_CR_REAP`. The watch Deployment names its own sandboxes `rw-<12 hex>`, and the single replica owns that namespace: never run a second replica against the same workspace, and give nothing else that name shape. One-shot and by-hand runs use `ra-<12 hex>` and other names are never touched. The listing format is not verified: names are found as whole words, not by column.
+
+**Upgrade from an image without the marker (one time).** Sandboxes created before the `created-by=automated-review` label existed, including reviews in flight during the rollout, are no longer reaped. After the new image is running and no review is in flight, list the workspace's sandboxes (`openshell sandbox list`) and those with the label (`openshell sandbox list --selector created-by=automated-review`). Delete every `rw-<12 hex>` name that appears only in the first list (`openshell sandbox delete <name>`). Leave `ra-` and other names alone.
 
 ## Ports and probes
 
