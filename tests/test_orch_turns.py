@@ -143,6 +143,40 @@ class Turns(unittest.TestCase):
         self.assertTrue(box.fetch_turns())
         self.assertTrue(any("turns.jsonl costs.json" in " ".join(c) for c in runner.calls))
 
+    def test_window_names_are_capped_process_wide(self):
+        from orchestrator.quota import MAX_WINDOWS
+        m, t, log, buf = setup()
+        for i in range(2):
+            t.record("probe", {f"w{n}": (0.1 * (i + 1), 5, "allowed") for n in range(MAX_WINDOWS + 5)}, None, log)
+        self.assertEqual(len(t.last), MAX_WINDOWS)
+        self.assertEqual(buf.getvalue().count("window dropped"), 1)
+        self.assertNotIn("w20", m.render("claude_turn_"))
+
+    def test_unreadable_costs_json_is_counted_and_logged(self):
+        m, t, log, buf = setup()
+        d = Path(tempfile.mkdtemp())
+        (d / "costs.json").write_text("{not json", encoding="utf-8")
+        self.assertIsNone(turns.models_of_costs("{not json"))
+        t.record_review(d, log)
+        self.assertEqual(val(m, "claude_turn_quota_delta_skipped_total", reason="no_costs"), 1)
+        self.assertIn("turn costs unreadable", buf.getvalue())
+
+    def test_failed_turns_fetch_is_logged(self):
+        import orch_fakes as F
+        from orchestrator.deadline import Deadline
+        from orchestrator.sandbox import Sandbox
+
+        class Broken(F.FakeRunner):
+            def run(self, argv, *, timeout, env=None, cwd=None):
+                if "turns.jsonl costs.json" in " ".join(str(a) for a in argv):
+                    return F.Result(1, "", "boom")
+                return super().run(argv, timeout=timeout, env=env, cwd=cwd)
+
+        buf = io.StringIO()
+        box = Sandbox(Broken(), Log(Scanner(), buf), Scanner(), Deadline(100, F.FakeClock()), "n", "i", "p", "q")
+        self.assertEqual(box.fetch_turns(), b"")
+        self.assertIn("turn data not fetched", buf.getvalue())
+
     def test_recipe_saves_costs_on_every_exit(self):
         src = (Path(__file__).resolve().parents[1] / "sandbox" / "recipe.sh").read_text(encoding="utf-8")
         trap = src.index("trap save_costs EXIT")

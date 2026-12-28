@@ -280,8 +280,8 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
             lost = Path(tempfile.mkdtemp())
             try:
                 outputs.extract(box.fetch_turns(), lost, 4 * 1024 * 1024)
-            except Exception:  # noqa: BLE001 - nothing came back: record_review counts it
-                pass
+            except Exception as e:  # noqa: BLE001 - nothing came back: record_review counts it
+                log.warning("turn data not extracted", step="collect", detail=type(e).__name__ + (f": {e.reason}" if isinstance(e, StepError) else ""))
             tr.record_review(lost, log)
             shutil.rmtree(lost, ignore_errors=True)
         if box and not cfg.keep_sandbox:

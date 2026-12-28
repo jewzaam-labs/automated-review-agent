@@ -23,7 +23,7 @@ TURN_SOURCES = ("probe", "review")
 TURN_MODELS = ("haiku", "sonnet", "opus", "other")
 TURN_TYPES = ("input", "output", "cache_read", "cache_creation")
 TURN_WINDOWS = ("five_hour", "seven_day", "other")
-TURN_SKIPS = ("reset", "negative", "no_result", "no_windows", "no_output")
+TURN_SKIPS = ("reset", "negative", "no_result", "no_windows", "no_output", "no_costs")
 SLOW = (10, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200)
 CREATE = (1, 2, 5, 10, 20, 30, 60, 120, 300, 600)
 

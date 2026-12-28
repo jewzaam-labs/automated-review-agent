@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 
 from .metrics import TURN_MODELS, TURN_TYPES
-from .quota import PollError, windows_of
+from .quota import MAX_WINDOWS, PollError, windows_of
 
 FAMILIES, TYPES = TURN_MODELS, TURN_TYPES
 _RESULT = {"input": "inputTokens", "output": "outputTokens", "cache_read": "cacheReadInputTokens", "cache_creation": "cacheCreationInputTokens"}
@@ -48,15 +48,15 @@ def models_of_result(d: dict) -> dict:
     return models
 
 
-def models_of_costs(text: str) -> dict:
-    """The review plugin's .tmp-review/costs.json (`entries`: model, cost_usd, token_usage). {} when unreadable."""
+def models_of_costs(text: str):
+    """The review plugin's .tmp-review/costs.json (`entries`: model, cost_usd, token_usage). None when unreadable."""
     models = {}
     try:
         for e in json.loads(text).get("entries", []):
             u = e.get("token_usage") if isinstance(e.get("token_usage"), dict) else {}
             _add(models, e.get("model", ""), e.get("cost_usd"), {t: u.get(k) for t, k in _USAGE.items()})
     except (ValueError, AttributeError, TypeError):
-        return {}
+        return None
     return models
 
 
@@ -88,7 +88,7 @@ def parse_turns(text: str) -> list:
 
 class Tracker:
     def __init__(self, metrics):
-        self.metrics, self.lock, self.last = metrics, threading.Lock(), {}  # last: window -> (utilization, resetsAt)
+        self.metrics, self.lock, self.last, self.capped = metrics, threading.Lock(), {}, False  # last: window -> (utilization, resetsAt)
 
     def record_review(self, out_dir, log) -> None:
         """turns.jsonl (the recipe's own claude runs) and costs.json (the plugin's agents) from the extracted outputs. Never raises: a review's outcome is not metrics'."""
@@ -100,7 +100,11 @@ class Tracker:
                 self.record_stream("review", f.read_text(encoding="utf-8", errors="replace"), log)
             c = Path(out_dir) / "costs.json"
             if c.is_file():
-                self.record("review", None, models_of_costs(c.read_text(encoding="utf-8", errors="replace")) or None, log, ledger=True)
+                models = models_of_costs(c.read_text(encoding="utf-8", errors="replace"))
+                if models is None:  # the plugin agents are most of a review's spend: say so when it is lost
+                    log.warning("turn costs unreadable", step="collect", detail="costs.json is not valid")
+                    self.metrics.inc("claude_turn_quota_delta_skipped_total", reason="no_costs")
+                self.record("review", None, models or None, log, ledger=True)
         except Exception as e:  # noqa: BLE001
             log.warning("turn quota not recorded", detail=f"{type(e).__name__}: {e}")
 
@@ -110,9 +114,15 @@ class Tracker:
 
     def record(self, source: str, windows, models, log, ledger: bool = False, **ctx) -> None:
         """ledger: the plugin's costs.json, cost only. It is not a turn and never has windows, so it adds to neither the turn count nor the skips."""
-        m, deltas, skips = self.metrics, {}, []
+        m, deltas, skips, kept = self.metrics, {}, [], {}
         with self.lock:
             for name, (u, r, _) in (windows or {}).items():
+                if name not in self.last and len(self.last) >= MAX_WINDOWS:  # sandbox-supplied names: bound the keys and the label values
+                    if not self.capped:
+                        self.capped = True
+                        log.warning("turn quota window dropped", detail=f"more than {MAX_WINDOWS} distinct window names")
+                    continue
+                kept[name] = (u, r, _)
                 prev, self.last[name] = self.last.get(name), (u, r)
                 if prev is None:
                     continue  # the first sight of a window is a baseline, not a skip
@@ -134,5 +144,5 @@ class Tracker:
         for s in skips:
             m.inc("claude_turn_quota_delta_skipped_total", reason=s)
         log.info("turn quota", source=source, models=models or None, cost_usd=round(sum(v["cost"] for v in (models or {}).values()), 6) if models else None,
-                 utilization={n: round(w[0], 4) for n, w in (windows or {}).items()} or None, delta={n: round(d, 4) for n, d in deltas.items()} or None,
+                 utilization={n: round(w[0], 4) for n, w in kept.items()} or None, delta={n: round(d, 4) for n, d in deltas.items()} or None,
                  skipped=skips or None, **ctx)
