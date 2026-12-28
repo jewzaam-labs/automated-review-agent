@@ -45,7 +45,16 @@ run_claude() {
   jq -c "$TURNS_JQ" "$3" >>"$out/turns.jsonl" 2>/dev/null || true
 }
 find_findings() { find "$clone" -maxdepth 1 -name 'Findings-review*.json' ! -name '*supplementary*' | head -1; }
-die() { echo "$*" >&2; exit 1; }
+# A limited subscription makes every claude call fail quietly, so a failed recipe asks claude once more (the same probe as orchestrator/quota.py):
+# a rejected rate_limit_event is a usage limit, not a defect of the PR. Exit 75 and the reset time (epoch seconds) tell the orchestrator to retry after it.
+die() {
+  echo "$*" >&2
+  local r
+  r="$(t 120 claude -p ok --model haiku --max-turns 1 --output-format stream-json --verbose 2>/dev/null | jq -rs '[.[] | select(.type=="rate_limit_event") | .rate_limit_info | select(.status=="rejected") | .resetsAt // 0] | last // empty' 2>/dev/null || true)"
+  if [ -n "$r" ]; then echo "usage_limited resetsAt=$r" >&2; exit 75; fi
+  exit 1
+}
+
 # The plugin's cost ledger (every agent of step 1: model, cost, tokens), cut to those fields. Saved on EVERY exit, installed before the first die:
 # a failed run spent the money too, and the orchestrator reads costs.json from failed runs.
 save_costs() {

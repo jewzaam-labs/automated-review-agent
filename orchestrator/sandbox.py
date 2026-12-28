@@ -33,6 +33,8 @@ STATUS_SH = (
 TAIL_SH = ("tail -n 6 /sandbox/run/recipe.log 2>/dev/null; for f in /sandbox/files/*.err; do [ -s \"$f\" ] && { echo \"== $(basename \"$f\")\"; tail -n 8 \"$f\"; }; done 2>/dev/null; true")
 TAIL_LINES = 30  # budget of the failure tail: recipe.log (6) + two .err files (8 + a header line each) fit
 MAX_STATUS_FAILURES = 10
+USAGE_LIMITED_RC = "75"  # recipe.sh exit code for a usage limit (EX_TEMPFAIL)
+USAGE_LIMITED = re.compile(r"usage_limited resetsAt=(\d+)")
 HEARTBEAT_S = 300
 
 
@@ -162,6 +164,12 @@ class Sandbox:
                 st = ""
             if st.startswith("done "):
                 rc = st.split()[1]
+                if rc == USAGE_LIMITED_RC:  # recipe.sh die(): claude reported its usage limit; the last log line carries the reset time
+                    tail = self.log_tail()
+                    hit = next((m for m in map(USAGE_LIMITED.search, reversed(tail)) if m), None)
+                    e = StepError("run", "usage_limited", "the Claude usage limit is reached", tail)
+                    e.resets_at = float(hit.group(1)) if hit else 0.0
+                    raise e
                 if rc != "0":
                     raise StepError("run", "recipe_nonzero_exit", f"recipe exited {rc[:4]}", self.log_tail())
                 return

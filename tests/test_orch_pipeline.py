@@ -85,6 +85,10 @@ class Pipeline(unittest.TestCase):
         rec = [r for r in F.records(buf) if r["msg"] == "turn quota"]
         self.assertEqual((len(rec), rec[0]["source"], rec[0]["cost_usd"]), (1, "review", 2.5))
 
+    def test_usage_limited_exit_carries_the_reset_time(self):
+        out, *_ = self.go(runner=F.FakeRunner(statuses=("done 75",), log_text="review wrote no Findings\nusage_limited resetsAt=1798434000"))
+        self.assertEqual((out.step, out.reason, out.resets_at), ("run", "usage_limited", 1798434000.0))
+
     def test_dead_recipe(self):
         out, *_ = self.go(runner=F.FakeRunner(statuses=("running", "dead")))
         self.assertEqual(out.reason, "recipe_process_dead")
