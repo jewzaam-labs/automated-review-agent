@@ -145,6 +145,32 @@ class PollerTests(unittest.TestCase):
         p, _ = poller(Runner([Result(0, event({"five_hour": win(1.0, status="rejected")}) + '{"type":"result","is_error":true}\n')]))
         self.assertTrue(p.tick())
 
+    def test_no_event_logs_the_probe_output(self):
+        p, buf = poller(Runner([Result(0, "Error: not logged in")]))
+        self.assertFalse(p.tick())
+        self.assertIn("not logged in", buf.getvalue())
+
+    def test_failed_sandbox_list_is_logged(self):
+        class BadList(Runner):
+            def run(self, argv, **kw):
+                if [str(a) for a in argv][2:3] == ["list"]:
+                    return Result(1, "", "gateway down")
+                return super().run(argv, **kw)
+        p, buf = poller(BadList([Result(0, FIXTURE)]))
+        p.reap()
+        self.assertIn("quota sandbox list failed", buf.getvalue())
+        self.assertIn("gateway down", buf.getvalue())
+
+    def test_unexpected_error_logs_message_and_traceback(self):
+        p, buf = poller(Runner([Result(0, FIXTURE)]))
+        def boom():
+            raise KeyError("secret-free-detail")
+        p._probe = boom
+        self.assertFalse(p.tick())
+        self.assertIn("KeyError", buf.getvalue())
+        self.assertIn("secret-free-detail", buf.getvalue())
+        self.assertIn("boom", buf.getvalue())  # traceback tail names the raising function
+
     def test_reap_deletes_only_rq_sandboxes(self):
         listing = "rq-0123456789ab  Ready\nrw-0123456789ab  Ready\nra-0123456789ab Ready\nrq-xyz\n"
         r = Runner([Result(0, FIXTURE)], listing=listing)
