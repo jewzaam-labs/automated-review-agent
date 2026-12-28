@@ -171,6 +171,22 @@ class PollerTests(unittest.TestCase):
         self.assertIn("secret-free-detail", buf.getvalue())
         self.assertIn("boom", buf.getvalue())  # traceback tail names the raising function
 
+    def test_failing_delete_in_drop_does_not_kill_the_loop(self):
+        class Down(Runner):
+            down = False
+
+            def run(self, argv, **kw):
+                if self.down:
+                    raise OSError("openshell missing")
+                return super().run(argv, **kw)
+        r = Down([Result(0, FIXTURE)])
+        p, buf = poller(r)
+        self.assertTrue(p.tick())
+        r.down = True
+        self.assertFalse(p.tick())  # exec raises, the catch-all drops, the delete raises too
+        self.assertIsNone(p.sandbox)
+        self.assertIn("quota sandbox drop failed", buf.getvalue())
+
     def test_unhashable_status_does_not_kill_the_loop(self):
         p, buf = poller(Runner([Result(0, event({"five_hour": win(status=["x"]), "seven_day": win(status={"a": 1})}))]))
         self.assertTrue(p.tick())
