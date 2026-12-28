@@ -17,7 +17,8 @@ from .errors import StepError
 from .github import GitHub, parse_pr_url
 from .logs import Log
 from .metrics import REVIEW_STEPS, Metrics
-from .sandbox import Sandbox
+from .kube import clear_orphan_cr
+from .sandbox import WATCH_PREFIX, Sandbox
 from .threads import Threads
 from .scan import Scanner, tail_lines
 
@@ -43,6 +44,7 @@ class Config:
     token_expires_at: object = None  # unix time of the token's expiry from ORCH_GITHUB_TOKEN_EXPIRES_AT; the fallback for the expiry gauge
     allowed_owners: tuple = ()  # ORCH_ALLOWED_OWNERS: the only owners whose submodules and related repos are cloned
     context_max_bytes: int = 1024 ** 3  # ORCH_CONTEXT_MAX_BYTES: total size of the related repos' files; a repo that would pass it is skipped (by size, never by count)
+    orphan_cr: str = "dry-run"  # ORCH_ORPHAN_CR_REAP off|dry-run|on: delete a Sandbox CR the gateway has no record of, only after a create got AlreadyExists (kube.clear_orphan_cr)
     tokens: object = None  # GitHub App provider (appauth.AppTokens): when set, `token` is unused and every use asks token_for() at call time
 
     def token_for(self, owner: str, repo: str, step: str = "clone") -> str:
@@ -63,6 +65,7 @@ class Deps:
     metrics: object = None  # a Metrics; None = a throwaway one (one-shot runs expose nothing)
     live: set = field(default_factory=set)  # names of the sandboxes this process is using now (the reaper never touches them)
     oci_http: object = None  # (url, headers) -> (status, body) for the GHCR label lookup; None = the real one
+    kube: object = None  # kube.Kube (in-cluster service account) or None: without it an orphan CR is never touched
     cancels: dict = field(default_factory=dict)  # PR key (owner/repo#n, lower case) -> CancelToken of the review in flight; the watcher sets them
 
 
@@ -153,6 +156,8 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         name = sandbox_name(f"{owner}/{repo}", pr, meta.head_sha, cfg.sandbox_prefix)
         log = log.bind(sandbox=name)  # the failure line must carry what the other lines carry
         box = Sandbox(deps.runner, log, deps.scanner, deadline, name, cfg.image, cfg.provider, cfg.policy, cfg.gateway, deps.sleep, cfg.poll_s, tok)
+        if deps.kube is not None and cfg.sandbox_prefix == WATCH_PREFIX:  # `ra-` one-shot and by-hand runs never touch a CR
+            box.on_exists = lambda started: clear_orphan_cr(deps.kube, box.listed, name, cfg.orphan_cr, started, log, m)
         begin("create")
         deps.live.add(name)  # before create: the reaper compares after listing, so a sandbox it can see is already protected
         try:

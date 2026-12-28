@@ -13,6 +13,7 @@ from . import quota
 from .post import ON_BEHALF_OF, Poster
 from .proc import Runner
 from .run import Config, Deps, run_review
+from .kube import Kube
 from .sandbox import WATCH_PREFIX
 from .scan import Scanner
 from .worklist import DEFAULT_OWNERS, Watcher, serve_health
@@ -121,6 +122,9 @@ def main(argv=None, deps=None, stream=None) -> int:
     owners = tuple(o.strip() for o in _env("ORCH_ALLOWED_OWNERS").split(",") if o.strip()) or DEFAULT_OWNERS
     if searching:
         problems += [f"ORCH_ALLOWED_OWNERS (not a GitHub owner name: {o[:40]!r})" for o in owners if not owner_ok(o)]
+    orphan_cr = _env("ORCH_ORPHAN_CR_REAP", "dry-run").strip().lower()
+    if orphan_cr not in ("off", "dry-run", "on"):
+        problems.append("ORCH_ORPHAN_CR_REAP (off, dry-run or on)")
     if problems:
         log.error("configuration incomplete", missing=problems)
         return 2
@@ -133,13 +137,15 @@ def main(argv=None, deps=None, stream=None) -> int:
     cfg.context_max_bytes = context_max
     cfg.review_request_login = reviewer
     cfg.token_expires_at = expires_at
+    cfg.orphan_cr = orphan_cr
     if watching:  # the Deployment owns the `rw-` names: its reaper never touches a one-shot or by-hand (`ra-`) sandbox
         cfg.sandbox_prefix = WATCH_PREFIX
     if deps is None:
         runner = Runner()
         identity = AppIdentity(tokens.login, cfg.reviewer_login) if tokens else None  # the one identity: gh.me and run.py read it
         gh = GitHub(token, tokens=tokens, identity=identity)
-        deps = Deps(runner, gh, Poster(runner, scanner, cfg.plugin_dir, on_behalf_of=((lambda: ON_BEHALF_OF) if identity else None)), scanner)
+        deps = Deps(runner, gh, Poster(runner, scanner, cfg.plugin_dir, on_behalf_of=((lambda: ON_BEHALF_OF) if identity else None)), scanner,
+                    kube=Kube.in_cluster(os.environ.get("OPENSHELL_WORKSPACE") or "openshell-sandboxes") if watching else None)
     if watching:
         disc = Discovery(deps.github, owners, reviewer, authors, search_s, log=log,
                          app_mode=tokens is not None) if searching else None

@@ -28,6 +28,7 @@ DESIGN = {
     "autoreview_reviews_in_flight": ("gauge", ()),
     "autoreview_queue_wait_seconds": ("histogram", ()),
     "autoreview_findings_total": ("counter", ("repo", "severity")),
+    "autoreview_orphan_reaps_total": ("counter", ("kind", "result")),
     "autoreview_review_requests_total": ("counter", ("repo", "result")),
     "autoreview_sandbox_create_seconds": ("histogram", ()),
     "autoreview_last_poll_success_timestamp_seconds": ("gauge", ()),

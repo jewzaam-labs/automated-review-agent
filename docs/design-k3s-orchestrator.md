@@ -97,6 +97,17 @@ The review at the head commit is the source of truth (that is what the merge gat
 - Anything posted publicly is built from the structured findings and sanitised by `sanitize` in `pr-autoreview-threads.py`.
 - Sandbox image: Claude Code (version pinned), Python, git, the `jewzaam-reviews` plugin (version pinned), the recipe. Built and pushed to GHCR by CI in this repo; referenced by digest.
 
+### Orphaned sandboxes
+
+Two kinds are removed; nothing else ever is.
+
+- **Ownership marker.** Every sandbox the orchestrator creates carries the gateway label `created-by=automated-review` (`openshell sandbox create --label`, `sandbox list --selector`; OpenShell v0.1.13 `crates/openshell-cli/src/main.rs`). The reaper lists with that selector, so an unmarked sandbox is never a candidate. The `rw-<12 hex>` prefix check stays as a second guard (`ra-` one-shot names are never reaped). The label lives in the gateway record only: the driver builds the k8s Sandbox CR's labels itself (`sandbox_labels` in `openshell-driver-kubernetes/src/driver.rs`: id, name, workspace, managed-by, gateway id) and does not copy user labels, so a CR with no gateway record cannot carry the marker.
+- **Kind 1, gateway-known and idle.** Marked, prefix `rw-`, and not in `deps.live`. Existing reaper, on the first tick and every 10th. Sandboxes made before the marker existed are no longer reaped by it (a deliberate narrowing); the `create` of a name the orchestrator itself is about to use still deletes a leftover of that name, as before.
+- **Kind 2, Sandbox CR without a gateway record** (after a gateway DB wipe: create gets 409 `AlreadyExists`, `sandbox delete` answers `already_absent`). No marker is possible, so the rule is narrow and event-driven, never a periodic CR scan. Only when a `create` of this run's own deterministic `rw-<hash>` name failed with `AlreadyExists`, and all of: the gateway lists no sandbox of that name; the CR exists with `openshell.ai/managed-by=openshell` and `openshell.ai/sandbox-name=<name>`; its `creationTimestamp` is before this attempt began. Then the CR is deleted and the create retried once. This covers marker-less legacy CRs and post-wipe CRs alike, and cannot reach a sandbox made for another purpose (its name would have to equal the hash of a PR the orchestrator is creating right now).
+- **In-flight guard.** `deps.live` (a set of names) is added before `create` and removed only in the `finally` after the sandbox delete, so it covers create, upload, run, collect, validate and post; a sweep never deletes a name in it, and a collect that failed is still live until the run's own cleanup. The reaper reads it after listing, so a sandbox created in between is protected. Watch mode is one replica (`replicas: 1` in the Deployment) and the set is in memory: after a restart it is empty, but the previous process's reviews died with it (the review runs in this process), so their sandboxes are legitimately idle orphans and the first-tick sweep reaps them. A name is derived from repo, PR and head, and a PR key runs once at a time, so no second run can own the same name.
+- **Switch.** `ORCH_ORPHAN_CR_REAP` = `dry-run` (default), `on`, `off`. Kind 2 needs a Kubernetes token and `delete` RBAC; without the token (current Deployment: `automountServiceAccountToken: false`) it does nothing. `dry-run` logs what it would delete (`orphan sandbox CR would be deleted (dry run)`) and the create still fails as today, so nothing is destroyed until the owner flips it to `on`. Kind 1 keeps its existing behaviour (`--keep-sandbox` disables it).
+- **Logs and metrics.** Kind 1: `reaped sandbox` / `reap failed`, kind 2: `orphan sandbox CR deleted` / `kept` (with `why`) / `delete failed`; each counts in `autoreview_orphan_reaps_total{kind,result}`.
+
 ### Claude credential
 
 OpenShell attaches a *provider* to a sandbox: the credential lives in the gateway, the sandbox receives a placeholder, and the proxy swaps the real value in when the request leaves for an allowed host ([providers](https://docs.nvidia.com/openshell/latest/how-it-works/providers/overview.md)). The documented, example path is an API key. **Whether a subscription OAuth token (`CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`) works through that mechanism is unverified**; Phase 0 tests it. Fallbacks, in order, if it does not:
@@ -159,6 +170,7 @@ The orchestrator serves `/metrics` (Prometheus text format) on its own port, scr
 | `autoreview_last_poll_success_timestamp_seconds` | gauge | |
 | `autoreview_pr_reads_skipped_total` | counter | none (listed PRs not read this tick: stable decision, `updated_at` unchanged) |
 | `autoreview_pr_read_failures_total` | counter | `step`, `reason` (the closed sets above; no `repo`, a failing entry may be unlisted) |
+| `autoreview_orphan_reaps_total` | counter | `kind` (`gateway`, `cr`), `result` (`deleted`, `failed`, `dry_run`, `skipped`) |
 | `autoreview_gateway_up` | gauge | |
 | `autoreview_github_rate_limit_remaining` | gauge | `resource` |
 | `autoreview_github_token_expiry_timestamp_seconds` | gauge | |
