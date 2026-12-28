@@ -1,4 +1,5 @@
 """Infrastructure failures are never remembered: retried forever with exponential backoff (1 min doubling, capped at 30 min) per PR head."""
+import time
 import unittest
 
 from orchestrator.run import Outcome
@@ -94,3 +95,33 @@ class RetryDelay(unittest.TestCase):
         self.assertEqual([retry_delay(n) for n in (1, 2, 3)], [60.0, 120.0, 240.0])
         for n in (6, 100, 1100, 2000, 10 ** 6):  # 2 ** 1100 used to overflow the float conversion
             self.assertEqual(retry_delay(n), BACKOFF_MAX_S)
+
+
+class UsageLimited(W.Base):
+    def limit(self, n, resets_in):
+        self.outcomes[n] = Outcome(False, step="run", reason="usage_limited", head_sha="s1", resets_at=time.time() + resets_in)
+
+    def test_is_infra_not_error(self):
+        self.gh.set(1)
+        self.limit(1, 600)
+        w = self.watcher([W.U % 1])
+        w.tick()
+        self.assertEqual(w.failed, {})
+        self.assertEqual([s for _, s in self.gh.writes][-1], "pending")
+
+    def test_holds_every_new_attempt_until_the_reset(self):
+        self.gh.set(1)
+        self.gh.set(2)
+        self.limit(1, 600)
+        w = self.watcher([W.U % 1, W.U % 2])
+        w.tick()
+        self.assertEqual(self.calls, [1])  # the second PR is not started after the first hit the limit
+        self.now[0] += 300
+        w.tick()
+        self.assertEqual(self.calls, [1])
+        self.now[0] += 301
+        del self.outcomes[1]  # the limit is lifted
+        w.tick()
+        self.assertIn(2, self.calls)
+
+

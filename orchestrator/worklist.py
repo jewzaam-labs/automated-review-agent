@@ -23,10 +23,10 @@ from .scan import tail_lines
 from .threads import Threads
 
 DEFAULT_OWNERS = ("jewzaam", "jewzaam-labs", "thelenorith")
-# The retry policy, in one place. INFRA_REASONS are the platform's fault: retried forever with exponential backoff, never remembered.
+# The retry policy, in one place. INFRA_REASONS are the platform's fault (usage_limited also holds every new attempt until the reported reset): retried forever with exponential backoff, never remembered.
 # clone_failed mixes a flaky git fetch with deterministic causes: CLONE_TRIES per head (with the same backoff), then remembered.
 # Every other reason is deterministic or expensive: remembered per head in `failed`.
-INFRA_REASONS = ("sandbox_create_failed", "upload_failed", "gateway_unreachable", "github_api_error")
+INFRA_REASONS = ("sandbox_create_failed", "upload_failed", "gateway_unreachable", "github_api_error", "usage_limited")
 CLONE_TRIES = 3
 BACKOFF_BASE_S, BACKOFF_MAX_S = 60.0, 1800.0
 
@@ -105,6 +105,7 @@ class Watcher:
         self.labels = {}     # key -> the PR's labels as last read or written (so a label change needs no extra GET)
         self.errored = set()  # keys whose `error` label this process set (if setting it failed, `failed` alone keeps the head skipped)
         self.backoff = {}    # key -> (head sha, consecutive retryable failures at that head, clock time of the next attempt)
+        self.usage_hold = 0.0  # clock time before which no review starts (the reported reset of a Claude usage limit)
         self.seen = {}       # key -> (head sha or "", clock time it was first due / waiting): the queue wait
         self.side = {}       # (kind, key) -> (head sha + labels it failed at, consecutive failures, clock time of the next attempt): per-tick side effects
         self.heads = {}      # key -> head sha of the review in flight (for the statuses)
@@ -447,6 +448,9 @@ class Watcher:
             self._cancel_if_stale(key, url, self.deps.github.pr_meta(owner, repo, n, "clone"))  # one GET per in-flight PR per tick
             self.log.info("skipped", url=url, reason="review already running")
             return
+        if self.usage_hold > self.clock():
+            self.log.info("skipped", url=url, reason="usage limit", next_attempt_s=round(self.usage_hold - self.clock()))
+            return
         with self.lock:
             if len(self.inflight) >= self.max_parallel:
                 self.seen.setdefault(key, ("", self.clock()))  # the queue wait starts when it first has to wait
@@ -601,6 +605,8 @@ class Watcher:
             elif out.reason in INFRA_REASONS or (out.reason == "clone_failed" and out.head_sha and self._clone_try(key, out.head_sha) < CLONE_TRIES):
                 if head:
                     self._note_retry(key, head)
+                if out.reason == "usage_limited" and out.resets_at > self.wall():
+                    self.usage_hold = max(self.usage_hold, self.clock() + out.resets_at - self.wall())
                 self._label(key, "pending")
                 self._status(key, head, RUNNING_CONTEXT, "success", "retrying")  # not a failure: the hub must not show one
             else:

@@ -84,6 +84,7 @@ class Outcome:
     replied: int = 0
     cancelled: bool = False  # stopped on request (not a failure: no reason, no step); `why` is dismissed|closed|draft|stale head
     why: str = ""
+    resets_at: float = 0.0  # usage_limited: epoch seconds the limit lifts (0 = unknown)
 
 
 def sandbox_name(repo: str, pr: int, sha: str, prefix: str = "ra-") -> str:
@@ -319,4 +320,4 @@ def _rebut(log: Log, deps: Deps, th, url: str, replies) -> int:
 
 def _fail(log: Log, e: StepError, head_sha: str = "") -> Outcome:
     log.error("step failed", step=e.step, reason=e.reason, detail=e.detail, tail=tail_lines("\n".join(e.tail), log.scanner) if e.tail else None)
-    return Outcome(False, e.step, e.reason, head_sha=head_sha)
+    return Outcome(False, e.step, e.reason, head_sha=head_sha, resets_at=e.resets_at)
