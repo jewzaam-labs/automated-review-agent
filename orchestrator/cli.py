@@ -126,6 +126,9 @@ def main(argv=None, deps=None, stream=None) -> int:
     orphan_cr = _env("ORCH_ORPHAN_CR_REAP", "dry-run").strip().lower()
     if orphan_cr not in ("off", "dry-run", "on"):
         problems.append("ORCH_ORPHAN_CR_REAP (off, dry-run or on)")
+    prom = _env("ORCH_PROMETHEUS_URL").strip()
+    if prom and not prom.lower().startswith(("http://", "https://")):
+        problems.append("ORCH_PROMETHEUS_URL (not an http(s) URL)")
     if problems:
         log.error("configuration incomplete", missing=problems)
         return 2
@@ -139,6 +142,7 @@ def main(argv=None, deps=None, stream=None) -> int:
     cfg.review_request_login = reviewer
     cfg.token_expires_at = expires_at
     cfg.orphan_cr = orphan_cr
+    cfg.prometheus_url = prom
     if watching:  # the Deployment owns the `rw-` names: its reaper never touches a one-shot or by-hand (`ra-`) sandbox
         cfg.sandbox_prefix = WATCH_PREFIX
     if deps is None:

@@ -1,6 +1,9 @@
 """Infrastructure failures are never remembered: retried forever with exponential backoff (1 min doubling, capped at 30 min) per PR head."""
+import json
 import time
 import unittest
+import urllib.parse
+from unittest import mock
 
 from orchestrator.run import Outcome
 import test_orch_watch as W
@@ -85,9 +88,6 @@ class InfraRetry(W.Base):
         self.assertIn("failed at this head", self.reasons())
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class RetryDelay(unittest.TestCase):
     def test_delay_is_capped_for_any_failure_count(self):
@@ -124,4 +124,84 @@ class UsageLimited(W.Base):
         w.tick()
         self.assertIn(2, self.calls)
 
+
+class FakeResp:
+    def __init__(self, body):
+        self.body = body if isinstance(body, bytes) else json.dumps(body).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self, n=-1):
+        return self.body
+
+
+def prom(*values):
+    return {"status": "success", "data": {"resultType": "vector", "result": [{"metric": {}, "value": [1, str(v)]} for v in values]}}
+
+
+class UsageHoldLift(W.Base):
+    def held(self, url="http://prom:9090", answer=None):
+        self.gh.set(1)
+        self.gh.set(2)
+        self.limit = Outcome(False, step="run", reason="usage_limited", head_sha="s1", resets_at=time.time() + 6000)
+        self.outcomes[1] = self.limit
+        self.w = self.watcher([W.U % 1, W.U % 2])
+        self.w.cfg.prometheus_url = url
+        self.w.tick()  # PR 1 hits the limit
+        self.assertEqual(self.calls, [1])
+        del self.outcomes[1]
+        self.urls = []
+        self.answer = answer
+
+    def fake(self, url, timeout=None):
+        self.urls.append((url, timeout))
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return FakeResp(self.answer)
+
+    def tick(self, advance=61):
+        self.now[0] += advance
+        with mock.patch("orchestrator.worklist.urllib.request.urlopen", self.fake):
+            self.w.tick()
+
+    def test_lifts_on_zero(self):
+        self.held(answer=prom(0))
+        self.tick()
+        self.assertIn(2, self.calls)
+        self.assertEqual(self.urls[0][1], 5.0)
+        self.assertIn("claude_quota_status", urllib.parse.unquote(self.urls[0][0]))
+        self.assertTrue(self.msgs("usage limit lifted early"))
+
+    def test_keeps_on_one_empty_and_bad_answers(self):
+        for answer in (prom(1), prom(), prom(0, 0), prom("NaN"), prom("abc"), {"status": "error"}, [1], b"not json", OSError("down"), TimeoutError()):
+            self.setUp()
+            self.held(answer=answer)
+            self.tick()
+            self.assertEqual(self.calls, [1], answer)
+            self.assertEqual(len(self.urls), 1, answer)
+            self.assertFalse(self.msgs("usage limit lifted early"), answer)
+
+    def test_errors_warn(self):
+        self.held(answer=OSError("down"))
+        self.tick()
+        self.assertTrue(self.msgs("usage limit check failed"))
+
+    def test_at_most_one_query_per_60_s(self):
+        self.held(answer=prom(1))
+        self.tick(61)
+        self.tick(30)
+        self.tick(29)
+        self.assertEqual(len(self.urls), 1)
+        self.tick(1)
+        self.assertEqual(len(self.urls), 2)
+
+    def test_off_when_url_empty(self):
+        self.held(url="", answer=prom(0))
+        self.tick()
+        self.assertEqual(self.urls, [])
+        self.assertEqual(self.calls, [1])
 

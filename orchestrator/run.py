@@ -47,6 +47,7 @@ class Config:
     allowed_owners: tuple = ()  # ORCH_ALLOWED_OWNERS: the only owners whose submodules and related repos are cloned
     context_max_bytes: int = 1024 ** 3  # ORCH_CONTEXT_MAX_BYTES: total size of the related repos' files; a repo that would pass it is skipped (by size, never by count)
     orphan_cr: str = "dry-run"  # ORCH_ORPHAN_CR_REAP off|dry-run|on: delete a Sandbox CR the gateway has no record of, only after a create got AlreadyExists (kube.clear_orphan_cr)
+    prometheus_url: str = ""  # ORCH_PROMETHEUS_URL: while a usage-limit hold is active, polled (once per 60 s) to lift it early; empty = off
     tokens: object = None  # GitHub App provider (appauth.AppTokens): when set, `token` is unused and every use asks token_for() at call time
 
     def token_for(self, owner: str, repo: str, step: str = "clone") -> str:

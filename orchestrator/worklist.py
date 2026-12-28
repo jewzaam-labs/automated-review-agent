@@ -4,10 +4,14 @@ Not ported from the laptop flow (see docs/phase2-orchestrator-oneshot.md): candi
 adds it, and then orders stacks), stack order in file mode (list order is review order), the opt-in label and workflow gate, the on-disk backoff (an in-memory failed-head memory replaces it).
 State labels (automated-review/<state>, one per PR) are set here (see _label), with commit statuses `automated-review/running` (hub) and
 `automated-review/error` (binds the error state to a head, see _consider), /metrics, a gateway check each tick and the sandbox reaper (_reap)."""
+import json
+import math
 import re
 import threading
 import time
 import traceback
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -29,6 +33,8 @@ DEFAULT_OWNERS = ("jewzaam", "jewzaam-labs", "thelenorith")
 INFRA_REASONS = ("sandbox_create_failed", "upload_failed", "gateway_unreachable", "github_api_error", "usage_limited")
 CLONE_TRIES = 3
 BACKOFF_BASE_S, BACKOFF_MAX_S = 60.0, 1800.0
+USAGE_QUERY = 'max(claude_quota_status{state="rejected"})'
+USAGE_CHECK_S, USAGE_TIMEOUT_S, USAGE_MAX_BYTES = 60.0, 5.0, 1 << 20
 
 
 def retry_delay(failures: int) -> float:
@@ -106,6 +112,7 @@ class Watcher:
         self.errored = set()  # keys whose `error` label this process set (if setting it failed, `failed` alone keeps the head skipped)
         self.backoff = {}    # key -> (head sha, consecutive retryable failures at that head, clock time of the next attempt)
         self.usage_hold = 0.0  # clock time before which no review starts (the reported reset of a Claude usage limit)
+        self.usage_checked = -USAGE_CHECK_S  # clock time of the last Prometheus query for an early lift
         self.seen = {}       # key -> (head sha or "", clock time it was first due / waiting): the queue wait
         self.side = {}       # (kind, key) -> (head sha + labels it failed at, consecutive failures, clock time of the next attempt): per-tick side effects
         self.heads = {}      # key -> head sha of the review in flight (for the statuses)
@@ -146,9 +153,30 @@ class Watcher:
             self.log.error("worklist unreadable", path=str(self.path), detail=f"{type(e).__name__}: {e}")
             return None
 
+    def _maybe_lift_usage_hold(self) -> None:
+        """While held and ORCH_PROMETHEUS_URL is set, ask Prometheus (at most once per USAGE_CHECK_S) whether the limit is gone; lift only on exactly one sample of 0. Never raises."""
+        url = getattr(self.cfg, "prometheus_url", "")
+        now = self.clock()
+        if not url or self.usage_hold <= now or now - self.usage_checked < USAGE_CHECK_S:
+            return
+        self.usage_checked = now
+        try:
+            q = url.rstrip("/") + "/api/v1/query?" + urllib.parse.urlencode({"query": USAGE_QUERY})
+            with urllib.request.urlopen(q, timeout=USAGE_TIMEOUT_S) as r:  # http(s) only: checked in cli.py
+                body = json.loads(r.read(USAGE_MAX_BYTES))
+            res = body["data"]["result"]  # untrusted: any other shape lands in the except
+            if body["status"] == "success" and isinstance(res, list) and len(res) == 1:
+                v = float(res[0]["value"][1])
+                if math.isfinite(v) and v == 0:
+                    self.usage_hold = 0.0
+                    self.log.info("usage limit lifted early")
+        except Exception as e:  # network, JSON or shape: keep the hold
+            self.log.warning("usage limit check failed", detail=type(e).__name__)
+
     def tick(self) -> None:
         self._tick_thread = threading.get_ident()
         self.last_tick = self.clock()  # liveness is progress through the list, not the length of a whole tick
+        self._maybe_lift_usage_hold()
         text = self._read() if self.path else ""  # search mode has no file
         found, derr = self._discover()
         # The poll gauge is the worklist read and listed (and the search, when configured); a PR that cannot be read is counted in
