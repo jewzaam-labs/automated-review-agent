@@ -1,5 +1,8 @@
 import io
 import json
+import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -92,7 +95,8 @@ class Turns(unittest.TestCase):
         (d / "costs.json").write_text(json.dumps({"entries": [{"model": "sonnet", "cost_usd": 1.5, "token_usage": {"output_tokens": 100, "input_tokens": 5}}]}), encoding="utf-8")
         t.record_review(d, log)
         self.assertEqual(val(m, "claude_turn_cost_usd_total", source="review", model="sonnet"), 1.5)
-        self.assertEqual(val(m, "claude_turn_count_total", source="review"), 2)
+        self.assertEqual(val(m, "claude_turn_count_total", source="review"), 1)  # the costs.json ledger is not a turn
+        self.assertEqual(val(m, "claude_turn_quota_delta_skipped_total", reason="no_windows"), 0)
         t.record_review(d / "nope", log)  # absent files: fine
 
     def test_probe_render_only_turn_metrics(self):
@@ -113,6 +117,20 @@ class Turns(unittest.TestCase):
         m, t, log, _ = setup()
         t.record_review(Path(tempfile.mkdtemp()), log)
         self.assertEqual(val(m, "claude_turn_quota_delta_skipped_total", reason="no_output"), 1)
+
+    def test_recipe_jq_filter_keeps_result_and_windows_only(self):
+        jq = shutil.which("jq")
+        if not jq:
+            self.skipTest("jq not installed")
+        src = (Path(__file__).resolve().parents[1] / "sandbox" / "recipe.sh").read_text(encoding="utf-8")
+        flt = re.search(r"^TURNS_JQ='(.*?)'$", src, re.S | re.M).group(1)
+        prompt = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "SECRET PR TEXT"}]}}) + "\n"
+        result = json.dumps({**json.loads(RESULT), "result": "SECRET ANSWER"}) + "\n"
+        out = subprocess.run([jq, "-c", flt], input=prompt + ev() + result, capture_output=True, text=True, timeout=30, check=True).stdout
+        self.assertNotIn("SECRET", out)
+        (win, models), = turns.parse_turns(out)
+        self.assertEqual(win["five_hour"][0], 0.5)
+        self.assertAlmostEqual(models[next(iter(models))]["cost"], 0.005)
 
     def test_every_turn_metric_is_in_the_design_table(self):
         design = (Path(__file__).parent.parent / "docs" / "design-k3s-orchestrator.md").read_text(encoding="utf-8")

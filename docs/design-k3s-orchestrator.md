@@ -211,7 +211,7 @@ Goal: measure quota per dollar by weekday and hour, to see whether peak hours bu
 ```
 
 Peak (Monday to Friday, 13:00-22:00 UTC, about 9-17 US Eastern; shift for daylight saving): append `and on() (day_of_week(vector(time() - 1800)) >= 1 and day_of_week(vector(time() - 1800)) <= 5) and on() (hour(vector(time() - 1800)) >= 13 and hour(vector(time() - 1800)) < 22)`. Off-peak: `unless on()` with the same conditions. One cell (Tuesday 15:00 UTC): `and on() (day_of_week(vector(time() - 1800)) == 2) and on() (hour(vector(time() - 1800)) == 15)`. Run it as a range query over several weeks with a 1h step and average the result (Grafana "Reduce").
-- **Failed and cancelled reviews** are recorded too: before the sandbox is deleted, the orchestrator fetches whatever `turns.jsonl` and `costs.json` exist (the recipe saves the costs on every exit). Nothing retrievable counts `skipped{reason="no_output"}`. `claude_turn_quota_delta_skipped_total` counts per window for `reset` and `negative` and per record for the others; `claude_turn_count_total{source="review"}` counts the costs.json of a review as one record.
+- **Failed and cancelled reviews** are recorded too: before the sandbox is deleted, the orchestrator fetches whatever `turns.jsonl` and `costs.json` exist (the recipe saves the costs on every exit). Nothing retrievable counts `skipped{reason="no_output"}`. `claude_turn_quota_delta_skipped_total` counts per window for `reset` and `negative` and per record for the others. The costs.json of a review (the plugin's agents, cost only) adds cost and tokens but is not a turn: it changes neither `claude_turn_count_total` nor the skips.
 
 ## Logging
 

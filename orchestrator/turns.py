@@ -100,7 +100,7 @@ class Tracker:
                 self.record_stream("review", f.read_text(encoding="utf-8", errors="replace"), log)
             c = Path(out_dir) / "costs.json"
             if c.is_file():
-                self.record("review", None, models_of_costs(c.read_text(encoding="utf-8", errors="replace")) or None, log)
+                self.record("review", None, models_of_costs(c.read_text(encoding="utf-8", errors="replace")) or None, log, ledger=True)
         except Exception as e:  # noqa: BLE001
             log.warning("turn quota not recorded", detail=f"{type(e).__name__}: {e}")
 
@@ -108,7 +108,8 @@ class Tracker:
         for windows, models in parse_turns(text):
             self.record(source, windows, models, log, **ctx)
 
-    def record(self, source: str, windows, models, log, **ctx) -> None:
+    def record(self, source: str, windows, models, log, ledger: bool = False, **ctx) -> None:
+        """ledger: the plugin's costs.json, cost only. It is not a turn and never has windows, so it adds to neither the turn count nor the skips."""
         m, deltas, skips = self.metrics, {}, []
         with self.lock:
             for name, (u, r, _) in (windows or {}).items():
@@ -121,8 +122,9 @@ class Tracker:
                     skips.append("negative")
                 else:
                     deltas[name] = u - prev[0]
-        skips += ["no_windows"] * (not windows) + ["no_result"] * (not models)
-        m.inc("claude_turn_count_total", source=source)
+        if not ledger:
+            skips += ["no_windows"] * (not windows) + ["no_result"] * (not models)
+            m.inc("claude_turn_count_total", source=source)
         for fam, v in (models or {}).items():
             m.inc("claude_turn_cost_usd_total", v["cost"], source=source, model=fam)
             for t in TYPES:
