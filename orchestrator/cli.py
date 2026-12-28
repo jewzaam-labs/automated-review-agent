@@ -9,6 +9,7 @@ from .discover import Discovery, owner_ok, parse_logins
 from .github import AppIdentity, GitHub, parse_pr_url
 from .logs import Log
 from .metrics import parse_config_expiry
+from . import quota
 from .post import ON_BEHALF_OF, Poster
 from .proc import Runner
 from .run import Config, Deps, run_review
@@ -51,6 +52,7 @@ def main(argv=None, deps=None, stream=None) -> int:
     ap.add_argument("--pr", default="", help="https://github.com/<owner>/<repo>/pull/<n>")
     ap.add_argument("--watch", default="", help="file of PR urls, re-read every ORCH_POLL_S seconds (env ORCH_WATCH_FILE; an explicit --pr overrides the env value)")
     ap.add_argument("--post", action="store_true", help="post the review (one-shot default: dry run, writes would-post.json only; watch default: post, ORCH_POST=0 for a dry run)")
+    ap.add_argument("--quota", action="store_true", help="run the Claude quota poller (QUOTA_INTERVAL_S, QUOTA_TIMEOUT_S, QUOTA_PORT) instead of reviewing; needs no GitHub credentials")
     ap.add_argument("--keep-sandbox", action="store_true")
     ap.add_argument("--work-dir", default=_env("ORCH_WORK_DIR") or os.path.join(os.path.expanduser("~"), "orchestrator-work"))
     ap.add_argument("--image", default=_env("OPENSHELL_IMAGE"))
@@ -67,6 +69,8 @@ def main(argv=None, deps=None, stream=None) -> int:
     scanner = Scanner([token, _env("CLAUDE_CODE_OAUTH_TOKEN"), _env("ANTHROPIC_API_KEY")])
     log = Log(scanner, stream or sys.stdout)
     problems = []
+    if a.quota:
+        return _quota(a, log, deps, problems)
     deadline_s = _num("--deadline-s" if a.deadline_s is not None else "ORCH_DEADLINE_S", 7200.0, float, problems, 1, raw=a.deadline_s)
     max_out = _num("--max-out-bytes" if a.max_out_bytes is not None else "ORCH_MAX_OUT_BYTES", 50 * 1024 * 1024, int, problems, 1, raw=a.max_out_bytes)
     context_max = _num("ORCH_CONTEXT_MAX_BYTES", 1024 ** 3, int, problems, 0)
@@ -161,3 +165,22 @@ def _watch(cfg, deps, log, path, owners, poll_s, max_parallel, grace_s, health_p
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: w.stop.set())
     return w.run_forever()
+
+
+def _quota(a, log, deps, problems) -> int:
+    interval = _num("QUOTA_INTERVAL_S", 600.0, float, problems, 10)
+    timeout = _num("QUOTA_TIMEOUT_S", 90.0, float, problems, 10)
+    port = _num("QUOTA_PORT", 8080, int, problems, 1, 65535)
+    problems += [n for n, v in (("--image/OPENSHELL_IMAGE", a.image), ("--provider/OPENSHELL_PROVIDER", a.provider), ("--policy/OPENSHELL_POLICY", a.policy)) if not v]
+    if problems:
+        log.error("configuration incomplete", missing=problems)
+        return 2
+    p = quota.Poller(deps.runner if deps else Runner(), log, log.scanner, a.image, a.provider, a.policy, a.gateway, interval, timeout)
+    try:
+        quota.serve(p, port)
+    except OSError as e:
+        log.error("quota endpoint not started", port=port, detail=type(e).__name__)
+        return 2
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: p.stop.set())
+    return p.run_forever()

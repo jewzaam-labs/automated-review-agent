@@ -11,6 +11,7 @@ CASES = {
                           ["gitops/apps/automated-review/configmap-config.yaml"]),
     "orchestrator-image.yml": ("ghcr.io/jewzaam-labs/automated-review-agent-orchestrator",
                                ["gitops/apps/automated-review/deployment.yaml",
+                                "gitops/apps/automated-review/deployment-quota.yaml",
                                 "gitops/apps/automated-review-bootstrap/job-bootstrap-provider.yaml"]),
 }
 
