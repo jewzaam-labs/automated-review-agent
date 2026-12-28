@@ -58,7 +58,7 @@ class FakeRunner:
     """Plays git and openshell. `statuses` is the sequence the recipe status call answers; `log_text` is recipe.log."""
 
     def __init__(self, files=None, statuses=("running", "done 0"), log_text="", gateway_ok=True, create_ok=True,
-                 plant_in_git_config="", tar=None, stats=None, threads=(), gh_fail=False, delete_ok=True):
+                 plant_in_git_config="", tar=None, stats=None, threads=(), gh_fail=False, delete_ok=True, turns_tar=None):
         self.calls, self.envs, self.timeouts = [], [], []
         self.delete_ok = delete_ok
         self.files = GOOD_FILES if files is None else files
@@ -66,6 +66,8 @@ class FakeRunner:
         self.gateway_ok, self.create_ok, self.plant = gateway_ok, create_ok, plant_in_git_config
         self.tar = tar if tar is not None else make_tar(self.files)
         self.stats = stats
+        ledger = {k: v for k, v in self.files.items() if k in ("turns.jsonl", "costs.json")}
+        self.turns_tar = turns_tar if turns_tar is not None else make_tar(ledger)
         self.deleted = 0
         self.threads, self.gh_fail = list(threads), gh_fail  # GraphQL reviewThreads nodes
         self.replies = []  # (comment_id, body) of rebuttals posted through gh
@@ -97,6 +99,8 @@ class FakeRunner:
             return Result(0, self.log_text)
         if "out-stats.json" in text:
             return Result(0, self.stats or json.dumps({"files": len(self.files), "bytes": sum(len(v) for v in self.files.values())}))
+        if "turns.jsonl costs.json" in text:  # fetch_turns: only the cost ledger, never the review outputs
+            return Result(0, base64.b64encode(self.turns_tar).decode())
         if "tar -cf" in text:
             return Result(0, base64.b64encode(self.tar).decode())
         return Result(1, "", "unexpected: " + text[:80])

@@ -11,7 +11,7 @@ from .errors import StepError
 MAX_FILE_BYTES = 10 * 1024 * 1024
 SEVERITIES = ("critical", "important", "suggestion", "needs-review")
 # match.json: the thread-matching step's answer (only present when earlier findings are open as threads); untrusted like the rest.
-EXPECTED = re.compile(r"^(Findings-review[A-Za-z0-9._-]*\.(json|md)|03-apply\.json|match\.json)$")
+EXPECTED = re.compile(r"^(Findings-review[A-Za-z0-9._-]*\.(json|md)|03-apply\.json|match\.json|turns\.jsonl|costs\.json)$")
 
 
 def _plain(name: str) -> str:

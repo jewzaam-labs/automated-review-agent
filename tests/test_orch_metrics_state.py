@@ -37,6 +37,11 @@ DESIGN = {
     "autoreview_gateway_up": ("gauge", ()),
     "autoreview_github_rate_limit_remaining": ("gauge", ("resource",)),
     "autoreview_github_token_expiry_timestamp_seconds": ("gauge", ()),
+    "claude_turn_cost_usd_total": ("counter", ("source", "model")),
+    "claude_turn_tokens_total": ("counter", ("source", "model", "type")),
+    "claude_turn_quota_delta_ratio_total": ("counter", ("source", "window")),
+    "claude_turn_count_total": ("counter", ("source",)),
+    "claude_turn_quota_delta_skipped_total": ("counter", ("reason",)),
 }
 SAMPLE = re.compile(r'^([a-z_]+?)(?:_bucket|_sum|_count)?(\{.*\})? (\S+)$')
 

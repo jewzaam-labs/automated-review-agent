@@ -57,6 +57,11 @@ def parse(stdout: str):
             event = d
     if event is None:
         raise PollError("no_event", "no rate_limit_event line in the probe output")
+    return windows_of(event)
+
+
+def windows_of(event: dict):
+    """One rate_limit_event -> (windows, shape). Raises PollError(no_windows)."""
     info = event.get("rate_limit_info")
     shape = {"event_keys": sorted(event)[:20], "info_keys": sorted(info)[:20] if isinstance(info, dict) else None,
              "info_status": str(info.get("status"))[:40] if isinstance(info, dict) else None}
@@ -106,12 +111,13 @@ class QuotaMetrics:
 
 class Poller:
     def __init__(self, runner, log, scanner, image, provider, policy, gateway="", interval_s=600.0, timeout_s=90.0,
-                 wall=time.time, clock=time.monotonic, make_name=None):
+                 wall=time.time, clock=time.monotonic, make_name=None, tracker=None):
         self.runner, self.log, self.scanner = runner, log, scanner
         self.image, self.provider, self.policy, self.gateway = image, provider, policy, gateway
         self.interval_s, self.timeout_s, self.wall, self.clock = interval_s, timeout_s, wall, clock
         self.make_name = make_name or (lambda: PREFIX + secrets.token_hex(6))
         self.metrics, self.sandbox, self.stop = QuotaMetrics(), None, threading.Event()
+        self.tracker = tracker  # turns.Tracker (None: no per-turn cost and quota records)
         self.last_tick, self.seen_statuses = clock(), set()
 
     def _new(self) -> Sandbox:
@@ -180,6 +186,8 @@ class Poller:
                 self.seen_statuses.add(key)
                 self.log.warning("quota status not seen before", window=name, status=re.sub(r"[^A-Za-z0-9_ .-]", "?", key)[:40], **shape)
         self.metrics.success(windows, self.wall())
+        if self.tracker:
+            self.tracker.record_stream("probe", out, self.log)
         self.log.info("quota polled", windows={n: round(v[0], 4) for n, v in windows.items()})
         self.last_tick = self.clock()
         return True
@@ -201,7 +209,7 @@ def serve(poller: Poller, port: int):
             path = self.path.split("?")[0]
             ok = path == "/healthz" and poller.healthy()
             code = 200 if ok or path == "/metrics" else (503 if path == "/healthz" else 404)
-            body = poller.metrics.render().encode() if path == "/metrics" else b"ok\n" if ok else b"stale\n" if code == 503 else b"not found\n"
+            body = (poller.metrics.render() + (poller.tracker.metrics.render("claude_turn_") if poller.tracker else "")).encode() if path == "/metrics" else b"ok\n" if ok else b"stale\n" if code == 503 else b"not found\n"
             self.send_response(code)
             if path == "/metrics":
                 self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
