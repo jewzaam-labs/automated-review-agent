@@ -190,10 +190,11 @@ class Sandbox:
         return files, size
 
     def fetch_turns(self, cap: int = 4 * 1024 * 1024) -> bytes:
-        """Best effort, for a review that did not reach collect: just turns.jsonl and costs.json as a tar. b"" when nothing could be read."""
+        """Best effort, for a review that did not reach collect: just turns.jsonl and costs.json as a tar. b"" when nothing could be read.
+        Not capped by the review deadline (like log_tail): a review that ran out of time spent the most."""
         script = f"cd /sandbox/files && find turns.jsonl costs.json -maxdepth 0 2>/dev/null | tar cf - -T - 2>/dev/null | head -c {cap + 1} | base64 -w0"
         try:
-            raw = base64.b64decode(self._exec("collect", "outputs_missing", script, (), (), 60, "turns fetch").strip().encode(), validate=True)
+            raw = base64.b64decode(self._exec("collect", "outputs_missing", script, (), (), 60, "turns fetch", capped=False).strip().encode(), validate=True)
         except Exception:  # noqa: BLE001 - never changes the review's outcome
             return b""
         return raw if len(raw) <= cap else b""
