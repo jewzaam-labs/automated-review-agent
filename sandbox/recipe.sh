@@ -36,9 +36,10 @@ t() { local s=$1; shift; timeout --kill-after=10 "$s" "$@" </dev/null; }
 # run_claude <seconds> <prompt> <outfile>: claude -p exits 0 even when the work inside failed, so callers check the files it must write.
 # stream-json so the run reports its cost and quota (result and rate_limit_event lines); only those two line types, cut to numbers, go to $out/turns.jsonl for the orchestrator.
 # Only an allowlist of numbers and ids leaves the sandbox: no prompt, answer, tool input or PR text.
-TURNS_JQ='select(.type=="rate_limit_event") | {type, rate_limit_info: {unifiedWindows: ((.rate_limit_info.unifiedWindows // {}) | map_values({utilization, resetsAt, status}))}}
-  , select(.type=="result") | {type, subtype, is_error, total_cost_usd, usage: {input_tokens: .usage.input_tokens, output_tokens: .usage.output_tokens, cache_read_input_tokens: .usage.cache_read_input_tokens, cache_creation_input_tokens: .usage.cache_creation_input_tokens},
-    modelUsage: ((.modelUsage // {}) | map_values({inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens, costUSD}))}'
+TURNS_JQ='if .type=="rate_limit_event" then {type, rate_limit_info: {unifiedWindows: ((.rate_limit_info.unifiedWindows // {}) | map_values({utilization, resetsAt, status}))}}
+  elif .type=="result" then {type, subtype, is_error, total_cost_usd, usage: {input_tokens: .usage.input_tokens, output_tokens: .usage.output_tokens, cache_read_input_tokens: .usage.cache_read_input_tokens, cache_creation_input_tokens: .usage.cache_creation_input_tokens},
+    modelUsage: ((.modelUsage // {}) | map_values({inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens, costUSD}))}
+  else empty end'
 run_claude() {
   t "$1" claude -p "$2" --model sonnet --plugin-dir "$plugin" --setting-sources user --strict-mcp-config --dangerously-skip-permissions --max-turns 60 --output-format stream-json --verbose >"$3" 2>"$3.err" || true
   jq -c "$TURNS_JQ" "$3" >>"$out/turns.jsonl" 2>/dev/null || true
