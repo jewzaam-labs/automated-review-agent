@@ -9,7 +9,7 @@ from .discover import Discovery, owner_ok, parse_logins
 from .github import AppIdentity, GitHub, parse_pr_url
 from .logs import Log
 from .metrics import parse_config_expiry
-from .post import Poster
+from .post import ON_BEHALF_OF, Poster
 from .proc import Runner
 from .run import Config, Deps, run_review
 from .sandbox import WATCH_PREFIX
@@ -133,9 +133,9 @@ def main(argv=None, deps=None, stream=None) -> int:
         cfg.sandbox_prefix = WATCH_PREFIX
     if deps is None:
         runner = Runner()
-        identity = AppIdentity(tokens.login, cfg.reviewer_login) if tokens else None  # the one identity: gh.me, --on-behalf-of and run.py read it
+        identity = AppIdentity(tokens.login, cfg.reviewer_login) if tokens else None  # the one identity: gh.me and run.py read it
         gh = GitHub(token, tokens=tokens, identity=identity)
-        deps = Deps(runner, gh, Poster(runner, scanner, cfg.plugin_dir, on_behalf_of=(identity.login if identity else None)), scanner)
+        deps = Deps(runner, gh, Poster(runner, scanner, cfg.plugin_dir, on_behalf_of=((lambda: ON_BEHALF_OF) if identity else None)), scanner)
     if watching:
         disc = Discovery(deps.github, owners, reviewer, authors, search_s, log=log,
                          app_mode=tokens is not None) if searching else None
