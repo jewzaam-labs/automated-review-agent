@@ -78,6 +78,13 @@ class Pipeline(unittest.TestCase):
         self.assertNotIn(F.TOKEN, buf.getvalue())
         self.assertEqual(fail["reason"], "recipe_nonzero_exit")
 
+    def test_failed_recipe_still_records_turn_cost(self):
+        files = {"costs.json": json.dumps({"entries": [{"model": "sonnet", "cost_usd": 2.5, "token_usage": {"output_tokens": 9}}]})}
+        out, buf, *_ = self.go(runner=F.FakeRunner(statuses=("done 1",), files=files))
+        self.assertEqual(out.reason, "recipe_nonzero_exit")
+        rec = [r for r in F.records(buf) if r["msg"] == "turn quota"]
+        self.assertEqual((len(rec), rec[0]["source"], rec[0]["cost_usd"]), (1, "review", 2.5))
+
     def test_dead_recipe(self):
         out, *_ = self.go(runner=F.FakeRunner(statuses=("running", "dead")))
         self.assertEqual(out.reason, "recipe_process_dead")

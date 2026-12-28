@@ -174,6 +174,11 @@ The orchestrator serves `/metrics` (Prometheus text format) on its own port, scr
 | `autoreview_gateway_up` | gauge | |
 | `autoreview_github_rate_limit_remaining` | gauge | `resource` |
 | `autoreview_github_token_expiry_timestamp_seconds` | gauge | |
+| `claude_turn_cost_usd_total` | counter | `source` (probe, review), `model` (haiku, sonnet, opus, other) |
+| `claude_turn_tokens_total` | counter | `source`, `model`, `type` (input, output, cache_read, cache_creation) |
+| `claude_turn_quota_delta_ratio_total` | counter | `source`, `window` (five_hour, seven_day, other): sum of positive utilization change, 0..1 |
+| `claude_turn_count_total` | counter | `source` |
+| `claude_turn_quota_delta_skipped_total` | counter | `reason` (reset, negative, no_result, no_windows, no_output) |
 
 `result=cancelled` is a review stopped on request while the process keeps running (see State on GitHub: the hub adds `review-dismissed`, or the PR is closed, draft or pushed), so it is observable. A shutdown that abandons reviews does not count it (the process exits before a scrape can read it); the shutdown log line `exiting with reviews running` (with `count`) reports it.
 
@@ -190,6 +195,23 @@ In App mode the token expiry gauge is the real `expires_at` of the installation 
 Alerts (`PrometheusRule`, shipped with the Application): token expires in under 14 days (warning) and under 3 days (critical); no successful poll for 15 minutes; gateway unreachable for 10 minutes; any PR in `error` for over an hour; a review in flight longer than the deadline; failure rate above a threshold.
 
 A Grafana dashboard ships as a ConfigMap in `setup-k3s`, following `docs/standards/dashboards.md` there (`grafana_dashboard: "1"`, a `grafana_folder` annotation): PRs by state, throughput and failures by step, queue wait, review duration, in-flight against `max_parallel`, rate limit, token expiry.
+
+### Cost and quota per Claude turn
+
+Goal: measure quota per dollar by weekday and hour, to see whether peak hours burn quota faster. Only what our own turns report is used (no OTel, no account-wide view: the same account also runs claude.ai scheduled tasks).
+
+- **Sources.** `probe`: the quota poller's haiku run (its `result` line and last `rate_limit_event`; served by the quota Deployment's `/metrics`). `review`: in the orchestrator's `/metrics`, read at the collect step from two small files the recipe adds to the outputs: `turns.jsonl` (the `result` and `rate_limit_event` lines, without the answer text, of the recipe's own `claude -p` runs: adjudication and thread matching, now `--output-format stream-json --verbose`) and `costs.json` (the review plugin's ledger: model, cost, tokens of every agent it ran). The plugin's agents run `claude -p --output-format json`, which has no `rate_limit_event`: their spend counts in cost and tokens but carries no utilization of its own.
+- **Delta.** Each process keeps the last utilization seen per window from any of its sources. A record's delta is its utilization minus that value. It is not computed (and `claude_turn_quota_delta_skipped_total` counts it) when `resetsAt` changed (`reset`), when it is negative (`negative`), when the run had no `result` line (`no_result`) or no `rate_limit_event` (`no_windows`). The first sight of a window is a baseline, not a skip. The probe and the orchestrator are separate processes: a review's spend shows up in the probe's next delta as well, so sum `delta` over `source="probe"` only and cost over all sources.
+- **Log.** Every record is one `turn quota` JSON line (source, per-model cost and tokens, utilization and delta per window, skips) for raw analysis in Loki.
+- **Buckets.** Weekday and hour are not labels; bucket at query time. `hour()` and `day_of_week()` are UTC and take the evaluation time of each step. `increase(x[1h])` at step T covers T-1h to T, so the filters use `vector(time() - 1800)` (the window's middle) or the hour label would be one hour late. Syntax checked against the cluster's Prometheus; no data yet. Quota percent per USD, five-hour window, per hour (the `> 0` drops hours without cost):
+
+```
+(sum(increase(claude_turn_quota_delta_ratio_total{source="probe",window="five_hour"}[1h])) * 100)
+  / (sum(increase(claude_turn_cost_usd_total[1h])) > 0)
+```
+
+Peak (Monday to Friday, 13:00-22:00 UTC, about 9-17 US Eastern; shift for daylight saving): append `and on() (day_of_week(vector(time() - 1800)) >= 1 and day_of_week(vector(time() - 1800)) <= 5) and on() (hour(vector(time() - 1800)) >= 13 and hour(vector(time() - 1800)) < 22)`. Off-peak: `unless on()` with the same conditions. One cell (Tuesday 15:00 UTC): `and on() (day_of_week(vector(time() - 1800)) == 2) and on() (hour(vector(time() - 1800)) == 15)`. Run it as a range query over several weeks with a 1h step and average the result (Grafana "Reduce").
+- **Failed and cancelled reviews** are recorded too: before the sandbox is deleted, the orchestrator fetches whatever `turns.jsonl` and `costs.json` exist (the recipe saves the costs on every exit). Nothing retrievable counts `skipped{reason="no_output"}`. `claude_turn_quota_delta_skipped_total` counts per window for `reset` and `negative` and per record for the others; `claude_turn_count_total{source="review"}` counts the costs.json of a review as one record.
 
 ## Logging
 

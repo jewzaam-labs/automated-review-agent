@@ -1,0 +1,124 @@
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from orchestrator import metrics as M
+from orchestrator import turns
+from orchestrator.logs import Log
+from orchestrator.scan import Scanner
+
+HAIKU = "claude-haiku-5-5"
+
+
+def ev(five=0.5, reset=1000, seven=0.2):
+    w = {"five_hour": {"utilization": five, "resetsAt": reset, "status": "allowed"}, "seven_day": {"utilization": seven, "resetsAt": 9000, "status": "allowed"}}
+    return json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": w}}) + "\n"
+
+
+RESULT = json.dumps({"type": "result", "total_cost_usd": 0.005, "usage": {"input_tokens": 2, "output_tokens": 252, "cache_read_input_tokens": 10, "cache_creation_input_tokens": 20},
+                     "modelUsage": {HAIKU: {"inputTokens": 2, "outputTokens": 252, "cacheReadInputTokens": 10, "cacheCreationInputTokens": 20, "costUSD": 0.005}}}) + "\n"
+
+
+def setup():
+    m = M.Metrics(strict=True)
+    buf = io.StringIO()
+    return m, turns.Tracker(m), Log(Scanner(), buf), buf
+
+
+def val(m, name, **labels):
+    return m.series[name].get(m._key(name, labels), 0.0)
+
+
+def rec(t, source, text, log):
+    t.record_stream(source, text, log)
+
+
+class Turns(unittest.TestCase):
+    def test_result_line_parsed(self):
+        (win, models), = turns.parse_turns(ev() + RESULT)
+        self.assertEqual(models["haiku"], {"cost": 0.005, "input": 2.0, "output": 252.0, "cache_read": 10.0, "cache_creation": 20.0})
+        self.assertEqual(win["five_hour"][0], 0.5)
+
+    def test_metrics_and_log_line(self):
+        m, t, log, buf = setup()
+        rec(t, "probe", ev() + RESULT, log)
+        self.assertEqual(val(m, "claude_turn_cost_usd_total", source="probe", model="haiku"), 0.005)
+        self.assertEqual(val(m, "claude_turn_tokens_total", source="probe", model="haiku", type="output"), 252)
+        self.assertEqual(val(m, "claude_turn_count_total", source="probe"), 1)
+        rec_ = json.loads(buf.getvalue().splitlines()[0])
+        self.assertEqual((rec_["msg"], rec_["source"], rec_["utilization"]["five_hour"]), ("turn quota", "probe", 0.5))
+
+    def test_delta_across_sources(self):
+        m, t, log, _ = setup()
+        rec(t, "probe", ev(0.5) + RESULT, log)
+        rec(t, "review", ev(0.62) + RESULT, log)
+        self.assertAlmostEqual(val(m, "claude_turn_quota_delta_ratio_total", source="review", window="five_hour"), 0.12)
+        self.assertEqual(val(m, "claude_turn_quota_delta_ratio_total", source="probe", window="five_hour"), 0)  # the first sight is a baseline
+
+    def test_skip_on_reset(self):
+        m, t, log, _ = setup()
+        rec(t, "probe", ev(0.9, 1000) + RESULT, log)
+        rec(t, "probe", ev(0.01, 2000) + RESULT, log)
+        self.assertEqual(val(m, "claude_turn_quota_delta_skipped_total", reason="reset"), 1)
+        self.assertEqual(val(m, "claude_turn_quota_delta_ratio_total", source="probe", window="five_hour"), 0)
+
+    def test_skip_on_negative(self):
+        m, t, log, _ = setup()
+        rec(t, "probe", ev(0.5) + RESULT, log)
+        rec(t, "probe", ev(0.4) + RESULT, log)
+        self.assertEqual(val(m, "claude_turn_quota_delta_skipped_total", reason="negative"), 1)
+        rec(t, "probe", ev(0.45) + RESULT, log)  # the lower value is the new baseline
+        self.assertAlmostEqual(val(m, "claude_turn_quota_delta_ratio_total", source="probe", window="five_hour"), 0.05)
+
+    def test_missing_result_line_is_counted_not_a_crash(self):
+        m, t, log, _ = setup()
+        rec(t, "probe", ev(), log)
+        self.assertEqual(val(m, "claude_turn_quota_delta_skipped_total", reason="no_result"), 1)
+        self.assertEqual(val(m, "claude_turn_count_total", source="probe"), 1)
+        rec(t, "probe", "garbage\n{not json\n", log)  # nothing parseable: nothing recorded
+
+    def test_result_without_event(self):
+        m, t, log, _ = setup()
+        rec(t, "review", RESULT, log)
+        self.assertEqual(val(m, "claude_turn_quota_delta_skipped_total", reason="no_windows"), 1)
+        self.assertEqual(val(m, "claude_turn_cost_usd_total", source="review", model="haiku"), 0.005)
+
+    def test_review_outputs_and_costs_json(self):
+        m, t, log, _ = setup()
+        d = Path(tempfile.mkdtemp())
+        (d / "turns.jsonl").write_text(ev() + RESULT, encoding="utf-8")
+        (d / "costs.json").write_text(json.dumps({"entries": [{"model": "sonnet", "cost_usd": 1.5, "token_usage": {"output_tokens": 100, "input_tokens": 5}}]}), encoding="utf-8")
+        t.record_review(d, log)
+        self.assertEqual(val(m, "claude_turn_cost_usd_total", source="review", model="sonnet"), 1.5)
+        self.assertEqual(val(m, "claude_turn_count_total", source="review"), 2)
+        t.record_review(d / "nope", log)  # absent files: fine
+
+    def test_probe_render_only_turn_metrics(self):
+        m, t, log, _ = setup()
+        rec(t, "probe", ev() + RESULT, log)
+        text = m.render("claude_turn_")
+        self.assertIn('claude_turn_count_total{source="probe"} 1', text)
+        self.assertNotIn("autoreview_", text)
+
+    def test_non_finite_and_absurd_values_ignored(self):
+        m, t, log, _ = setup()
+        models = turns.models_of_costs('{"entries":[{"model":"sonnet","cost_usd":1e999,"token_usage":{"output_tokens":1e308}},{"model":"sonnet","cost_usd":1e308}]}')
+        self.assertEqual(models["sonnet"]["cost"], 0.0)
+        t.record("review", None, models, log)
+        self.assertIn("claude_turn_cost_usd_total", m.render())  # render does not raise
+
+    def test_nothing_came_back_is_counted(self):
+        m, t, log, _ = setup()
+        t.record_review(Path(tempfile.mkdtemp()), log)
+        self.assertEqual(val(m, "claude_turn_quota_delta_skipped_total", reason="no_output"), 1)
+
+    def test_every_turn_metric_is_in_the_design_table(self):
+        design = (Path(__file__).parent.parent / "docs" / "design-k3s-orchestrator.md").read_text(encoding="utf-8")
+        for n in (n for n in M.SPEC if n.startswith("claude_turn_")):
+            self.assertIn(f"| `{n}` |", design)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -18,6 +18,12 @@ SEVERITIES = ("critical", "important", "suggestion", "needs-review")
 RESOURCES = ("core", "search", "graphql", "code_search", "integration_manifest", "source_import", "code_scanning_upload",
              "actions_runner_registration", "scim", "dependency_snapshots", "code_scanning_autofix", "other")
 REVIEW_STEPS = tuple(s for s in STEPS if s not in ("deadline", "search"))  # a step with a duration; `deadline` and `search` are only failure steps
+# claude_turn_* label sets (turns.py records them; an unknown model or window is `other`)
+TURN_SOURCES = ("probe", "review")
+TURN_MODELS = ("haiku", "sonnet", "opus", "other")
+TURN_TYPES = ("input", "output", "cache_read", "cache_creation")
+TURN_WINDOWS = ("five_hour", "seven_day", "other")
+TURN_SKIPS = ("reset", "negative", "no_result", "no_windows", "no_output")
 SLOW = (10, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200)
 CREATE = (1, 2, 5, 10, 20, 30, 60, 120, 300, 600)
 
@@ -42,6 +48,12 @@ SPEC = {
     "autoreview_gateway_up": ("gauge", "1 when the OpenShell gateway answered the last check", {}, ()),
     "autoreview_github_rate_limit_remaining": ("gauge", "Requests left, from X-RateLimit-Remaining", {"resource": RESOURCES}, ()),
     "autoreview_github_token_expiry_timestamp_seconds": ("gauge", "Unix time the GitHub token expires (header when sent, else ORCH_GITHUB_TOKEN_EXPIRES_AT)", {}, ()),
+    "claude_turn_cost_usd_total": ("counter", "Cost reported by Claude turns (result line total_cost_usd / modelUsage)", {"source": TURN_SOURCES, "model": TURN_MODELS}, ()),
+    "claude_turn_tokens_total": ("counter", "Tokens reported by Claude turns", {"source": TURN_SOURCES, "model": TURN_MODELS, "type": TURN_TYPES}, ()),
+    "claude_turn_quota_delta_ratio_total": ("counter", "Sum of positive utilization change (0..1) between consecutive turns seen by this process",
+                                            {"source": TURN_SOURCES, "window": TURN_WINDOWS}, ()),
+    "claude_turn_count_total": ("counter", "Claude turns recorded", {"source": TURN_SOURCES}, ()),
+    "claude_turn_quota_delta_skipped_total": ("counter", "Quota deltas not computed", {"reason": TURN_SKIPS}, ()),
 }
 OTHER = "other"
 
@@ -74,7 +86,7 @@ class Metrics:
             v = str(labels[k]).lower() if k == "repo" else str(labels[k])
             if k == "repo":
                 v = v if v in self.repos else OTHER
-            elif k in ("reason", "resource") and v not in ok:
+            elif k in ("reason", "resource", "model", "window") and v not in ok:
                 v = OTHER
             elif v not in ok:
                 raise ValueError(f"{name}: {k}={v!r} is outside the closed set")
@@ -126,10 +138,12 @@ class Metrics:
             if self.strict:
                 raise
 
-    def render(self) -> str:
+    def render(self, only: str = "") -> str:
         out = []
         with self.lock:
             for name, (kind, help_, labels, buckets) in SPEC.items():
+                if not name.startswith(only):
+                    continue
                 out += [f"# HELP {name} {help_}", f"# TYPE {name} {kind}"]
                 for key, v in sorted(self.series[name].items()):
                     base = [f'{k}="{_esc(x)}"' for k, x in zip(labels, key)]

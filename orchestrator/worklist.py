@@ -16,6 +16,7 @@ from .deadline import Deadline
 from .errors import StepError
 from .github import PR_URL, SKIP_LABEL, STATE_PREFIX, STATES, bare_login, parse_pr_url
 from .metrics import Metrics
+from .turns import Tracker
 from .run import run_review
 from .sandbox import MARKER, openshell_env, own_sandboxes
 from .scan import tail_lines
@@ -74,6 +75,8 @@ class Watcher:
         self.review, self.clock, self.wall, self.reap_every = review, clock, wall, max(1, reap_every)
         if getattr(deps, "metrics", None) is None:
             deps.metrics = Metrics()
+        if getattr(deps, "turns", None) is None:
+            deps.turns = Tracker(deps.metrics)
         if not hasattr(deps, "live"):
             deps.live = set()
         if not hasattr(deps, "cancels"):

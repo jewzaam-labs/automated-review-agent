@@ -8,7 +8,8 @@ from .appauth import AppTokens
 from .discover import Discovery, owner_ok, parse_logins
 from .github import AppIdentity, GitHub, parse_pr_url
 from .logs import Log
-from .metrics import parse_config_expiry
+from .metrics import Metrics, parse_config_expiry
+from .turns import Tracker
 from . import quota
 from .post import ON_BEHALF_OF, Poster
 from .proc import Runner
@@ -181,7 +182,7 @@ def _quota(a, log, deps, problems) -> int:
     if problems:
         log.error("configuration incomplete", missing=problems)
         return 2
-    p = quota.Poller(deps.runner if deps else Runner(), log, log.scanner, a.image, a.provider, a.policy, a.gateway, interval, timeout)
+    p = quota.Poller(deps.runner if deps else Runner(), log, log.scanner, a.image, a.provider, a.policy, a.gateway, interval, timeout, tracker=Tracker(Metrics()))
     try:
         quota.serve(p, port)
     except OSError as e:

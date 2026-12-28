@@ -2,6 +2,7 @@
 import hashlib
 import json
 import shutil
+import tempfile
 import time
 import traceback
 import uuid
@@ -17,6 +18,7 @@ from .errors import StepError
 from .github import GitHub, parse_pr_url
 from .logs import Log
 from .metrics import REVIEW_STEPS, Metrics
+from .turns import Tracker
 from .kube import clear_orphan_cr
 from .sandbox import WATCH_PREFIX, Sandbox
 from .threads import Threads
@@ -66,6 +68,7 @@ class Deps:
     live: set = field(default_factory=set)  # names of the sandboxes this process is using now (the reaper never touches them)
     oci_http: object = None  # (url, headers) -> (status, body) for the GHCR label lookup; None = the real one
     kube: object = None  # kube.Kube (in-cluster service account) or None: without it an orphan CR is never touched
+    turns: object = None  # a turns.Tracker, shared so the last-seen utilization survives between reviews; None = a throwaway one
     cancels: dict = field(default_factory=dict)  # PR key (owner/repo#n, lower case) -> CancelToken of the review in flight; the watcher sets them
 
 
@@ -92,6 +95,8 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
     log = log.bind(repo=f"{owner}/{repo}", pr=pr)
     deadline = Deadline(cfg.deadline_s, deps.clock)
     m = deps.metrics or Metrics()
+    tr = deps.turns or Tracker(m)
+    recorded = False  # the turns and costs of this review are in the metrics
     slug = f"{owner}/{repo}"
     tok = getattr(deps, "cancels", {}).get(f"{owner}/{repo}#{pr}".lower()) or CancelToken()
     step = "clone"
@@ -201,6 +206,8 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         out = run_dir / "out"
         names = outputs.extract(raw, out, cfg.max_out_bytes)
         log.info("outputs extracted", files=len(names))
+        tr.record_review(out, log)
+        recorded = True
         done("collect")
 
         begin("validate")
@@ -269,6 +276,14 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         m.failure(slug, step, "other")
         return _fail(log, StepError(step, "other", f"unexpected {type(e).__name__}", traceback.format_exc().splitlines()[-15:]), head_sha)
     finally:
+        if box and box.created and not recorded:  # failed or cancelled: the spend happened anyway
+            lost = Path(tempfile.mkdtemp())
+            try:
+                outputs.extract(box.fetch_turns(), lost, 4 * 1024 * 1024)
+            except Exception:  # noqa: BLE001 - nothing came back: record_review counts it
+                pass
+            tr.record_review(lost, log)
+            shutil.rmtree(lost, ignore_errors=True)
         if box and not cfg.keep_sandbox:
             box.delete()
         elif box:

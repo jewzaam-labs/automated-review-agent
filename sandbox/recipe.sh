@@ -34,8 +34,14 @@ find . -path ./.git -prune -o \( -name CLAUDE.md -o -name CLAUDE.local.md -o -na
 # t <seconds> cmd...: every call is bounded and never reads the terminal.
 t() { local s=$1; shift; timeout --kill-after=10 "$s" "$@" </dev/null; }
 # run_claude <seconds> <prompt> <outfile>: claude -p exits 0 even when the work inside failed, so callers check the files it must write.
+# stream-json so the run reports its cost and quota (result and rate_limit_event lines); only those two line types, cut to numbers, go to $out/turns.jsonl for the orchestrator.
+# Only an allowlist of numbers and ids leaves the sandbox: no prompt, answer, tool input or PR text.
+TURNS_JQ='select(.type=="rate_limit_event") | {type, rate_limit_info: {unifiedWindows: ((.rate_limit_info.unifiedWindows // {}) | map_values({utilization, resetsAt, status}))}}
+  , select(.type=="result") | {type, subtype, is_error, total_cost_usd, usage: {input_tokens: .usage.input_tokens, output_tokens: .usage.output_tokens, cache_read_input_tokens: .usage.cache_read_input_tokens, cache_creation_input_tokens: .usage.cache_creation_input_tokens},
+    modelUsage: ((.modelUsage // {}) | map_values({inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens, costUSD}))}'
 run_claude() {
-  t "$1" claude -p "$2" --model sonnet --plugin-dir "$plugin" --setting-sources user --strict-mcp-config --dangerously-skip-permissions --max-turns 60 >"$3" 2>"$3.err" || true
+  t "$1" claude -p "$2" --model sonnet --plugin-dir "$plugin" --setting-sources user --strict-mcp-config --dangerously-skip-permissions --max-turns 60 --output-format stream-json --verbose >"$3" 2>"$3.err" || true
+  jq -c "$TURNS_JQ" "$3" >>"$out/turns.jsonl" 2>/dev/null || true
 }
 find_findings() { find "$clone" -maxdepth 1 -name 'Findings-review*.json' ! -name '*supplementary*' | head -1; }
 die() { echo "$*" >&2; exit 1; }
@@ -105,5 +111,12 @@ fi
 # 4. hand the findings to the orchestrator.
 find "$clone" -maxdepth 1 -name 'Findings-review*' ! -name '*supplementary*' -exec cp -f {} "$out/" \;
 ls "$out"/Findings-review*.json >/dev/null 2>&1 || die "no findings copied"
+# 4b. the plugin's own cost ledger (every agent of step 1: model, cost, tokens), cut to those fields. The plugin runs `claude -p --output-format json`: no quota there.
+save_costs() {
+  [ -f "$clone/.tmp-review/costs.json" ] || return 0
+  jq -c '{entries: [.entries[] | {model, cost_usd, token_usage}]}' "$clone/.tmp-review/costs.json" >"$out/costs.json" 2>/dev/null || rm -f "$out/costs.json"
+}
+trap save_costs EXIT  # also when a later step dies: the spend happened, the orchestrator reads it from the failed run too
+save_costs
 # 5. what is in the files directory, written last so it lists everything: the host reports it even if its transfer of the files is capped.
 find "$out" -type f ! -name out-stats.json -printf '%s %P\n' | jq -Rn '[inputs | capture("^(?<bytes>[0-9]+) (?<name>.*)$") | .bytes |= tonumber] | {files: length, bytes: (map(.bytes) | add // 0), list: .}' >"$out/out-stats.json"
