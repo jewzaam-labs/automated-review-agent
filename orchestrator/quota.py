@@ -130,7 +130,10 @@ class Poller:
 
     def drop(self) -> None:
         if self.sandbox:
-            self.sandbox.delete()
+            try:
+                self.sandbox.delete()
+            except Exception as e:  # noqa: BLE001 - a failed delete must not end the loop; the next create's reap() retries
+                self.log.warning("quota sandbox drop failed", detail=f"{type(e).__name__}: {e}")
             self.sandbox = None
 
     def _probe(self) -> str:
