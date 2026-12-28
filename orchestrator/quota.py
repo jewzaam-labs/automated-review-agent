@@ -10,6 +10,7 @@ import re
 import secrets
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .deadline import Deadline
@@ -120,7 +121,10 @@ class Poller:
         """Delete every `rq-` sandbox: this is the only poller (one replica, Recreate), so any other is a leftover of a crash or a restart."""
         sb = self._new()
         r = self.runner.run(["openshell", "sandbox", "list"], timeout=30, env=sb.env)
-        for name in own_sandboxes(r.stdout if r.rc == 0 else "", PREFIX):
+        if r.rc != 0 or r.timed_out:  # a failed listing disables the reaper: say so
+            self.log.warning("quota sandbox list failed", rc=r.rc, timed_out=r.timed_out or None, tail=tail_lines(r.stderr or r.stdout, self.scanner, 3))
+            return
+        for name in own_sandboxes(r.stdout, PREFIX):
             d = self.runner.run(["openshell", "sandbox", "delete", name], timeout=60, env=sb.env)
             self.log.info("reaped quota sandbox", sandbox=name, rc=d.rc, timed_out=d.timed_out or None)
 
@@ -149,16 +153,21 @@ class Poller:
         return r.stdout
 
     def tick(self) -> bool:
+        out = ""
         try:
-            windows, shape = parse(self._probe())
+            out = self._probe()
+            windows, shape = parse(out)
         except PollError as e:
+            if e.reason == "no_event":  # parse() has no scanner: attach the probe output here
+                e.tail = tail_lines(out, self.scanner, 5)
             self.metrics.failure(e.reason)
             self.log.warning("quota poll failed", reason=e.reason, detail=e.detail, tail=e.tail)
             self.last_tick = self.clock()
             return False
         except Exception as e:  # noqa: BLE001 - the loop must survive anything
             self.metrics.failure("other")
-            self.log.warning("quota poll failed", reason="other", detail=type(e).__name__)
+            self.log.warning("quota poll failed", reason="other", detail=f"{type(e).__name__}: {e}",
+                             tail=tail_lines(chr(10).join(traceback.format_exc().splitlines()[-15:]), self.scanner))
             self.drop()
             self.last_tick = self.clock()
             return False
