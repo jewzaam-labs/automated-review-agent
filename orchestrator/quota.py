@@ -172,9 +172,10 @@ class Poller:
             self.last_tick = self.clock()
             return False
         for name, (_, _, status) in windows.items():
-            if status not in STATES and status not in self.seen_statuses:
-                self.seen_statuses.add(status)
-                self.log.warning("quota status not seen before", window=name, status=re.sub(r"[^A-Za-z0-9_ .-]", "?", str(status))[:40], **shape)
+            key = str(status)  # the status is raw JSON: a list or dict is unhashable
+            if key not in STATES and key not in self.seen_statuses:
+                self.seen_statuses.add(key)
+                self.log.warning("quota status not seen before", window=name, status=re.sub(r"[^A-Za-z0-9_ .-]", "?", key)[:40], **shape)
         self.metrics.success(windows, self.wall())
         self.log.info("quota polled", windows={n: round(v[0], 4) for n, v in windows.items()})
         self.last_tick = self.clock()

@@ -171,6 +171,12 @@ class PollerTests(unittest.TestCase):
         self.assertIn("secret-free-detail", buf.getvalue())
         self.assertIn("boom", buf.getvalue())  # traceback tail names the raising function
 
+    def test_unhashable_status_does_not_kill_the_loop(self):
+        p, buf = poller(Runner([Result(0, event({"five_hour": win(status=["x"]), "seven_day": win(status={"a": 1})}))]))
+        self.assertTrue(p.tick())
+        self.assertIn("status not seen before", buf.getvalue())
+        self.assertIn('claude_quota_utilization_ratio{window="five_hour"}', p.metrics.render())
+
     def test_reap_deletes_only_rq_sandboxes(self):
         listing = "rq-0123456789ab  Ready\nrw-0123456789ab  Ready\nra-0123456789ab Ready\nrq-xyz\n"
         r = Runner([Result(0, FIXTURE)], listing=listing)
