@@ -23,6 +23,15 @@ class Cli(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertNotIn(F.TOKEN, buf.getvalue())
 
+    def test_quota_mode_needs_no_github_credentials(self):
+        rc, buf = self.run_cli(["--quota"], {})
+        self.assertEqual(rc, 2)
+        self.assertIn("OPENSHELL_IMAGE", buf.getvalue())
+        self.assertNotIn("GITHUB_TOKEN", buf.getvalue())
+        rc, buf = self.run_cli(["--quota", "--image", "i", "--provider", "p", "--policy", "q"], {"QUOTA_INTERVAL_S": "1"})
+        self.assertEqual(rc, 2)
+        self.assertIn("QUOTA_INTERVAL_S", buf.getvalue())
+
     def test_bad_url_exits_2(self):
         rc, _ = self.run_cli(["--pr", "https://example.com/x", "--image", "i", "--provider", "p", "--policy", "q"], {"GITHUB_TOKEN": F.TOKEN})
         self.assertEqual(rc, 2)

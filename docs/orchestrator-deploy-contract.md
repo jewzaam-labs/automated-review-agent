@@ -138,6 +138,18 @@ Token permissions in full: Contents read; Pull requests read and write; Issues w
 
 At the first tick and every 10th, the orchestrator lists sandboxes (`openshell sandbox list`, workspace `OPENSHELL_WORKSPACE`) and deletes those named `rw-<12 hex>` that it is not using: leftovers of a crash, a SIGTERM abandon or a closed PR. The watch Deployment names its own sandboxes `rw-<12 hex>`, and the single replica owns that namespace: never run a second replica against the same workspace, and give nothing else that name shape. One-shot and by-hand runs use `ra-<12 hex>` and other names are never touched. The listing format is not verified: names are found as whole words, not by column.
 
+## Quota poller (`--quota`)
+
+The same image runs a second, independent Deployment with args `["--quota"]` (the entrypoint passes its args to `python -m orchestrator`; no args means the worklist loop). It polls the Claude rate-limit state and serves Prometheus metrics; it needs no GitHub credentials, only the gateway registration and `OPENSHELL_IMAGE`, `OPENSHELL_PROVIDER`, `OPENSHELL_POLICY`, `OPENSHELL_GATEWAY` as above. The real Claude token exists only in the gateway (provider `OPENSHELL_PROVIDER`), so the probe `claude -p ok --model haiku --max-turns 1 --output-format stream-json --verbose` runs in one long-lived sandbox named `rq-<12 hex>` (never `rw-`/`ra-`, so no review reaper touches it). The sandbox is created on the first poll, kept, and recreated when an exec fails or times out; stale `rq-` sandboxes are deleted before each create and the live one on SIGTERM. The `rate_limit_event` line is read whatever the result line says.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `QUOTA_INTERVAL_S` | `600` | Seconds between probes (at least 10; each costs about $0.005). |
+| `QUOTA_TIMEOUT_S` | `90` | Bound of one probe exec (at least 10). |
+| `QUOTA_PORT` | `8080` | `/metrics` and `/healthz` port. `/healthz` is 200 while the loop is alive (a failed poll does not fail it). |
+
+Metrics: `claude_quota_utilization_ratio{window}`, `claude_quota_resets_timestamp_seconds{window}`, `claude_quota_status{window,state}` (`allowed`, `allowed_warning`, `rejected`; a status not seen before exports all zeros and is logged with the event shape), `claude_quota_collections_total{source="probe"}`, `claude_quota_collection_failures_total{reason}` (`sandbox_create_failed`, `exec_failed`, `exec_timeout`, `no_event`, `no_windows`, `other`), `claude_quota_last_collection_timestamp_seconds` (absent until the first success). `window` is whatever `unifiedWindows` reports (sanitized to `[a-z0-9_]`, at most 16): exactly the windows of the latest successful poll are exported, a failed poll keeps the last values. Design: `quota-metrics-and-resume.md` v2, sections 1 and 2.
+
 ## Ports and probes
 
 - `8080/tcp` (`ORCH_HEALTH_PORT`): `GET /healthz` returns 200 while the loop finished a tick within 3 times `ORCH_POLL_S` (and for that long after start; every finished GitHub request on the loop counts as progress, so a slow PR does not make it stale), else 503. Use it as the **liveness** probe (for example `periodSeconds: 30`, `failureThreshold: 3`). `GET /metrics` on the same port serves Prometheus text (the design's `autoreview_*` metrics; point a `ServiceMonitor` at it). There is no readiness need.

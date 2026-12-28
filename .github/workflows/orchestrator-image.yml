@@ -65,14 +65,14 @@ jobs:
           labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
       - name: Digest
         run: echo "Deploy ${IMAGE}@${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
-  # Opens or updates the setup-k3s PR that pins this digest (the Deployment and the bootstrap Job carry the same one).
+  # Opens or updates the setup-k3s PR that pins this digest (the Deployment, the quota poller Deployment and the bootstrap Job carry the same one).
   bump:
     needs: publish
     uses: jewzaam-labs/standards/.github/workflows/gitops-image-bump.yml@7a09e6ed5491e2d0e5277dea5c203b7582d14ade
     with:
       image: ghcr.io/jewzaam-labs/automated-review-agent-orchestrator
       digest: ${{ needs.publish.outputs.digest }}
-      files: gitops/apps/automated-review/deployment.yaml gitops/apps/automated-review-bootstrap/job-bootstrap-provider.yaml
+      files: gitops/apps/automated-review/deployment.yaml gitops/apps/automated-review/deployment-quota.yaml gitops/apps/automated-review-bootstrap/job-bootstrap-provider.yaml
       scope: automated-review
       client-id: ${{ vars.IMAGE_BUMP_CLIENT_ID }}
     secrets:

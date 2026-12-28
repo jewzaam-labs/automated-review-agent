@@ -15,4 +15,5 @@ mkdir -p "$ORCH_WORK_DIR"
 
 register_gateway
 cd /opt/orchestrator
-exec python -m orchestrator --watch "$ORCH_WATCH_FILE"
+[ $# -gt 0 ] || set -- --watch "$ORCH_WATCH_FILE"   # args (for example --quota) replace the default worklist mode
+exec python -m orchestrator "$@"

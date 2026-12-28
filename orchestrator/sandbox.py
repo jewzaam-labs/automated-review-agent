@@ -8,7 +8,7 @@ import time
 
 from .deadline import Deadline
 from .errors import StepError
-from .proc import clean_env, describe
+from .proc import Result, clean_env, describe
 from .scan import tail_lines
 
 # The recipe's environment, as run-by-hand.sh sets it for the start exec.
@@ -80,6 +80,12 @@ class Sandbox:
         flags = [x for e in env for x in ("--env", e)]
         return self._run(step, reason, ["sandbox", "exec", "-n", self.name, "--no-tty", "--timeout", str(int(max(timeout - 10, 5))),
                                         *flags, "--", "sh", "-c", script, "sh", *args], timeout, what, capped)
+
+    def exec_result(self, script, env, timeout) -> Result:
+        """Run `sh -c script` and return the raw result, whatever its exit code (the quota poller reads output of a failing probe)."""
+        flags = [x for e in env for x in ("--env", e)]
+        return self.runner.run(["openshell", "sandbox", "exec", "-n", self.name, "--no-tty", "--timeout", str(int(max(timeout - 10, 5))),
+                                *flags, "--", "sh", "-c", script], timeout=timeout, env=self.env)
 
     def check_gateway(self) -> None:
         self._run("create", "gateway_unreachable", ["sandbox", "list"], 30, "gateway check")
