@@ -28,7 +28,7 @@ register_gateway() {
   timeout 60 openshell gateway remove "$name" </dev/null >/dev/null 2>&1 || true   # a stale registration of the same name; none is the normal case
   local dir="$XDG_CONFIG_HOME/openshell/gateways/$name/mtls"
   mkdir -p "$dir"
-  for f in ca.crt tls.crt tls.key; do cp -L "$src/$f" "$dir/$f"; done   # -L: Secret mounts are symlinks
+  for f in ca.crt tls.crt tls.key; do cp -fL "$src/$f" "$dir/$f"; done   # -L: Secret mounts are symlinks; -f: replace the read-only (0440) copy a failed run left in the reused emptyDir
   chmod 600 "$dir/tls.key"
   OPENSHELL_LOCAL_TLS_DIR="$XDG_CONFIG_HOME/openshell/no-local-bundle" \
     timeout 60 openshell gateway add "$url" --local --name "$name" </dev/null || reg_die "gateway add $url failed"
