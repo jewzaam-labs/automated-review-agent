@@ -132,6 +132,23 @@ class Turns(unittest.TestCase):
         self.assertEqual(win["five_hour"][0], 0.5)
         self.assertAlmostEqual(models[next(iter(models))]["cost"], 0.005)
 
+    def test_turns_are_fetched_after_the_review_deadline(self):
+        import orch_fakes as F
+        from orchestrator.deadline import Deadline
+        from orchestrator.sandbox import Sandbox
+        clock = F.FakeClock()
+        runner = F.FakeRunner(turns_tar=F.make_tar({"turns.jsonl": ev() + RESULT}))
+        box = Sandbox(runner, Log(Scanner(), io.StringIO()), Scanner(), Deadline(100, clock), "n", "i", "p", "q")
+        clock.t += 1000  # the review ran out of time: a capped exec would raise before running
+        self.assertTrue(box.fetch_turns())
+        self.assertTrue(any("turns.jsonl costs.json" in " ".join(c) for c in runner.calls))
+
+    def test_recipe_saves_costs_on_every_exit(self):
+        src = (Path(__file__).resolve().parents[1] / "sandbox" / "recipe.sh").read_text(encoding="utf-8")
+        trap = src.index("trap save_costs EXIT")
+        first_die = min(i for i in (src.find(" die ", src.index("die() {") + 10), src.find("|| die", src.index("die() {") + 10)) if i >= 0)
+        self.assertLess(trap, first_die)  # installed before the first step that can die
+
     def test_every_turn_metric_is_in_the_design_table(self):
         design = (Path(__file__).parent.parent / "docs" / "design-k3s-orchestrator.md").read_text(encoding="utf-8")
         for n in (n for n in M.SPEC if n.startswith("claude_turn_")):

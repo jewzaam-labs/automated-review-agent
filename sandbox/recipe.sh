@@ -46,6 +46,13 @@ run_claude() {
 }
 find_findings() { find "$clone" -maxdepth 1 -name 'Findings-review*.json' ! -name '*supplementary*' | head -1; }
 die() { echo "$*" >&2; exit 1; }
+# The plugin's cost ledger (every agent of step 1: model, cost, tokens), cut to those fields. Saved on EVERY exit, installed before the first die:
+# a failed run spent the money too, and the orchestrator reads costs.json from failed runs.
+save_costs() {
+  [ -f "$clone/.tmp-review/costs.json" ] || return 0
+  jq -c '{entries: [.entries[] | {model, cost_usd, token_usage}]}' "$clone/.tmp-review/costs.json" >"$out/costs.json" 2>/dev/null || rm -f "$out/costs.json"
+}
+trap save_costs EXIT
 
 # An earlier attempt's files must not stand in for this one.
 rm -f "$clone"/Findings-review*
@@ -112,12 +119,7 @@ fi
 # 4. hand the findings to the orchestrator.
 find "$clone" -maxdepth 1 -name 'Findings-review*' ! -name '*supplementary*' -exec cp -f {} "$out/" \;
 ls "$out"/Findings-review*.json >/dev/null 2>&1 || die "no findings copied"
-# 4b. the plugin's own cost ledger (every agent of step 1: model, cost, tokens), cut to those fields. The plugin runs `claude -p --output-format json`: no quota there.
-save_costs() {
-  [ -f "$clone/.tmp-review/costs.json" ] || return 0
-  jq -c '{entries: [.entries[] | {model, cost_usd, token_usage}]}' "$clone/.tmp-review/costs.json" >"$out/costs.json" 2>/dev/null || rm -f "$out/costs.json"
-}
-trap save_costs EXIT  # also when a later step dies: the spend happened, the orchestrator reads it from the failed run too
-save_costs
+# 4b. the plugin's own cost ledger (save_costs, above). The plugin runs `claude -p --output-format json`: no quota there.
+save_costs  # explicit too: the trap is the safety net
 # 5. what is in the files directory, written last so it lists everything: the host reports it even if its transfer of the files is capped.
 find "$out" -type f ! -name out-stats.json -printf '%s %P\n' | jq -Rn '[inputs | capture("^(?<bytes>[0-9]+) (?<name>.*)$") | .bytes |= tonumber] | {files: length, bytes: (map(.bytes) | add // 0), list: .}' >"$out/out-stats.json"
