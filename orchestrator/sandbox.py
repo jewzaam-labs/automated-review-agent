@@ -116,6 +116,18 @@ class Sandbox:
         """Names of this prefix the gateway lists now; raises when it cannot list (never an empty answer from a failed call)."""
         return set(own_sandboxes(self._run("create", "gateway_unreachable", ["sandbox", "list"], 30, "sandbox list"), self.name[:3]))
 
+    def adoptable(self, token: str) -> bool:
+        """True (and the sandbox is now this run's, so it gets deleted at the end) when a sandbox of this name is listed and its recipe, started with this
+        token by an earlier process, is still running or ended with rc 0. Anything else (not listed, no exec, absent, dead, failed) is False:
+        create() then deletes the leftover and the review starts fresh."""
+        try:
+            if self.name not in self.listed() or self.status(token) not in ("running", "done 0"):
+                return False
+        except StepError:
+            return False
+        self.created = True
+        return True
+
     def upload(self, repo_dir) -> None:
         # destination is the PARENT: the uploaded directory's name is the target name (gotcha 11); --no-git-ignore keeps pr-context.md.
         self._run("upload", "upload_failed", ["sandbox", "upload", self.name, "--no-git-ignore", str(repo_dir), "/sandbox/source"], 600, "upload")

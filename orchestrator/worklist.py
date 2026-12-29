@@ -21,7 +21,7 @@ from .errors import StepError
 from .github import AGENT_DONE, PR_URL, SKIP_LABEL, STATE_PREFIX, STATES, agent_labels, bare_login, parse_pr_url, reviewable
 from .metrics import Metrics
 from .turns import Tracker
-from .run import run_review
+from .run import run_review, sandbox_name
 from .sandbox import MARKER, openshell_env, own_sandboxes
 from .scan import tail_lines
 from .threads import Threads
@@ -85,6 +85,8 @@ class Watcher:
             deps.turns = Tracker(deps.metrics)
         if not hasattr(deps, "live"):
             deps.live = set()
+        if not hasattr(deps, "running"):
+            deps.running = set()
         if not hasattr(deps, "cancels"):
             deps.cancels = {}
         self.cancels = deps.cancels  # key -> CancelToken of the review in flight; guarded by lock
@@ -117,6 +119,10 @@ class Watcher:
         self.side = {}       # (kind, key) -> (head sha + labels it failed at, consecutive failures, clock time of the next attempt): per-tick side effects
         self.heads = {}      # key -> head sha of the review in flight (for the statuses)
         self.ticks = 0
+        self.adopt = set()   # sandbox names of the open PR heads this tick will review or already reviews: the reaper keeps them (a restart adopts the running ones)
+        self.read_failed = False  # a PR could not be read this tick: its head is unknown, so the reaper waits for the next due tick
+        self.reap_due = None  # (runner, env) set by _gateway on a reaper tick; the reap itself runs at the end of the tick, when `adopt` is complete
+        self.names = {}      # key -> sandbox name of the review in flight
         self.gateway_ok = True
         self.status_denied = {}  # "owner/repo" -> clock time of a permission 403 on a status write: that repo's error state is label-only for STATUS_RETRY_S
         self._tick_thread = None
@@ -177,6 +183,7 @@ class Watcher:
         self._tick_thread = threading.get_ident()
         self.last_tick = self.clock()  # liveness is progress through the list, not the length of a whole tick
         self._maybe_lift_usage_hold()
+        self.adopt, self.read_failed = set(), False
         text = self._read() if self.path else ""  # search mode has no file
         found, derr = self._discover()
         # The poll gauge is the worklist read and listed (and the search, when configured); a PR that cannot be read is counted in
@@ -209,14 +216,19 @@ class Watcher:
                     self._consider(url)
                 except StepError as e:  # reading the PR or its reviews failed: retried next tick
                     self.metrics.inc("autoreview_pr_read_failures_total", step=e.step, reason=e.reason)
+                    self.read_failed = True
                     self.log.warning("skipped", url=url, reason="cannot read the pull request", why=e.reason, detail=e.detail)
                 except Exception as e:  # noqa: BLE001 - one bad entry must not stop the loop
+                    self.read_failed = True
                     self.metrics.inc("autoreview_pr_read_failures_total", step="clone", reason="other")
                     self.log.error("skipped", url=url, reason="unexpected error", **self._crash(e))
             pool.shutdown(wait=not self.stop.is_set(), cancel_futures=True)
             self._readers.clear()
             self._pre = {}
             self._count_prs(urls)  # also with an empty list: every earlier series drops to 0
+            if self.reap_due and not self.read_failed and not self.stop.is_set():
+                self._reap(*self.reap_due)
+        self.reap_due = None
         if text is not None and derr is None and not self.stop.is_set():
             self.metrics.set("autoreview_last_poll_success_timestamp_seconds", self.wall())
         self.last_tick = self.clock()
@@ -300,7 +312,10 @@ class Watcher:
             self.log.warning("gateway unreachable", step="create", reason="gateway_unreachable", rc=r.rc, timed_out=r.timed_out or None,
                              tail=tail_lines(r.stderr or r.stdout, self.log.scanner))
         elif due and not self.cfg.keep_sandbox:
-            self._reap(runner, env)
+            self.reap_due = (runner, env)
+
+    def _keep(self, owner, repo, n, head) -> None:
+        self.adopt.add(sandbox_name(f"{owner}/{repo}", n, head, self.cfg.sandbox_prefix))
 
     def _reap(self, runner, env) -> None:
         """Delete this Deployment's sandboxes that this orchestrator created (the creator marker, via `sandbox list --selector`) and does not
@@ -315,7 +330,7 @@ class Watcher:
         if r.rc != 0 or r.timed_out:
             self.log.warning("reap listing failed", rc=r.rc, timed_out=r.timed_out or None, tail=tail_lines(r.stderr or r.stdout, self.log.scanner, 3))
             return
-        live = set(self.deps.live)
+        live = set(self.deps.live) | self.adopt
         for name in own_sandboxes(r.stdout, self.cfg.sandbox_prefix):
             if name in live or self.stop.is_set():
                 continue
@@ -481,6 +496,9 @@ class Watcher:
             self._cancel_if_stale(key, url, self.deps.github.pr_meta(owner, repo, n, "clone"))  # one GET per in-flight PR per tick
             self.log.info("skipped", url=url, reason="review already running")
             return
+        pm = pre.get("meta")  # a PR that waits (usage hold, capacity) keeps its running sandbox for the review that will adopt it
+        if pm and pm.state == "open":
+            self._keep(owner, repo, n, pm.head_sha)
         if self.usage_hold > self.clock():
             self.log.info("skipped", url=url, reason="usage limit", next_attempt_s=round(self.usage_hold - self.clock()))
             return
@@ -524,6 +542,8 @@ class Watcher:
                 self.log.warning("error status unreadable, label kept", url=url, **self._crash(e))
                 self._side("status", key, ident, False)
                 unsure = True
+        if not why:
+            self._keep(owner, repo, n, meta.head_sha)
         wait = self.backoff[key][2] - self.clock() if key in self.backoff and self.backoff[key][0] == meta.head_sha else 0
         if not why and wait > 0:
             self.seen.pop(key, None)  # not due: no queue wait is running
@@ -646,6 +666,8 @@ class Watcher:
             if first:
                 self.metrics.observe("autoreview_queue_wait_seconds", self.clock() - first[1])
             self.heads[key] = head
+            o, r, n = parse_pr_url(url)
+            self.names[key] = sandbox_name(f"{o}/{r}", n, head, self.cfg.sandbox_prefix)
             self._label(key, "reviewing")
             self._status(key, head, RUNNING_CONTEXT, "pending", "running")
             self._request_owner(key, meta, head)  # once per started review; never raises
@@ -702,10 +724,12 @@ class Watcher:
             time.sleep(min(0.5, max(end - self.clock(), 0.0)))
         if self.inflight:
             # no `cancelled` count: the process exits before a scrape could read it; the warning below carries the count to the logs
-            for key in list(self.inflight):  # abandoned: the next start reviews them again, so they are pending, not reviewing
+            for key in list(self.inflight):  # abandoned: one whose sandbox keeps running stays `reviewing` (the next start adopts it); the rest are pending
+                if self.names.get(key) in self.deps.running:
+                    continue
                 self._label(key, "pending")
                 self._status(key, self.heads.get(key, ""), RUNNING_CONTEXT, "success", "stopped")
-            self.log.warning("exiting with reviews running", count=len(self.inflight))  # their sandboxes stay; the next start reviews again
+            self.log.warning("exiting with reviews running", count=len(self.inflight))  # their sandboxes stay; the next start adopts them
         return 0
 
 
