@@ -1,8 +1,8 @@
 """PR discovery by GitHub search (ORCH_DISCOVERY=search|both): the candidate list the Watcher iterates each tick.
 
 Rules, as in tools/pr-autoreview.ps1 and the design's "Detect": open, not archived, reviewable (`github.reviewable`: `agent/done`, draft or ready, or no `agent/*` label and not draft), in an allowed owner, not labelled
-`review-dismissed`, and ANY of: review requested from ORCH_REVIEW_REQUESTED_LOGIN, authored by one of ORCH_AUTHOR_LOGINS, or labelled
-`automated-review`. One search query per rule per owner (`GET /search/issues` with `advanced_search=true`, 100 per page), unioned and deduplicated. The per-PR decision
+`review-dismissed`, and ANY of: authored by one of ORCH_AUTHOR_LOGINS, or labelled
+`automated-review` (a review request does not make a PR a candidate; ORCH_REVIEW_REQUESTED_LOGIN only sets who is asked when a review starts). One search query per rule per owner (`GET /search/issues` with `advanced_search=true`, 100 per page), unioned and deduplicated. The per-PR decision
 (already reviewed, failed, error label, ...) stays in worklist.Watcher; this module only produces URLs, bottom-of-stack first.
 
 Search is rate limited (30 requests per minute, resource `search`), so results are cached for `interval_s` between ticks; a failed refresh keeps
@@ -64,23 +64,18 @@ def parse_logins(text: str, what: str, problems: list):
 
 
 class Discovery:
-    def __init__(self, github, owners, reviewer="", authors=(), interval_s=120.0, clock=time.monotonic, log=None, app_mode=False):
+    def __init__(self, github, owners, authors=(), interval_s=120.0, clock=time.monotonic, log=None, app_mode=False):
         self.app_mode = app_mode  # App mode: only repositories the owner's installation can access are listed
         self.gh, self.clock, self.log = github, clock, log
         self.owners = tuple(dict.fromkeys(o.strip() for o in owners if o.strip()))
         bad = [o for o in self.owners if not owner_ok(o)]
         if bad or not self.owners:
             raise ValueError(f"owners: {bad or 'none'}")
-        self.reviewer = reviewer.strip()
-        if self.reviewer and not owner_ok(self.reviewer):
-            raise ValueError(f"reviewer: {self.reviewer}")
         self.authors = tuple(author_term(a) for a in authors)
         self.interval_s = float(interval_s)
-        self.rules = (([("review_requested", f"review-requested:{self.reviewer}")] if self.reviewer else [])
-                      + [("author", f"author:{a}") for a in self.authors] + [("label", f"label:{OPT_IN_LABEL}")])
-        if not self.reviewer and not self.authors and log:
-            log.warning("discovery has no review-requested login and no author logins: only PRs labelled "
-                        f"`{OPT_IN_LABEL}` are found (ORCH_REVIEW_REQUESTED_LOGIN, ORCH_AUTHOR_LOGINS)")
+        self.rules = [("author", f"author:{a}") for a in self.authors] + [("label", f"label:{OPT_IN_LABEL}")]
+        if not self.authors and log:
+            log.warning(f"discovery has no author logins: only PRs labelled `{OPT_IN_LABEL}` are found (ORCH_AUTHOR_LOGINS)")
         self._urls, self._err, self._next = [], None, None
         self.updated = {}  # url.lower() -> `updated_at` the search returned for it (as of the last good refresh): lets the Watcher skip unchanged PRs
         self._ranks = {}  # repo -> (sorted (number, updated_at) of its candidates, stack rank): a lookup is reused while those are unchanged

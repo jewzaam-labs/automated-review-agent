@@ -93,7 +93,7 @@ class FakeSearchGH:
             if k == "label":
                 return v in p["labels"]
             if k == "review-requested":
-                return v in p["requested"]
+                raise AssertionError("discovery must not search by review request")
             if k == "author":
                 return v == p["author"] or (v.startswith("app/") and p["author"] == v[4:] + "[bot]")
             raise AssertionError(t)
@@ -114,8 +114,8 @@ class Base(unittest.TestCase):
         self.now = [0.0]
         self.buf = io.StringIO()
 
-    def disc(self, owners=("o",), reviewer="", authors=(), interval_s=120.0, app_mode=False):
-        return Discovery(self.gh, owners, reviewer, authors, interval_s, clock=lambda: self.now[0], log=Log(Scanner([]), self.buf), app_mode=app_mode)
+    def disc(self, owners=("o",), authors=(), interval_s=120.0, app_mode=False):
+        return Discovery(self.gh, owners, authors, interval_s, clock=lambda: self.now[0], log=Log(Scanner([]), self.buf), app_mode=app_mode)
 
     def urls(self, d):
         return d.urls()[0]
@@ -129,11 +129,11 @@ class InstallationRepos(Base):
 
     def test_selected_repos_filter_and_count(self):
         self.gh.installs, self.gh.selection = {"o": ["O/in"]}, {"o": "all"}  # case-insensitive; "all" searches user:o, so the guard does the dropping
-        self.gh.add("o", "in", 1, labels=("automated-review",), requested=("rev",))  # matches two rules: counted dropped once per rule
+        self.gh.add("o", "in", 1, labels=("automated-review",), requested=("rev",))
         self.gh.add("o", "out", 2, labels=("automated-review",), requested=("rev",))
-        d = self.disc(reviewer="rev", app_mode=True)
+        d = self.disc(app_mode=True)
         self.assertEqual(self.urls(d), [UF % ("o", "in", 1)])
-        self.assertEqual(self.msgs("discovered")[0]["outside_installation"], 2)
+        self.assertEqual(self.msgs("discovered")[0]["outside_installation"], 1)
         self.assertEqual(self.gh.owners_used[0], "o")  # the listing uses the owner's installation token
 
     def test_two_owners_with_different_sets(self):
@@ -231,12 +231,11 @@ class InstallationRepos(Base):
         self.gh.installs = {"o": [f"o/repo-number-{i:03d}" for i in range(200)]}
         for i in (0, 99, 199):
             self.gh.add("o", f"repo-number-{i:03d}", i + 1, labels=("automated-review",))
-        got = self.urls(self.disc(reviewer="rev", app_mode=True))
+        got = self.urls(self.disc(app_mode=True))
         self.assertEqual(got, [UF % ("o", f"repo-number-{i:03d}", i + 1) for i in (0, 99, 199)])
         self.assertGreater(len(self.gh.queries), 2)
-        self.assertEqual(len(self.gh.queries) % 2, 0)  # same chunks for each of the 2 rules
         self.assertTrue(all(len(q) <= 1500 for q in self.gh.queries))
-        qualifiers = [t for q in self.gh.queries[:len(self.gh.queries) // 2] for t in re.findall(r"repo:\S+?(?=\)|\s|$)", q)]
+        qualifiers = [t for q in self.gh.queries for t in re.findall(r"repo:\S+?(?=\)|\s|$)", q)]
         self.assertEqual(len(qualifiers), 200)
 
     def test_zero_selected_repositories_search_nothing(self):
@@ -261,27 +260,31 @@ class InstallationRepos(Base):
 
 class Rules(Base):
     def test_each_rule_alone(self):
-        self.gh.add("o", "r", 1, requested=("rev",))
+        self.gh.add("o", "r", 1, requested=("rev",))  # review requested only: not a rule
         self.gh.add("o", "r", 2, author="bot")
         self.gh.add("o", "r", 3, labels=("automated-review",))
         self.gh.add("o", "r", 4, author="dependabot[bot]")
         self.gh.add("o", "r", 5)  # matches nothing
-        self.assertEqual(self.urls(self.disc(reviewer="rev")), [UF % ("o", "r", 1), UF % ("o", "r", 3)])
         self.assertEqual(self.urls(self.disc(authors=("bot",))), [UF % ("o", "r", 2), UF % ("o", "r", 3)])
         self.assertEqual(self.urls(self.disc(authors=(author_term("dependabot[bot]"),))), [UF % ("o", "r", 3), UF % ("o", "r", 4)])
         self.assertEqual(self.urls(self.disc()), [UF % ("o", "r", 3)])  # the label rule is always on
 
+    def test_review_request_alone_is_not_discovered_label_is(self):
+        self.gh.add("o", "r", 1, requested=("rev",))
+        self.gh.add("o", "r", 2, requested=("rev",), labels=("automated-review",))
+        self.assertEqual(self.urls(self.disc(authors=("bot",))), [UF % ("o", "r", 2)])
+
     def test_union_dedup_and_order_by_number(self):
         self.gh.add("o", "r", 2, requested=("rev",), author="bot", labels=("automated-review",))
         self.gh.add("o", "r", 1, author="bot")
-        self.gh.add("o", "s", 7, requested=("rev",))
-        got = self.urls(self.disc(reviewer="rev", authors=("bot",)))
+        self.gh.add("o", "s", 7, author="bot")
+        got = self.urls(self.disc(authors=("bot",)))
         self.assertEqual(got, [UF % ("o", "r", 1), UF % ("o", "r", 2), UF % ("o", "s", 7)])
 
     def test_one_query_per_rule_per_owner_with_the_filters(self):
-        d = self.disc(owners=("o", "p"), reviewer="rev", authors=("a", "app/dependabot"))
+        d = self.disc(owners=("o", "p"), authors=("a", "app/dependabot"))
         d.urls()
-        self.assertEqual(len(self.gh.queries), 2 * 4)  # one query per rule per owner
+        self.assertEqual(len(self.gh.queries), 2 * 3)  # one query per rule per owner
         for q in self.gh.queries:
             for t in ("is:pr", "is:open", "archived:false", "-label:review-dismissed", "-label:automated-review/skipped"):
                 self.assertIn(t, q.split())
@@ -346,16 +349,13 @@ class Rules(Base):
         d.urls()
         self.now[0] += 500
         d.urls()
-        self.assertEqual([m["level"] for m in self.msgs("discovery has no review-requested login and no author logins: only PRs labelled "
-                                                         "`automated-review` are found (ORCH_REVIEW_REQUESTED_LOGIN, ORCH_AUTHOR_LOGINS)")], ["warning"])
+        self.assertEqual([m["level"] for m in self.msgs("discovery has no author logins: only PRs labelled `automated-review` are found (ORCH_AUTHOR_LOGINS)")], ["warning"])
         self.assertEqual(d.urls()[0], [])
 
     def test_bad_names(self):
         for owners in (("o x",), ("o label:x",), (), ("-",), ("a/b",)):
             with self.assertRaises(ValueError):
                 self.disc(owners=owners)
-        with self.assertRaises(ValueError):
-            self.disc(reviewer="a b")
         with self.assertRaises(ValueError):
             author_term("x y")
         problems = []
@@ -475,7 +475,7 @@ class WatcherModes(W.Base):
         self.sgh = FakeSearchGH()
 
     def watch(self, file_urls=None, owners=("o",), **kw):
-        d = Discovery(self.sgh, owners, "", ("bot",), 120, clock=lambda: self.now[0], log=Log(Scanner([]), self.buf))
+        d = Discovery(self.sgh, owners, ("bot",), 120, clock=lambda: self.now[0], log=Log(Scanner([]), self.buf))
         if file_urls is not None:
             self.file.write_text("\n".join(file_urls), encoding="utf-8")
         cfg = W.Config("t", self.tmp, "i", "p", "pol", post=True)
@@ -601,7 +601,7 @@ class Env(unittest.TestCase):
         rc, _, seen = self.run_cli({"ORCH_DISCOVERY": "search", "ORCH_REVIEW_REQUESTED_LOGIN": "jewzaam", "ORCH_AUTHOR_LOGINS": "thelenorith,dependabot[bot]"})
         self.assertEqual((rc, seen["path"]), (0, ""))
         d = seen["discovery"]
-        self.assertEqual((d.reviewer, d.authors, d.interval_s), ("jewzaam", ("thelenorith", "app/dependabot"), 120.0))
+        self.assertEqual((d.authors, d.interval_s), (("thelenorith", "app/dependabot"), 120.0))
         rc, _, seen = self.run_cli({"ORCH_DISCOVERY": "search", "ORCH_WATCH_FILE": "/c/prs.txt"}, ["--watch", "/c/prs.txt"])
         self.assertEqual((rc, seen["path"], seen["discovery"] is not None), (0, "", True))
 
@@ -625,7 +625,7 @@ class Env(unittest.TestCase):
     def test_empty_rules_start_and_warn_once(self):
         rc, out, seen = self.run_cli({"ORCH_DISCOVERY": "search"})
         self.assertEqual(rc, 0)
-        self.assertEqual(out.count("discovery has no review-requested login"), 1)
+        self.assertEqual(out.count("discovery has no author logins"), 1)
 
     def test_one_shot_pr_stays_one_shot_in_search_mode(self):
         rc, out, seen = self.run_cli({"ORCH_DISCOVERY": "search"}, ["--pr", "https://example.com/x"])
