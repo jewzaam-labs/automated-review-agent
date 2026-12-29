@@ -138,6 +138,14 @@ Description of all five: `automated review state`. The orchestrator never adds `
 
 Token permissions in full: Contents read; Pull requests read and write; Issues write (or Pull requests write for labels); **Commit statuses write** for `automated-review/running` and `automated-review/error` (without it each status call warns once, reviews still run, the hub shows no running state, and an `error` label alone blocks, so after a restart an errored head is reviewed once more). Fine-grained tokens expire: when GitHub sends `github-authentication-token-expiration` on a GET (not verified for fine-grained tokens) the orchestrator exports `autoreview_github_token_expiry_timestamp_seconds` from it; otherwise the gauge comes from `ORCH_GITHUB_TOKEN_EXPIRES_AT` (set it; without both the gauge is absent and the expiry alert is blind).
 
+## Upgrading to author-gated discovery
+
+- Before upgrading, set `ORCH_AUTHOR_LOGINS` to every author whose PRs must be reviewed automatically.
+- `ORCH_REVIEW_REQUESTED_LOGIN` no longer makes a PR a candidate: it only sets who gets the review request.
+- A PR by any other author needs the `automated-review` label for each head; the label is removed when the review starts.
+- A PR left `automated-review/reviewing` after a restart needs the `automated-review` label added again (the permit is held in memory).
+- `Discovery()` lost its `reviewer` parameter.
+
 ## Reaper
 
 At the first tick and every 10th, the orchestrator lists the sandboxes it marked (`openshell sandbox list --selector created-by=automated-review`, workspace `OPENSHELL_WORKSPACE`) and deletes those named `rw-<12 hex>` that it is not using and that match no open, reviewable PR head the tick just read: leftovers of a closed or dismissed PR or a moved head. A name that matches such a head is kept, because a restarted process adopts a review still running in it (below). The reaper runs after the tick's PR reads and is skipped for a tick in which a PR could not be read. A sandbox without the label is never reaped. A Sandbox CR the gateway has no record of is handled separately, see `ORCH_ORPHAN_CR_REAP`. The watch Deployment names its own sandboxes `rw-<12 hex>`, and the single replica owns that namespace: never run a second replica against the same workspace, and give nothing else that name shape. One-shot and by-hand runs use `ra-<12 hex>` and other names are never touched. The listing format is not verified: names are found as whole words, not by column.

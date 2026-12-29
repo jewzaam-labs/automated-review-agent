@@ -5,7 +5,7 @@ import types
 from orchestrator.logs import Log
 from orchestrator.scan import Scanner
 from orchestrator.worklist import Watcher
-from orchestrator.run import Config
+from orchestrator.run import Config, Outcome
 from test_orch_watch import U, Base
 
 L = "automated-review"
@@ -66,3 +66,60 @@ class Permit(Base):
         self.put("human")
         self.watcher_for(explicit=[U % 1]).tick()
         self.assertEqual(self.calls, [1])
+
+    def count(self, w, result):
+        return w.metrics.series["autoreview_permit_consumed_total"].get(("o/r", result), 0)
+
+    def test_failed_removal_does_not_permit_a_new_head(self):
+        self.put("human", (L,))
+        self.gh.remove_fail = "DELETE answered 403"
+        w = self.watcher_for()
+        w.tick()
+        self.assertEqual((self.calls, self.count(w, "failed"), self.count(w, "consumed")), ([1], 1, 0))
+        self.put("human", (L,), sha="s2")  # the label is still there: it must not permit this head
+        self.now[0] += 1000
+        w.tick()
+        self.assertEqual(self.calls, [1])
+        self.assertIn("permit not consumed", self.reasons())
+
+    def test_failed_removal_then_label_removed_and_readded_permits_new_head(self):
+        self.put("human", (L,))
+        self.gh.remove_fail = "DELETE answered 403"
+        w = self.watcher_for()
+        w.tick()
+        self.put("human", (), sha="s2")  # the maintainer removed it
+        self.now[0] += 1000
+        w.tick()
+        self.assertEqual(self.calls, [1])
+        self.gh.remove_fail = ""
+        self.put("human", (L,), sha="s2")  # and added it again
+        self.now[0] += 1000
+        w.tick()
+        self.assertEqual(self.calls, [1, 1])
+        self.assertEqual((self.count(w, "failed"), self.count(w, "consumed")), (1, 1))
+
+    def test_failed_removal_does_not_block_a_listed_author(self):
+        self.put("agent", (L,))
+        self.gh.remove_fail = "DELETE answered 403"
+        w = self.watcher_for()
+        w.tick()
+        self.put("agent", (L,), sha="s2")  # the author rule does not depend on the label
+        self.now[0] += 1000
+        w.tick()
+        self.assertEqual(self.calls, [1, 1])
+
+    def test_consumed_permit_covers_same_head_retry(self):
+        self.put("human", (L,))
+        self.outcomes[1] = Outcome(False, step="create", reason="sandbox_create_failed", head_sha="s1")
+        w = self.watcher_for()
+        w.tick()
+        self.assertEqual((self.calls, self.count(w, "consumed")), ([1], 1))
+        self.put("human", (), sha="s1")  # label consumed, same head
+        self.now[0] += 61
+        w.tick()
+        self.assertEqual(self.calls, [1, 1])
+        self.assertEqual(self.gh.removed, [(1, L)])
+        self.put("human", (), sha="s2")  # new head: needs the label again
+        self.now[0] += 1000
+        w.tick()
+        self.assertEqual(self.calls, [1, 1])
