@@ -30,6 +30,7 @@ DESIGN = {
     "autoreview_findings_total": ("counter", ("repo", "severity")),
     "autoreview_orphan_reaps_total": ("counter", ("kind", "result")),
     "autoreview_review_requests_total": ("counter", ("repo", "result")),
+    "autoreview_mark_ready_total": ("counter", ("repo", "result")),
     "autoreview_sandbox_create_seconds": ("histogram", ()),
     "autoreview_last_poll_success_timestamp_seconds": ("gauge", ()),
     "autoreview_pr_read_failures_total": ("counter", ("step", "reason")),

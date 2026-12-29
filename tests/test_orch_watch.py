@@ -1,4 +1,5 @@
 """Worklist mode with fakes: parsing, skip rules, the parallelism bound, failed-head memory, platform retry, a missing file, /healthz, stop."""
+import dataclasses
 import io
 import json
 import shutil
@@ -59,7 +60,7 @@ class FakeGH:
         if self.label_fail:
             return tuple(current), "POST answered 403"
         keep = [x for x in current if not x.startswith("automated-review/")]
-        self.set(n, **{"sha": self.meta[n].head_sha}, labels=keep + ["automated-review/" + state])
+        self.meta[n] = dataclasses.replace(self.meta[n], labels=tuple(keep + ["automated-review/" + state]))
         return self.meta[n].labels, ""
 
     def review_at_head(self, owner, repo, n, sha, step="post", login=""):

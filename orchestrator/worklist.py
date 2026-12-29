@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .cancel import CancelToken
 from .deadline import Deadline
 from .errors import StepError
-from .github import PR_URL, SKIP_LABEL, STATE_PREFIX, STATES, agent_labels, bare_login, parse_pr_url, reviewable
+from .github import AGENT_DONE, PR_URL, SKIP_LABEL, STATE_PREFIX, STATES, agent_labels, bare_login, parse_pr_url, reviewable
 from .metrics import Metrics
 from .turns import Tracker
 from .run import run_review
@@ -544,6 +544,9 @@ class Watcher:
         if why:
             self.seen.pop(key, None)  # not due: a capacity timestamp must not reach a later head
             self.log.info("skipped", url=url, reason=why, head_sha=meta.head_sha[:7])
+            marked = True
+            if why in ("already reviewed at head", "reviewed at this head by this process"):
+                marked = self._mark_ready(key, meta)
             if why in ("already reviewed at head", "reviewed at this head by this process") and (not err or stale_err):
                 self._heal(key, meta)
             elif why == "failed at this head" and not err:  # the `error` label write failed earlier: the state must not stay false
@@ -553,7 +556,7 @@ class Watcher:
             # Stable: only a change on the PR (which moves `updated_at`) can alter the decision, and its side effect is done or not needed.
             # Not stable (never reaches here, or not marked): running, at capacity, retry backoff, gateway down, read failures, a started review.
             have = self.labels.get(key, ())
-            done = (why in ("closed", "draft", "not done", "dismissed", "skipped") or (why == "error label" and not unsure)
+            done = marked and (why in ("closed", "draft", "not done", "dismissed", "skipped") or (why == "error label" and not unsure)
                     or (why == "failed at this head" and STATE_PREFIX + "error" in have)
                     or (why in ("already reviewed at head", "reviewed at this head by this process")
                         and ((err and not stale_err) or not self.cfg.post or any(STATE_PREFIX + s in have for s in ("ready", "findings")))))
@@ -612,6 +615,29 @@ class Watcher:
             self.log.warning("review not requested", step="review_request", pr=key, detail=fail)
         else:
             self.log.info("review requested", pr=key, reviewer=login)
+
+    def _mark_ready(self, key: str, meta) -> bool:
+        """Level-triggered, from the labels read this tick (owner decision 2026-12-29): a draft PR with exactly the agent label `agent/done` AND
+        `automated-review/ready`, reviewed at this head (the caller checks), is marked ready for review (GraphQL `markPullRequestReadyForReview`).
+        A failure waits `retry_delay` per (head, labels) like the other side effects. Returns False only while a failed mark is pending, so the
+        PR is not treated as settled. Never raises, never touches the labels."""
+        if (not self.cfg.post or meta.state != "open" or not meta.draft or agent_labels(meta.labels) != [AGENT_DONE]
+                or STATE_PREFIX + "ready" not in meta.labels or DISMISS_LABEL in meta.labels or not meta.node_id):
+            return True
+        ident = (meta.head_sha, tuple(sorted(meta.labels)))
+        if self._backing_off("mark_ready", key, ident):
+            return False
+        try:
+            fail = self.deps.github.mark_ready(meta.owner, meta.node_id)
+        except Exception as e:  # noqa: BLE001
+            fail = f"{type(e).__name__}: {e}"
+        self._side("mark_ready", key, ident, not fail)
+        self.metrics.inc("autoreview_mark_ready_total", repo=key.rsplit("#", 1)[0], result="failed" if fail else "marked")
+        if fail:
+            self.log.warning("not marked ready", step="mark_ready", pr=key, detail=fail)
+        else:
+            self.log.info("marked ready", pr=key)
+        return not fail
 
     def _run(self, key: str, url: str, head: str = "", meta=None) -> None:
         slug = key.rsplit("#", 1)[0]
