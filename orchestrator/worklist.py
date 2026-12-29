@@ -93,6 +93,7 @@ class Watcher:
             self.metrics.set("autoreview_github_token_expiry_timestamp_seconds", cfg.token_expires_at)
         if getattr(cfg, "tokens", None) is not None:  # GitHub App: the gauge is the real expires_at of the soonest-expiring installation token
             cfg.tokens.on_mint = lambda exp: exp is not None and self.metrics.set("autoreview_github_token_expiry_timestamp_seconds", exp)
+            cfg.tokens.on_info = lambda msg, **f: self.log.info(msg, step="token_mint", **f)
             exp = cfg.tokens.earliest_expiry()
             if exp is not None:
                 self.metrics.set("autoreview_github_token_expiry_timestamp_seconds", exp)

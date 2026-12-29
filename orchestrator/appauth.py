@@ -76,6 +76,7 @@ class AppTokens:
         self._short = {}     # JWT / installation token -> unix time it expires (registered with the scanner until then)
         self._key_seen = ""
         self.on_mint = lambda expires_at: None  # the watcher sets this: the expiry gauge follows every mint
+        self.on_info = lambda msg, **fields: None  # the watcher sets this: one info line per mint, with the permissions GitHub granted
 
     def _seen(self, secret: str, until=None) -> None:
         """Register with the scanner. A secret given `until` (unix time it dies) is dropped again once dead, so a long-running watcher stays bounded."""
@@ -179,6 +180,13 @@ class AppTokens:
                 raise StepError(step, "github_api_error", "access_tokens answered without a token or expires_at")
             self._seen(tok, exp_ts)
             self._tokens[key] = (tok, exp_ts)
+            try:  # what GitHub really granted (not what the App page lists); never the token
+                perms = doc.get("permissions")
+                perms = {k: v for k, v in perms.items() if re.fullmatch(r"[a-z_]{1,50}", str(k)) and v in ("read", "write", "admin")} if isinstance(perms, dict) else {}
+                self.on_info("installation token minted", owner=owner, installation_id=self._ids.get(key) or self.fixed_id, permissions=perms,
+                             repository_selection=str(doc.get("repository_selection") or "")[:20])
+            except Exception:  # noqa: BLE001 - logging never fails a request
+                pass
             try:
                 self.on_mint(self.earliest_expiry())
             except Exception:  # noqa: BLE001 - metrics never fail a request
