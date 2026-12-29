@@ -44,6 +44,7 @@ class FakeGH:
     def __init__(self):
         self.meta, self.reviewed, self.fail = {}, set(), set()
         self.writes, self.label_fail = [], False
+        self.review_reads = 0  # GETs of the review list
         self.reviews = []  # review dicts (user, state, body, commit_id) for permit_state
         self.statuses, self.status_fail, self.status_reads = {}, "", 0  # (sha, context) -> (state, description); status_fail: failure text
 
@@ -64,10 +65,20 @@ class FakeGH:
         self.meta[n] = dataclasses.replace(self.meta[n], labels=tuple(keep + ["automated-review/" + state]))
         return self.meta[n].labels, ""
 
-    def permit_state(self, owner, repo, n, sha, logins, step="clone"):
-        return permit_state(self.reviews, sha, logins)
+    def reviews_read(self, reviews):
+        """One GET of the review list, unless the caller already holds the rows."""
+        if reviews is None:
+            self.review_reads += 1
+            return self.reviews
+        return reviews
 
-    def review_at_head(self, owner, repo, n, sha, step="post", login=""):
+    def read_reviews(self, owner, repo, n, step="clone"):
+        return self.reviews_read(None)
+
+    def permit_state(self, owner, repo, n, sha, logins, step="clone", reviews=None):
+        return permit_state(self.reviews_read(reviews), sha, logins)
+
+    def review_at_head(self, owner, repo, n, sha, step="post", login="", reviews=None):
         return "COMMENTED" if (n, sha) in self.reviewed else None
 
     def set_status(self, owner, repo, sha, context, state, description=""):

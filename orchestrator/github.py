@@ -35,6 +35,17 @@ def bare_login(login) -> str:
     return s[:-5] if s.endswith("[bot]") else s
 
 
+def account_matches(term, login, kind) -> bool:
+    """The one access-gating identity check. `term` is a configured login (discover.author_term form): `app/<name>` matches only the account
+    `<name>[bot]` of type Bot; a plain login matches only that exact login with a type other than Bot (so user `foo` is not App `app/foo`).
+    login and kind come from the REST `user` object (`login`, `type`); a missing type counts as not Bot."""
+    t, who = str(term or "").strip().lower(), str(login or "").strip().lower()
+    bot = str(kind or "").lower() == "bot"
+    if t.startswith("app/"):
+        return bot and len(t) > 4 and who == t[4:] + "[bot]"
+    return not bot and bool(t) and who == t
+
+
 class AppIdentity:
     """Who "we" are in App mode, one object built once (cli.py) and read at call time by `GitHub.me`, the poster's `--on-behalf-of` and the thread
     helper, so call order cannot change an answer. The bot account's login can differ from `<GET /app slug>[bot]` (live: `automated-review[bot]` vs
@@ -93,6 +104,7 @@ class PRMeta:
     author: str = ""  # the PR author's login
     requested: tuple = ()  # logins of the users whose review is requested now
     node_id: str = ""  # the PR's GraphQL node id
+    author_type: str = ""  # the PR author's account type (REST `user.type`: User, Bot, Organization)
 
 
 def parse_pr_url(url: str):
@@ -162,9 +174,10 @@ PERMIT_LINE = "/autoreview"
 def permit_state(reviews, sha, logins) -> str:
     """"head" when a review by one of `logins` has a line that is exactly `/autoreview` (trimmed, any case) and `commit_id` == sha (GitHub sets it
     to the head at submission, so a later push is never covered); "other" when only reviews at another head have it; else "none"."""
-    who, state = {bare_login(x) for x in logins}, "none"
+    state = "none"
     for r in reviews:
-        if bare_login((r.get("user") or {}).get("login")) in who and str(r.get("state")).upper() != "PENDING" \
+        u = r.get("user") or {}
+        if any(account_matches(x, u.get("login"), u.get("type")) for x in logins) and str(r.get("state")).upper() != "PENDING" \
                 and any(ln.strip().lower() == PERMIT_LINE for ln in str(r.get("body") or "").splitlines()):
             if r.get("commit_id") == sha:
                 return "head"
@@ -293,7 +306,7 @@ class GitHub:
                           tuple(str(x.get("name")) for x in (d.get("labels") or []) if isinstance(x, dict)),
                           str((d.get("user") or {}).get("login") or ""),
                           tuple(str(x.get("login")) for x in (d.get("requested_reviewers") or []) if isinstance(x, dict)),
-                          str(d.get("node_id") or ""))
+                          str(d.get("node_id") or ""), str((d.get("user") or {}).get("type") or ""))
         except (KeyError, TypeError, AttributeError):
             raise StepError(step, "github_api_error", "unexpected pull request JSON shape")
 
@@ -322,18 +335,22 @@ class GitHub:
     def _done_at(r, sha) -> bool:
         return r.get("commit_id") == sha and MARKER in str(r.get("body") or "") and str(r.get("state")).upper() in DONE_STATES
 
-    def review_at_head(self, owner, repo, number, sha, step: str = "post", login: str = ""):
+    def read_reviews(self, owner, repo, number, step: str = "clone") -> list:
+        """All reviews of the PR (one GET per 100). Raises StepError like get()."""
+        return list(self._reviews(owner, repo, number, step))
+
+    def review_at_head(self, owner, repo, number, sha, step: str = "post", login: str = "", reviews=None):
         """The state of this account's automated review at sha, or None; no side effects. login: the reviewer account (default: `me`).
-        Logins are compared exactly (bare form); a foreign Bot account's marker review is not ours."""
+        Logins are compared exactly (bare form); a foreign Bot account's marker review is not ours. reviews: rows already read (no GET)."""
         me = bare_login(login or self.me(step))
-        for r in self._reviews(owner, repo, number, step):
+        for r in (reviews if reviews is not None else self._reviews(owner, repo, number, step)):
             if bare_login((r.get("user") or {}).get("login")) == me and self._done_at(r, sha):
                 return str(r["state"]).upper()
         return None
 
-    def permit_state(self, owner, repo, number, sha, logins, step: str = "clone") -> str:
-        """`permit_state` of this PR's reviews for the maintainer logins: one GET per 100 reviews. Raises StepError like get()."""
-        return permit_state(self._reviews(owner, repo, number, step), sha, logins)
+    def permit_state(self, owner, repo, number, sha, logins, step: str = "clone", reviews=None) -> str:
+        """`permit_state` of this PR's reviews for the maintainer logins: one GET per 100 reviews (none when `reviews` are given). Raises StepError like get()."""
+        return permit_state(reviews if reviews is not None else self._reviews(owner, repo, number, step), sha, logins)
 
     def reviewed_at(self, owner, repo, number, sha, login: str, step: str = "post") -> bool:
         """Whether `login` has any submitted review (approved, changes requested, commented) at sha (one GET per 100 reviews). Raises StepError like get()."""
