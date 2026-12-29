@@ -89,6 +89,7 @@ class Watcher:
             deps.cancels = {}
         self.cancels = deps.cancels  # key -> CancelToken of the review in flight; guarded by lock
         self.metrics = deps.metrics
+        self.metrics.set_owners(self.owners)
         if getattr(cfg, "token_expires_at", None) is not None:  # the configured fallback; a header on a later GET overrides it
             self.metrics.set("autoreview_github_token_expiry_timestamp_seconds", cfg.token_expires_at)
         if getattr(cfg, "tokens", None) is not None:  # GitHub App: the gauge is the real expires_at of the soonest-expiring installation token

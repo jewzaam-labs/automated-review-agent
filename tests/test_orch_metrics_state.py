@@ -36,7 +36,7 @@ DESIGN = {
     "autoreview_pr_read_failures_total": ("counter", ("step", "reason")),
     "autoreview_pr_reads_skipped_total": ("counter", ()),
     "autoreview_gateway_up": ("gauge", ()),
-    "autoreview_github_rate_limit_remaining": ("gauge", ("resource",)),
+    "autoreview_github_rate_limit_remaining": ("gauge", ("owner", "resource")),
     "autoreview_github_token_expiry_timestamp_seconds": ("gauge", ()),
     "claude_turn_cost_usd_total": ("counter", ("source", "model")),
     "claude_turn_tokens_total": ("counter", ("source", "model", "type")),
@@ -126,6 +126,8 @@ class EveryEmittedSeriesIsInTheClosedSets(unittest.TestCase):
                     continue
                 if k == "repo":
                     self.assertIn(v, ("o/r", "other"))
+                elif k == "owner":
+                    self.assertEqual(v, "other")
                 else:
                     self.assertIn(v, sets[name][k], f"{name} {k}={v}")
         for name in ("autoreview_reviews_total", "autoreview_review_failures_total", "autoreview_findings_total", "autoreview_gateway_up",
@@ -139,7 +141,7 @@ class EveryEmittedSeriesIsInTheClosedSets(unittest.TestCase):
         self.assertIn('autoreview_review_failures_total{repo="o/r",step="deadline",reason="deadline_exceeded"} 1', text)
         self.assertIn('autoreview_reviews_total{repo="o/r",result="posted"} 1', text)
         self.assertIn('autoreview_findings_total{repo="o/r",severity="critical"} 1', text)
-        self.assertIn("autoreview_github_rate_limit_remaining{resource=\"other\"} 4999", text)
+        self.assertIn("autoreview_github_rate_limit_remaining{owner=\"other\",resource=\"other\"} 4999", text)
         self.assertIn("autoreview_gateway_up 1", text)  # the last create-step run reached the gateway
 
     def test_gateway_down_makes_no_sandbox_attempt(self):
@@ -166,8 +168,21 @@ class Headers(unittest.TestCase):
                      "github-authentication-token-expiration": "2027-01-02 03:04:05 UTC"})
         g.get("/x", "clone")
         t = self.m.render()
-        self.assertIn('autoreview_github_rate_limit_remaining{resource="core"} 123', t)
+        self.assertIn('autoreview_github_rate_limit_remaining{owner="other",resource="core"} 123', t)
         self.assertIn("autoreview_github_token_expiry_timestamp_seconds 1798859045", t)
+
+    def test_owner_label_one_series_per_allowed_owner(self):
+        m = M.Metrics(owners=["Jewzaam-Labs", "jewzaam"], strict=True)
+        h = lambda n: {"X-RateLimit-Remaining": n, "X-RateLimit-Resource": "core"}  # noqa: E731
+        m.github_headers(h("7000"), True, "jewzaam-labs")
+        m.github_headers(h("4000"), True, "jewzaam")
+        m.github_headers(h("1"), True, "Evil")
+        m.github_headers(h("2"), True, "")
+        t = m.render()
+        self.assertIn('autoreview_github_rate_limit_remaining{owner="jewzaam-labs",resource="core"} 7000', t)
+        self.assertIn('autoreview_github_rate_limit_remaining{owner="jewzaam",resource="core"} 4000', t)
+        self.assertIn('autoreview_github_rate_limit_remaining{owner="other",resource="core"} 2', t)
+        self.assertNotIn("evil", t.lower())
 
     def test_absent_expiry_emits_nothing_and_writes_ignore_it(self):
         g = self.gh({"X-RateLimit-Remaining": "5", "X-RateLimit-Resource": "core"})
