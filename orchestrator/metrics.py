@@ -48,7 +48,7 @@ SPEC = {
                                           {"step": STEPS, "reason": REASONS}, ()),
     "autoreview_pr_reads_skipped_total": ("counter", "Listed pull requests not read this tick because the search showed them unchanged since a stable decision", {}, ()),
     "autoreview_gateway_up": ("gauge", "1 when the OpenShell gateway answered the last check", {}, ()),
-    "autoreview_github_rate_limit_remaining": ("gauge", "Requests left, from X-RateLimit-Remaining", {"resource": RESOURCES}, ()),
+    "autoreview_github_rate_limit_remaining": ("gauge", "Requests left, from X-RateLimit-Remaining; one series per allowed owner (its installation token), else other", {"owner": None, "resource": RESOURCES}, ()),
     "autoreview_github_token_expiry_timestamp_seconds": ("gauge", "Unix time the GitHub token expires (header when sent, else ORCH_GITHUB_TOKEN_EXPIRES_AT)", {}, ()),
     "claude_turn_cost_usd_total": ("counter", "Cost reported by Claude turns (result line total_cost_usd / modelUsage)", {"source": TURN_SOURCES, "model": TURN_MODELS}, ()),
     "claude_turn_tokens_total": ("counter", "Tokens reported by Claude turns", {"source": TURN_SOURCES, "model": TURN_MODELS, "type": TURN_TYPES}, ()),
@@ -69,15 +69,20 @@ def _fmt(v: float) -> str:
 
 
 class Metrics:
-    def __init__(self, repos=(), strict=False):
+    def __init__(self, repos=(), strict=False, owners=()):
         self.lock = threading.Lock()
         self.repos = {r.lower() for r in repos}
         self.strict = strict
+        self.owners = {o.lower() for o in owners}  # ORCH_ALLOWED_OWNERS: the only values of the owner label
         self.series = {n: {} for n in SPEC}  # name -> {label values tuple: float | [bucket counts, sum, count]}
 
     def set_repos(self, repos) -> None:
         with self.lock:
             self.repos = {r.lower() for r in repos}
+
+    def set_owners(self, owners) -> None:
+        with self.lock:
+            self.owners = {o.lower() for o in owners}
 
     def _key(self, name: str, labels: dict) -> tuple:
         allowed = SPEC[name][2]
@@ -88,6 +93,8 @@ class Metrics:
             v = str(labels[k]).lower() if k == "repo" else str(labels[k])
             if k == "repo":
                 v = v if v in self.repos else OTHER
+            elif k == "owner":
+                v = v.lower() if v.lower() in self.owners else OTHER
             elif k in ("reason", "resource", "model", "window") and v not in ok:
                 v = OTHER
             elif v not in ok:
@@ -126,13 +133,13 @@ class Metrics:
         self.inc("autoreview_review_failures_total", repo=repo, step=step, reason=reason)
         self.inc("autoreview_reviews_total", repo=repo, result="failed")
 
-    def github_headers(self, headers, read: bool = False) -> None:
+    def github_headers(self, headers, read: bool = False, owner: str = "") -> None:
         """Rate limit (any response) and token expiry (GET only) from response headers; absent headers emit nothing."""
         try:
             get = lambda n: (headers.get(n) if headers is not None else None)  # noqa: E731
             left = get("X-RateLimit-Remaining")
             if left is not None:
-                self.set("autoreview_github_rate_limit_remaining", int(left), resource=(get("X-RateLimit-Resource") or OTHER).lower())
+                self.set("autoreview_github_rate_limit_remaining", int(left), owner=owner, resource=(get("X-RateLimit-Resource") or OTHER).lower())
             exp = get("github-authentication-token-expiration") if read else None
             if exp:
                 self.set("autoreview_github_token_expiry_timestamp_seconds", parse_expiry(exp))

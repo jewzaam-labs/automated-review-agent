@@ -168,7 +168,7 @@ class GitHub:
         self.on_warn = lambda text: None  # the watcher sets this: a failed colour fix is a warning, never an error
         self.identity = identity or (AppIdentity(tokens.login) if tokens is not None else None)  # App mode only; PAT mode asks GET /user
         self.beat = lambda: None  # the watcher sets this: called after every GET (liveness)
-        self.on_headers = lambda headers, read: None  # the watcher sets this: response headers of every call (metrics); read = a GET
+        self.on_headers = lambda headers, read, owner="": None  # the watcher sets this: response headers of every call (metrics); read = a GET
 
     def _headers_for(self, path: str, step: str, owner: str = "") -> dict:
         if self._tokens is None:
@@ -184,9 +184,10 @@ class GitHub:
         """The owner's installation `repository_selection` once a token for it was minted; "" in PAT mode or when unknown."""
         return self._tokens.selection(owner) if hasattr(self._tokens, "selection") else ""
 
-    def _seen(self, body, read: bool) -> None:
+    def _seen(self, body, read: bool, path: str, owner: str) -> None:
         try:
-            self.on_headers(getattr(body, "headers", None), read)
+            m = REPO_PATH.match(path)  # PAT mode: one token, so no owner
+            self.on_headers(getattr(body, "headers", None), read, (owner or (m.group(1) if m else "")) if self._tokens is not None else "")
         except Exception:  # noqa: BLE001 - metrics never fail a request
             pass
 
@@ -195,7 +196,7 @@ class GitHub:
         try:
             try:
                 status, body = self._http(self._api + path, self._headers_for(path, step, owner))
-                self._seen(body, True)
+                self._seen(body, True, path, owner)
             finally:
                 self.beat()
             if status != 200:
@@ -211,7 +212,7 @@ class GitHub:
         try:
             try:
                 status, body = self._http(self._api + path, self._headers_for(path, "post", owner), method, data)
-                self._seen(body, False)
+                self._seen(body, False, path, owner)
                 return status, body
             finally:
                 self.beat()

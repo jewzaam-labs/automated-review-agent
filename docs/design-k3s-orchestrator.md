@@ -173,7 +173,7 @@ The orchestrator serves `/metrics` (Prometheus text format) on its own port, scr
 | `autoreview_pr_read_failures_total` | counter | `step`, `reason` (the closed sets above; no `repo`, a failing entry may be unlisted) |
 | `autoreview_orphan_reaps_total` | counter | `kind` (`gateway`, `cr`), `result` (`deleted`, `failed`, `dry_run`, `skipped`) |
 | `autoreview_gateway_up` | gauge | |
-| `autoreview_github_rate_limit_remaining` | gauge | `resource` |
+| `autoreview_github_rate_limit_remaining` | gauge | `owner` (an `ORCH_ALLOWED_OWNERS` entry, lowercased; else `other`, always `other` in PAT mode), `resource` |
 | `autoreview_github_token_expiry_timestamp_seconds` | gauge | |
 | `claude_turn_cost_usd_total` | counter | `source` (probe, review), `model` (haiku, sonnet, opus, other) |
 | `claude_turn_tokens_total` | counter | `source`, `model`, `type` (input, output, cache_read, cache_creation) |
