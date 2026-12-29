@@ -83,7 +83,7 @@ Blank lines and comments (`#` at the start or after whitespace) are ignored. A l
 
 ## GitHub App
 
-Create it under the owner account (Settings > Developer settings > GitHub Apps > New GitHub App): no webhook (untick Active), no callback URL, "Only on this account". Repository permissions: **Contents: read**, **Pull requests: read and write**, **Issues: write**, **Commit statuses: write**, Metadata: read (automatic). Then install it on the account (all repositories or selected ones: there is no 50-repository cap as with a fine-grained PAT; one installation per owner, so every owner in `ORCH_ALLOWED_OWNERS` needs the App installed by that owner), and on the App page choose "Generate a private key" (a PEM download).
+Create it under the owner account (Settings > Developer settings > GitHub Apps > New GitHub App): no webhook (untick Active), no callback URL, "Only on this account". Repository permissions: **Contents: read and write** (write: mark ready, see "Mark ready after a clean review"), **Pull requests: read and write**, **Issues: write**, **Commit statuses: write**, Metadata: read (automatic). Then install it on the account (all repositories or selected ones: there is no 50-repository cap as with a fine-grained PAT; one installation per owner, so every owner in `ORCH_ALLOWED_OWNERS` needs the App installed by that owner), and on the App page choose "Generate a private key" (a PEM download).
 
 | Value | Where it goes |
 |---|---|
