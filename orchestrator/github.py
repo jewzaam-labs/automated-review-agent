@@ -143,9 +143,14 @@ def urllib_http(url, headers, method=None, data=None, timeout=60):
 
 
 def _message(body) -> str:
-    """The `message` of a GitHub error body, whitespace-collapsed and capped; the logger scans the whole line, so a secret in it redacts it."""
+    """The `message` of a GitHub error body (REST `message`, else the first GraphQL `errors[].message`), whitespace-collapsed and capped;
+    the logger scans the whole line, so a secret in it redacts it."""
     try:
-        msg = json.loads(body).get("message")
+        d = json.loads(body)
+        msg = d.get("message")
+        errs = d.get("errors")
+        if not msg and isinstance(errs, list) and errs and isinstance(errs[0], dict):
+            msg = errs[0].get("message")
     except (ValueError, AttributeError, TypeError):
         return ""
     return ": " + " ".join(str(msg).split())[:200] if msg else ""
