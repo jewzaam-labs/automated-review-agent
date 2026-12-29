@@ -167,6 +167,7 @@ The orchestrator serves `/metrics` (Prometheus text format) on its own port, scr
 | `autoreview_queue_wait_seconds` | histogram | time from `pending` to `reviewing` |
 | `autoreview_findings_total` | counter | `repo`, `severity` |
 | `autoreview_mark_ready_total` | counter | `repo`, `result` (marked, failed): a draft `agent/done` PR marked ready for review after a clean review; skips count nothing |
+| `autoreview_permit_consumed_total` | counter | `repo`, `result` (consumed, failed): the `automated-review` permit label removed when a review starts; failed keeps the label but it permits no other head |
 | `autoreview_review_requests_total` | counter | `repo`, `result` (requested, failed): the review request to `ORCH_REVIEW_REQUESTED_LOGIN` when a review starts; skips count nothing |
 | `autoreview_sandbox_create_seconds` | histogram | |
 | `autoreview_last_poll_success_timestamp_seconds` | gauge | |
