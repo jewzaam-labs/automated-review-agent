@@ -13,7 +13,7 @@ from pathlib import Path
 
 import orch_fakes as F
 from orchestrator.errors import StepError
-from orchestrator.github import PRMeta
+from orchestrator.github import PRMeta, permit_state
 from orchestrator.logs import Log
 from orchestrator.run import Config, Outcome
 from orchestrator.scan import Scanner
@@ -44,7 +44,7 @@ class FakeGH:
     def __init__(self):
         self.meta, self.reviewed, self.fail = {}, set(), set()
         self.writes, self.label_fail = [], False
-        self.removed, self.remove_fail = [], ""  # remove_label calls; remove_fail: failure text
+        self.reviews = []  # review dicts (user, state, body, commit_id) for permit_state
         self.statuses, self.status_fail, self.status_reads = {}, "", 0  # (sha, context) -> (state, description); status_fail: failure text
 
     def set(self, n, sha="s1", state="open", draft=False, labels=(), author="bot"):
@@ -64,12 +64,8 @@ class FakeGH:
         self.meta[n] = dataclasses.replace(self.meta[n], labels=tuple(keep + ["automated-review/" + state]))
         return self.meta[n].labels, ""
 
-    def remove_label(self, owner, repo, n, name):
-        self.removed.append((n, name))
-        if self.remove_fail:
-            return self.remove_fail
-        self.meta[n] = dataclasses.replace(self.meta[n], labels=tuple(x for x in self.meta[n].labels if x != name))
-        return ""
+    def permit_state(self, owner, repo, n, sha, logins, step="clone"):
+        return permit_state(self.reviews, sha, logins)
 
     def review_at_head(self, owner, repo, n, sha, step="post", login=""):
         return "COMMENTED" if (n, sha) in self.reviewed else None

@@ -12,7 +12,6 @@ from .github import STATES
 RESULTS = ("posted", "failed", "cancelled")
 REQUEST_RESULTS = ("requested", "failed")
 READY_RESULTS = ("marked", "failed")
-PERMIT_RESULTS = ("consumed", "failed")
 REAP_KINDS = ("gateway", "cr")
 REAP_RESULTS = ("deleted", "failed", "dry_run", "skipped")
 SEVERITIES = ("critical", "important", "suggestion", "needs-review")
@@ -40,7 +39,6 @@ SPEC = {
     "autoreview_reviews_in_flight": ("gauge", "Reviews running now", {}, ()),
     "autoreview_queue_wait_seconds": ("histogram", "Seconds from first seen (pending) to reviewing", {}, SLOW),
     "autoreview_mark_ready_total": ("counter", "Draft agent/done PRs marked ready for review after a clean review", {"repo": None, "result": READY_RESULTS}, ()),
-    "autoreview_permit_consumed_total": ("counter", "`automated-review` permit labels removed when a review starts", {"repo": None, "result": PERMIT_RESULTS}, ()),
     "autoreview_review_requests_total": ("counter", "Review requests to ORCH_REVIEW_REQUESTED_LOGIN when a review starts", {"repo": None, "result": REQUEST_RESULTS}, ()),
     "autoreview_orphan_reaps_total": ("counter", "Orphaned sandboxes: gateway-known and idle (kind gateway) or a CR with no gateway record (kind cr)", {"kind": REAP_KINDS, "result": REAP_RESULTS}, ()),
     "autoreview_findings_total": ("counter", "Findings in posted reviews", {"repo": None, "severity": SEVERITIES}, ()),

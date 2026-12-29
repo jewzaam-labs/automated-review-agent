@@ -90,6 +90,7 @@ def main(argv=None, deps=None, stream=None) -> int:
     search_s = _num("ORCH_SEARCH_INTERVAL_S", 120.0, float, problems, 10)
     reviewer = _env("ORCH_REVIEW_REQUESTED_LOGIN").strip()
     authors = parse_logins(_env("ORCH_AUTHOR_LOGINS"), "ORCH_AUTHOR_LOGINS", problems)
+    permits = parse_logins(_env("ORCH_PERMIT_LOGINS") or (reviewer if owner_ok(reviewer) else ""), "ORCH_PERMIT_LOGINS", problems)  # default: the owner who is asked to review
     if mode not in ("file", "search", "both"):
         problems.append("ORCH_DISCOVERY (file, search or both)")
         mode = "file"
@@ -153,7 +154,7 @@ def main(argv=None, deps=None, stream=None) -> int:
                     kube=Kube.in_cluster(os.environ.get("OPENSHELL_WORKSPACE") or "openshell-sandboxes") if watching else None)
     if watching:
         disc = Discovery(deps.github, owners, authors, search_s, log=log,
-                         app_mode=tokens is not None) if searching else None
+                         app_mode=tokens is not None, permits=permits) if searching else None
         return _watch(cfg, deps, log, a.watch, owners, poll_s, max_parallel, grace_s, health_port, disc)
     out = run_review(cfg, deps, a.pr, log)
     log.info("result", ok=out.ok, step=out.step or None, reason=out.reason or None, posted=out.posted,
