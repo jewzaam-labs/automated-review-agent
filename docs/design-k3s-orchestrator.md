@@ -141,7 +141,7 @@ Permissions the App needs (repository permissions; the REST reference lists each
 
 | Permission | Why |
 |---|---|
-| Contents: read | clone the PR head |
+| Contents: read and write | clone the PR head; mark an agent draft ready (`markPullRequestReadyForReview` is refused without contents write) |
 | Pull requests: read and write | read reviews and threads, post the review, reply, resolve threads the bot opened |
 | Issues: write | labels and label events |
 | Commit statuses: write | `automated-review/running` (the hub reads it) and `automated-review/error` (binds the error state to a head) |
