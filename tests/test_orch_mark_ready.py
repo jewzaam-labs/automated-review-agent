@@ -100,6 +100,12 @@ class Rest(unittest.TestCase):
         self.assertIn("403", self.gh(403).mark_ready("o", "x"))
         self.assertNotEqual(self.gh(200, b'{"errors":[{"message":"no"}]}').mark_ready("o", "x"), "")
 
+    def test_graphql_error_text_is_kept(self):
+        fail = self.gh(200, b'{"data":null,"errors":[{"type":"FORBIDDEN","message":"Resource not  accessible\\nby integration"}]}').mark_ready("o", "x")
+        self.assertTrue(fail.endswith(": Resource not accessible by integration"), fail)
+        self.assertTrue(self.gh(403, b'{"message":"Forbidden","errors":[{"message":"other"}]}').mark_ready("o", "x").endswith(": Forbidden"))
+        self.assertTrue(self.gh(200, b'{"errors":"x"}').mark_ready("o", "x").endswith("answered 200"))
+
     def test_pr_meta_reads_node_id(self):
         pull = {"head": {"sha": "s", "repo": None}, "base": {"ref": "main"}, "state": "open", "node_id": "PR_x", "labels": []}
         self.assertEqual(self.gh(body=json.dumps(pull).encode()).pr_meta("o", "r", 7).node_id, "PR_x")
