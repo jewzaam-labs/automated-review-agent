@@ -1,6 +1,6 @@
 """PR discovery by GitHub search (ORCH_DISCOVERY=search|both): the candidate list the Watcher iterates each tick.
 
-Rules, as in tools/pr-autoreview.ps1 and the design's "Detect": open, not draft, not archived, in an allowed owner, not labelled
+Rules, as in tools/pr-autoreview.ps1 and the design's "Detect": open, not archived, reviewable (`github.reviewable`: `agent/done`, draft or ready, or no `agent/*` label and not draft), in an allowed owner, not labelled
 `review-dismissed`, and ANY of: review requested from ORCH_REVIEW_REQUESTED_LOGIN, authored by one of ORCH_AUTHOR_LOGINS, or labelled
 `automated-review`. One search query per rule per owner (`GET /search/issues`, 100 per page), unioned and deduplicated. The per-PR decision
 (already reviewed, failed, error label, ...) stays in worklist.Watcher; this module only produces URLs, bottom-of-stack first.
@@ -17,7 +17,7 @@ import time
 import urllib.parse
 
 from .errors import StepError
-from .github import PR_URL, SKIP_LABEL, parse_pr_url
+from .github import AGENT_DONE, AGENT_QUESTION, AGENT_WORKING, PR_URL, SKIP_LABEL, parse_pr_url, reviewable
 
 OPT_IN_LABEL = "automated-review"
 DISMISS_LABEL = "review-dismissed"
@@ -160,12 +160,17 @@ class Discovery:
                 if repos is not None:  # the installation object (read when the token was minted) wins; the listing's field is the fallback
                     selection = self.gh.installation_selection(owner) or selection or "selected"
                     installs.append(f"{owner}:{selection}:{len(repos)}")
-                head = f"is:pr is:open draft:false archived:false -label:{DISMISS_LABEL} -label:{SKIP_LABEL} "
-                scopes = self._scopes(owner, repos, selection, MAX_QUERY - len(head) - 1 - max(len(r) for _, r in self.rules))
+                base = f"is:pr is:open archived:false -label:{DISMISS_LABEL} -label:{SKIP_LABEL} "
+                # GitHub search cannot OR these: agent/done PRs (draft or ready), and human PRs (ready, no agent label that holds the review back)
+                heads = (f"{base}label:{AGENT_DONE} ", f"{base}draft:false -label:{AGENT_WORKING} -label:{AGENT_QUESTION} -label:{AGENT_DONE} ")
+                scopes = self._scopes(owner, repos, selection, MAX_QUERY - max(len(h) for h in heads) - 1 - max(len(r) for _, r in self.rules))
                 for name, rule in self.rules:
-                    for it in (i for sc in scopes for i in self._search(f"{head}{sc} {rule}", owner)):
+                    for it in (i for head in heads for sc in scopes for i in self._search(f"{head}{sc} {rule}", owner)):
                         url = str((it or {}).get("html_url") or "").strip() if isinstance(it, dict) and it.get("pull_request") is not None else ""
                         if not PR_URL.match(url) or parse_pr_url(url)[0].lower() not in allowed:  # the allowlist bounds what reaches an agent
+                            continue
+                        names = [str(x.get("name")) for x in it.get("labels") or () if isinstance(x, dict)]
+                        if not reviewable(names, bool(it.get("draft")), self.log, url):  # unknown or several agent/* labels pass the query
                             continue
                         if repos is not None and "/".join(parse_pr_url(url)[:2]).lower() not in repos:
                             outside += 1  # the same PR may be counted once per matching rule

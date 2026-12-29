@@ -83,7 +83,7 @@ class Outcome:
     posted: bool = False
     head_sha: str = ""
     replied: int = 0
-    cancelled: bool = False  # stopped on request (not a failure: no reason, no step); `why` is dismissed|closed|draft|stale head
+    cancelled: bool = False  # stopped on request (not a failure: no reason, no step); `why` is dismissed|closed|draft|not done|stale head
     why: str = ""
     resets_at: float = 0.0  # usage_limited: epoch seconds the limit lifts (0 = unknown)
 
