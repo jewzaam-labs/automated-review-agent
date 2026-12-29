@@ -2,14 +2,14 @@
 
 Rules, as in tools/pr-autoreview.ps1 and the design's "Detect": open, not archived, reviewable (`github.reviewable`: `agent/done`, draft or ready, or no `agent/*` label and not draft), in an allowed owner, not labelled
 `review-dismissed`, and ANY of: review requested from ORCH_REVIEW_REQUESTED_LOGIN, authored by one of ORCH_AUTHOR_LOGINS, or labelled
-`automated-review`. One search query per rule per owner (`GET /search/issues`, 100 per page), unioned and deduplicated. The per-PR decision
+`automated-review`. One search query per rule per owner (`GET /search/issues` with `advanced_search=true`, 100 per page), unioned and deduplicated. The per-PR decision
 (already reviewed, failed, error label, ...) stays in worklist.Watcher; this module only produces URLs, bottom-of-stack first.
 
 Search is rate limited (30 requests per minute, resource `search`), so results are cached for `interval_s` between ticks; a failed refresh keeps
 the previous list and reports the error (the Watcher then does not advance last_poll_success). Stdlib only.
 
 Query shape: `... user:<owner> <rule>`. In App mode, unless the installation's `repository_selection` is known to be "all" (taken from the
-installation object, else from the listing response), the `user:` qualifier is replaced by `repo:<owner>/<name>` qualifiers (OR-ed by GitHub) for the installation's repositories, split into chunks so a
+installation object, else from the listing response), the `user:` qualifier is replaced by one `(repo:<owner>/<name> OR repo:...)` group (advanced search ANDs bare repeated `repo:` qualifiers) for the installation's repositories, split into chunks so a
 query stays at or under MAX_QUERY characters (one query per chunk per rule, results merged); no repositories means no search. An unknown
 selection counts as "selected" (the listing is everything the installation can access). Selection "all" and PAT mode keep `user:<owner>`. Every result is still checked against the installation's repository list."""
 import re
@@ -104,7 +104,7 @@ class Discovery:
     def _search(self, q: str, owner: str):
         items = []
         for page in range(1, MAX_PAGES + 1):
-            d = self.gh.get(f"/search/issues?q={urllib.parse.quote(q, safe=':')}&per_page={PER_PAGE}&page={page}", "search", owner)
+            d = self.gh.get(f"/search/issues?q={urllib.parse.quote(q, safe=':')}&advanced_search=true&per_page={PER_PAGE}&page={page}", "search", owner)
             rows = d.get("items") if isinstance(d, dict) else None
             if not isinstance(rows, list):
                 raise StepError("search", "github_api_error", "unexpected search JSON shape")
@@ -141,15 +141,18 @@ class Discovery:
         """The query qualifier strings for an owner: `user:<owner>`, or chunks of `repo:` qualifiers (each at most `room` characters)."""
         if repos is None or selection == "all":
             return [f"user:{owner}"]
-        scopes, cur = [], ""
+        def fmt(c):
+            g = " OR ".join("repo:" + n for n in c)
+            return f"({g})" if len(c) > 1 else g  # advanced search: bare repeated `repo:` qualifiers are ANDed, so OR them in a group
+        scopes, cur = [], []
         for n in sorted(repos):
             if not REPO_NAME.match(n) or n.split("/")[0] != owner.lower():  # the owner part must be the owner searched
                 continue
-            if cur and len(cur) + 1 + len(n) + 5 > room:
-                scopes.append(cur)
-                cur = ""
-            cur += ("" if not cur else " ") + "repo:" + n
-        return scopes + ([cur] if cur else [])
+            if cur and len(fmt(cur + [n])) > room:
+                scopes.append(fmt(cur))
+                cur = []
+            cur.append(n)
+        return scopes + ([fmt(cur)] if cur else [])
 
     def _fetch(self):
         allowed = {o.lower() for o in self.owners}
@@ -161,11 +164,11 @@ class Discovery:
                     selection = self.gh.installation_selection(owner) or selection or "selected"
                     installs.append(f"{owner}:{selection}:{len(repos)}")
                 base = f"is:pr is:open archived:false -label:{DISMISS_LABEL} -label:{SKIP_LABEL} "
-                # GitHub search cannot OR these: agent/done PRs (draft or ready), and human PRs (ready, no agent label that holds the review back)
-                heads = (f"{base}label:{AGENT_DONE} ", f"{base}draft:false -label:{AGENT_WORKING} -label:{AGENT_QUESTION} -label:{AGENT_DONE} ")
-                scopes = self._scopes(owner, repos, selection, MAX_QUERY - max(len(h) for h in heads) - 1 - max(len(r) for _, r in self.rules))
+                # agent/done PRs (draft or ready) or ready PRs, minus the ones an agent holds: one query via advanced search OR
+                head = f"{base}-label:{AGENT_WORKING} -label:{AGENT_QUESTION} (draft:false OR label:{AGENT_DONE}) "
+                scopes = self._scopes(owner, repos, selection, MAX_QUERY - len(head) - 1 - max(len(r) for _, r in self.rules))
                 for name, rule in self.rules:
-                    for it in (i for head in heads for sc in scopes for i in self._search(f"{head}{sc} {rule}", owner)):
+                    for it in (i for sc in scopes for i in self._search(f"{head}{sc} {rule}", owner)):
                         url = str((it or {}).get("html_url") or "").strip() if isinstance(it, dict) and it.get("pull_request") is not None else ""
                         if not PR_URL.match(url) or parse_pr_url(url)[0].lower() not in allowed:  # the allowlist bounds what reaches an agent
                             continue
