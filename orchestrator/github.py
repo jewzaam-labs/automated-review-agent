@@ -256,6 +256,12 @@ class GitHub:
             have.remove(name)
         return tuple(have), ""
 
+    def remove_label(self, owner: str, repo: str, number: int, name: str) -> str:
+        """DELETE one label from the PR (404 = already gone). Returns "" or the failure text; never raises."""
+        path = f"/repos/{owner}/{repo}/issues/{number}/labels/{urllib.parse.quote(name, safe='')}"
+        status, body = self._write("DELETE", path)
+        return "" if status in (200, 204, 404) else f"DELETE {path.rsplit('/', 1)[0]}/<label> answered {status}{_message(body)}"
+
     def set_status(self, owner: str, repo: str, sha: str, context: str, state: str, description: str = "") -> str:
         """Commit status `context` on sha (needs statuses: write). Returns "" or the failure text; never raises."""
         path = f"/repos/{owner}/{repo}/statuses/{sha}"
