@@ -152,7 +152,7 @@ def main(argv=None, deps=None, stream=None) -> int:
         deps = Deps(runner, gh, Poster(runner, scanner, cfg.plugin_dir, on_behalf_of=((lambda: ON_BEHALF_OF) if identity else None)), scanner,
                     kube=Kube.in_cluster(os.environ.get("OPENSHELL_WORKSPACE") or "openshell-sandboxes") if watching else None)
     if watching:
-        disc = Discovery(deps.github, owners, reviewer, authors, search_s, log=log,
+        disc = Discovery(deps.github, owners, authors, search_s, log=log,
                          app_mode=tokens is not None) if searching else None
         return _watch(cfg, deps, log, a.watch, owners, poll_s, max_parallel, grace_s, health_port, disc)
     out = run_review(cfg, deps, a.pr, log)

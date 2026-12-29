@@ -355,7 +355,7 @@ class SearchNeedsNoRepo(unittest.TestCase):
     def _disc(self, http, owners=("a", "b"), app=True):
         from orchestrator.discover import Discovery
         tokens = provider(clock=Clock(), api=http, key_file=self.key)[0] if app else None  # one fake serves the App and the REST calls
-        return Discovery(GitHub("", http, tokens=tokens), owners, "me", (), 120.0, clock=lambda: 0.0)
+        return Discovery(GitHub("", http, tokens=tokens), owners, (), 120.0, clock=lambda: 0.0)
 
     def test_two_owners_each_use_their_own_installation_token(self):
         seen = []
