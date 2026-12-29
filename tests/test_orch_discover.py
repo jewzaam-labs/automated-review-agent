@@ -87,7 +87,9 @@ class FakeSearchGH:
                 return False
             if repos and f"{p['owner']}/{p['repo']}".lower() not in repos:
                 return False
-            rules = [t for t in terms if t.startswith(("review-requested:", "author:", "label:"))]
+            if "label:agent/done" in terms and "agent/done" not in p["labels"]:  # a label qualifier ANDs with the rest
+                return False
+            rules = [t for t in terms if t.startswith(("review-requested:", "author:", "label:")) and t != "label:agent/done"]
             hit = False
             for t in rules:
                 k, v = t.split(":", 1)
@@ -96,7 +98,7 @@ class FakeSearchGH:
             return hit
 
         rows = [p for p in self.prs if ok(p)]
-        items = [{"html_url": UF % (p["owner"], p["repo"], p["n"]), "pull_request": {}, "number": p["n"], **({"updated_at": p["updated"]} if "updated" in p else {})} for p in rows]
+        items = [{"html_url": UF % (p["owner"], p["repo"], p["n"]), "pull_request": {}, "number": p["n"], "draft": p["draft"], "labels": [{"name": x} for x in p["labels"]], **({"updated_at": p["updated"]} if "updated" in p else {})} for p in rows]
         return {"total_count": len(items), "incomplete_results": self.incomplete, "items": items[(page - 1) * per:page * per]}
 
 
@@ -226,9 +228,9 @@ class InstallationRepos(Base):
         got = self.urls(self.disc(reviewer="rev", app_mode=True))
         self.assertEqual(got, [UF % ("o", f"repo-number-{i:03d}", i + 1) for i in (0, 99, 199)])
         self.assertGreater(len(self.gh.queries), 4)
-        self.assertEqual(len(self.gh.queries) % 2, 0)  # same chunks for each of the 2 rules
+        self.assertEqual(len(self.gh.queries) % 4, 0)  # same chunks for each of the 2 rules and each of the 2 query heads
         self.assertTrue(all(len(q) <= 1500 for q in self.gh.queries))
-        qualifiers = [t for q in self.gh.queries[:len(self.gh.queries) // 2] for t in q.split() if t.startswith("repo:")]
+        qualifiers = [t for q in self.gh.queries[:len(self.gh.queries) // 4] for t in q.split() if t.startswith("repo:")]
         self.assertEqual(len(qualifiers), 200)
 
     def test_zero_selected_repositories_search_nothing(self):
@@ -273,9 +275,9 @@ class Rules(Base):
     def test_one_query_per_rule_per_owner_with_the_filters(self):
         d = self.disc(owners=("o", "p"), reviewer="rev", authors=("a", "app/dependabot"))
         d.urls()
-        self.assertEqual(len(self.gh.queries), 2 * 4)
+        self.assertEqual(len(self.gh.queries), 2 * 4 * 2)  # two queries per rule: agent/done, and the rest
         for q in self.gh.queries:
-            for t in ("is:pr", "is:open", "draft:false", "archived:false", "-label:review-dismissed", "-label:automated-review/skipped"):
+            for t in ("is:pr", "is:open", "archived:false", "-label:review-dismissed", "-label:automated-review/skipped"):
                 self.assertIn(t, q.split())
         self.assertEqual(sorted({t for q in self.gh.queries for t in q.split() if t.startswith("user:")}), ["user:o", "user:p"])
         self.assertIn("author:app/dependabot", {t for q in self.gh.queries for t in q.split()})
@@ -289,6 +291,23 @@ class Rules(Base):
         self.gh.add("evil", "r", 5, labels=("automated-review",))
         self.assertEqual(self.urls(self.disc()), [UF % ("o", "r", 4)])
 
+    def test_agent_labels_two_queries_deduped(self):
+        done, cases = ("agent/done",), {}
+        for n, kw in enumerate((dict(labels=("automated-review",) + done, draft=True), dict(labels=("automated-review",) + done),
+                                dict(labels=("automated-review", "agent/working")), dict(labels=("automated-review", "agent/question")),
+                                dict(labels=("automated-review", "agent/done", "agent/working")), dict(labels=("automated-review", "agent/bogus")),
+                                dict(labels=("automated-review",), draft=True), dict(labels=("automated-review",))), 1):
+            self.gh.add("o", "r", n, **kw)
+        self.assertEqual(self.urls(self.disc()), [UF % ("o", "r", n) for n in (1, 2, 8)])  # done (draft or ready) and the plain ready PR, once each
+        qs = self.gh.queries
+        self.assertEqual(len(qs), 2)
+        self.assertIn("label:agent/done", qs[0].split())
+        self.assertNotIn("draft:false", qs[0].split())
+        self.assertTrue({"draft:false", "-label:agent/working", "-label:agent/question", "-label:agent/done"} <= set(qs[1].split()))
+        for q in qs:
+            self.assertTrue({"is:pr", "is:open", "archived:false", "-label:review-dismissed", "-label:automated-review/skipped", "user:o", "label:automated-review"} <= set(q.split()))
+        self.assertEqual(len(self.msgs("unusable agent labels, treated as not reviewable")), 2)  # two agent labels, an unknown one: once each
+
     def test_owner_check_after_the_search(self):
         self.gh.leak_owner = True
         self.gh.add("evil", "r", 5, labels=("automated-review",))
@@ -300,7 +319,7 @@ class Rules(Base):
             self.gh.add("o", "r", n, labels=("automated-review",))
         got = self.urls(self.disc())
         self.assertEqual(len(got), 250)
-        self.assertEqual(len(self.gh.queries), 3)
+        self.assertEqual(len(self.gh.queries), 4)  # one empty agent/done page, then the 3 pages of the rest
         self.assertTrue(all("per_page=100" in c for c in self.gh.calls if "/search/" in c))
 
     def test_cap_warning(self):

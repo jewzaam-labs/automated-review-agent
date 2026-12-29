@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .cancel import CancelToken
 from .deadline import Deadline
 from .errors import StepError
-from .github import PR_URL, SKIP_LABEL, STATE_PREFIX, STATES, bare_login, parse_pr_url
+from .github import PR_URL, SKIP_LABEL, STATE_PREFIX, STATES, agent_labels, bare_login, parse_pr_url, reviewable
 from .metrics import Metrics
 from .turns import Tracker
 from .run import run_review
@@ -436,7 +436,7 @@ class Watcher:
         except Exception as e:  # noqa: BLE001
             pre["meta_err"] = e
             return pre
-        if (meta.state == "open" and not meta.draft and DISMISS_LABEL not in meta.labels and SKIP_LABEL not in meta.labels and STATE_PREFIX + "error" not in meta.labels
+        if (meta.state == "open" and reviewable(meta.labels, meta.draft, self.log, meta.url) and DISMISS_LABEL not in meta.labels and SKIP_LABEL not in meta.labels and STATE_PREFIX + "error" not in meta.labels
                 and self.failed.get(key) != meta.head_sha and self.reviewed.get(key) != meta.head_sha and not self._at_head(key, meta.head_sha)):
             try:
                 pre["review"] = self.deps.github.review_at_head(owner, repo, n, meta.head_sha, "clone", self.cfg.reviewer_login)
@@ -449,12 +449,17 @@ class Watcher:
         seen = self.at_head.get(key)
         return bool(seen and seen[0] == head and self.ticks - seen[1] < REVIEW_RECHECK)
 
+    @staticmethod
+    def _unreviewable(meta) -> str:
+        """Why the PR's own state holds the review back: an agent PR without (only) `agent/done` is `not done`, a human draft is `draft`."""
+        return "not done" if agent_labels(meta.labels) else "draft"
+
     def _cancel_if_stale(self, key: str, url: str, meta) -> None:
-        """A review is in flight: stop it when the PR no longer wants it (hub Dismiss = the `review-dismissed` label, closed, draft, or a push).
+        """A review is in flight: stop it when the PR no longer wants it (hub Dismiss = the `review-dismissed` label, closed, draft, `agent/done` gone from an agent PR, or a push).
         Not implemented: `reviewing` removed by someone while `pending` set by someone else; the orchestrator's own label writes (_label, the
         stop path, _heal) look the same on GitHub, so the owner's change cannot be told apart."""
         head = self.heads.get(key)  # one read: the review thread pops it when it finishes
-        why = ("closed" if meta.state != "open" else "draft" if meta.draft else "dismissed" if DISMISS_LABEL in meta.labels
+        why = ("closed" if meta.state != "open" else self._unreviewable(meta) if not reviewable(meta.labels, meta.draft, self.log, meta.url) else "dismissed" if DISMISS_LABEL in meta.labels
                else "skipped" if SKIP_LABEL in meta.labels
                else "stale head" if head and meta.head_sha != head else "")
         with self.lock:
@@ -496,7 +501,7 @@ class Watcher:
             self._status(key, meta.head_sha, ERROR_CONTEXT, "success", "retrying")  # the head is no longer in error
             self.log.info("error label removed, retrying", url=url, head_sha=meta.head_sha[:7])
         # The error label survives a restart (`failed` does not); a new head (failed holds another sha) is reviewed, as the design says.
-        why = ("closed" if meta.state != "open" else "draft" if meta.draft else "dismissed" if DISMISS_LABEL in meta.labels
+        why = ("closed" if meta.state != "open" else self._unreviewable(meta) if not reviewable(meta.labels, meta.draft, self.log, meta.url) else "dismissed" if DISMISS_LABEL in meta.labels
                else "skipped" if SKIP_LABEL in meta.labels
                else "failed at this head" if self.failed.get(key) == meta.head_sha
                else "error label" if err and key not in self.failed
@@ -548,7 +553,7 @@ class Watcher:
             # Stable: only a change on the PR (which moves `updated_at`) can alter the decision, and its side effect is done or not needed.
             # Not stable (never reaches here, or not marked): running, at capacity, retry backoff, gateway down, read failures, a started review.
             have = self.labels.get(key, ())
-            done = (why in ("closed", "draft", "dismissed", "skipped") or (why == "error label" and not unsure)
+            done = (why in ("closed", "draft", "not done", "dismissed", "skipped") or (why == "error label" and not unsure)
                     or (why == "failed at this head" and STATE_PREFIX + "error" in have)
                     or (why in ("already reviewed at head", "reviewed at this head by this process")
                         and ((err and not stale_err) or not self.cfg.post or any(STATE_PREFIX + s in have for s in ("ready", "findings")))))

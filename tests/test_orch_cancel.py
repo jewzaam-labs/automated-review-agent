@@ -160,6 +160,22 @@ class WatcherCancel(W.Base):
                 self.assertEqual(w.cancels, {})
                 self.assertEqual(self.msgs("finished")[-1].get("cancelled"), True)
 
+    def test_agent_pr_losing_done_is_cancelled_as_not_done(self):
+        for change, expect in ((dict(labels=("agent/working",)), "not done"), (dict(labels=("agent/done", "agent/question")), "not done"),
+                               (dict(labels=("agent/done",), draft=False), ""), (dict(labels=(), draft=True), "draft")):  # last: label removed, human draft
+            with self.subTest(change=change):
+                self.setUp()
+                self.gh.set(1, labels=("agent/done", "automated-review/pending"), draft=True)  # an agent PR in draft is reviewed
+                w = self.watcher([W.U % 1], sync=False)
+                w.spawn = self.spawned.append
+                w.tick()
+                self.assertIn("o/r#1", w.inflight)
+                w.tick()
+                self.assertFalse(w.cancels["o/r#1"].why)
+                self.gh.set(1, **change)
+                w.tick()
+                self.assertEqual(w.cancels["o/r#1"].why, expect)
+
     def test_unchanged_pr_is_not_cancelled(self):
         w = self.start()
         w.tick()

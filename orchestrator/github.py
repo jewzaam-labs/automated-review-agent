@@ -18,6 +18,9 @@ STATE_COLORS = {"pending": "fbca04", "reviewing": "0052cc", "ready": "0e8a16", "
                 # `skipped` is set by others (the hub files it as ready), never by the orchestrator: not in STATES, so set_state never strips it.
                 "skipped": "0e8a55"}
 SKIP_LABEL = STATE_PREFIX + "skipped"  # "no automated review needed": never reviewed, never removed or replaced here
+AGENT_PREFIX = "agent/"  # agent-state labels on an agent's PR, exactly one: working, question, done. No `agent/*` label = a human PR.
+AGENT_WORKING, AGENT_QUESTION, AGENT_DONE = AGENT_PREFIX + "working", AGENT_PREFIX + "question", AGENT_PREFIX + "done"
+_AGENT_WARNED = set()  # (ref, agent labels) already warned about: one warning per PR and label set, not one per tick
 STATE_DESCRIPTION = "automated review state"
 DEFAULT_COLOR = "ededed"  # what GitHub gives a label it creates implicitly on `POST .../issues/{n}/labels`
 REPO_PATH = re.compile(r"^/repos/([^/?]+)/([^/?]+)")
@@ -54,6 +57,23 @@ class AppIdentity:
             return False
         self.observed, self.evidence = str(login), evidence
         return True
+
+
+def agent_labels(labels) -> list:
+    return sorted(x for x in labels if x.startswith(AGENT_PREFIX))
+
+
+def reviewable(labels, draft: bool, log=None, ref: str = "") -> bool:
+    """The one gate on the PR's own state (open, archived, dismiss/skip/error labels are checked by the callers): an agent PR is reviewed when
+    it has exactly `agent/done` (draft or ready); a PR with no `agent/*` label (human) when it is not draft. `agent/working`, `agent/question`,
+    and several or unknown `agent/*` labels (one warning) are not reviewed."""
+    a = agent_labels(labels)
+    if not a:
+        return not draft
+    if a != [AGENT_DONE] and (len(a) > 1 or a[0] not in (AGENT_WORKING, AGENT_QUESTION, AGENT_DONE)) and log and (ref, tuple(a)) not in _AGENT_WARNED:
+        _AGENT_WARNED.add((ref, tuple(a)))
+        log.warning("unusable agent labels, treated as not reviewable", url=ref, labels=",".join(a))
+    return a == [AGENT_DONE]
 
 
 @dataclass
