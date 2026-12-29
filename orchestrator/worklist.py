@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .cancel import CancelToken
 from .deadline import Deadline
+from .discover import OPT_IN_LABEL
 from .errors import StepError
 from .github import AGENT_DONE, PR_URL, SKIP_LABEL, STATE_PREFIX, STATES, agent_labels, bare_login, parse_pr_url, reviewable
 from .metrics import Metrics
@@ -132,6 +133,7 @@ class Watcher:
         self._readers = set()  # thread idents of this tick's read workers: their finished requests are progress too
         self.at_head = {}    # key -> (head sha, tick number): this account's review at that head was seen on GitHub (re-read every REVIEW_RECHECK ticks)
         self.decided = {}    # key -> (search `updated_at`, clock time) of a stable decision: unchanged and under FULL_PASS_S old, the PR is not read
+        self._gated = set()  # url.lower() of this tick's discovered PRs that are not explicit watch URLs: only these need the author-or-label permit
         self._upd = {}       # url.lower() -> `updated_at` of this tick's search (discovered PRs only; a PR only in the file has none)
         self.finished = {}   # key -> number of reviews of it that ended in this process (a prefetch older than that is stale)
         self.last_tick = clock()  # liveness: the process counts as alive for a full window after start
@@ -202,6 +204,8 @@ class Watcher:
             for no, why in skipped:
                 self.log.warning("skipped", line=no, reason=why)
             self._upd = dict(getattr(self.discovery, "updated", {})) if self.discovery else {}
+            explicit = {u.lower() for u in parse_worklist(text, self.owners)[0]}
+            self._gated = {u.lower() for u in found} - explicit  # an explicitly listed URL is the owner's own request: never gated
             same = {u for u in urls if self._unchanged(u)}
             self.log.info("listed", count=len(urls), unchanged=len(same))
             if same:
@@ -439,6 +443,11 @@ class Watcher:
             return
         self._side("heal", key, ident, self._label(key, "findings" if opened else "ready"))
 
+    def _permitted(self, meta) -> bool:
+        """Discovery's rule on fresh metadata: authored by a configured author login, or carrying the `automated-review` label."""
+        authors = {a[4:] if a.startswith("app/") else a for a in getattr(self.discovery, "authors", ())}
+        return OPT_IN_LABEL in meta.labels or bare_login(meta.author) in {a.lower() for a in authors}
+
     def _prefetch(self, url: str) -> dict:
         """The GitHub reads _consider would make for this URL, done on a worker thread: no state is changed here. Failures are kept and re-raised
         where the read would have happened. The review pages are read only when the PR could be due (a cheaper signal says otherwise: none)."""
@@ -585,6 +594,11 @@ class Watcher:
             if done and self._upd.get(url.lower()):
                 self.decided[key] = (self._upd[url.lower()], self.clock())
             return
+        if url.lower() in self._gated and not self._permitted(meta):
+            # The cached candidate list can still hold a PR whose one-head permit was consumed: it is not eligible for a new head.
+            self.seen.pop(key, None)
+            self.log.info("skipped", url=url, reason="not opted in", head_sha=meta.head_sha[:7])
+            return
         first = self.seen.get(key)
         if not first or first[0] not in ("", meta.head_sha):  # no entry, or one from an older real head: the wait starts now
             self.seen[key] = (meta.head_sha, self.clock())
@@ -661,6 +675,20 @@ class Watcher:
             self.log.info("marked ready", pr=key)
         return not fail
 
+    def _consume_permit(self, key: str, meta) -> None:
+        """The `automated-review` label is a one-head permit: removed when a review starts, whoever the author. A failure is a warning only."""
+        if not self.cfg.post or meta is None or OPT_IN_LABEL not in meta.labels:
+            return
+        try:
+            fail = self.deps.github.remove_label(*self._split(key), OPT_IN_LABEL)
+        except Exception as e:  # noqa: BLE001
+            fail = f"{type(e).__name__}: {e}"
+        if fail:
+            self.log.warning("label not removed", step="label_set", pr=key, label=OPT_IN_LABEL, detail=fail)
+        else:
+            self.labels[key] = tuple(x for x in self.labels.get(key, ()) if x != OPT_IN_LABEL)
+            self.log.info("permit consumed", pr=key, label=OPT_IN_LABEL)
+
     def _run(self, key: str, url: str, head: str = "", meta=None) -> None:
         slug = key.rsplit("#", 1)[0]
         try:
@@ -671,6 +699,7 @@ class Watcher:
             o, r, n = parse_pr_url(url)
             self.names[key] = sandbox_name(f"{o}/{r}", n, head, self.cfg.sandbox_prefix)
             self._label(key, "reviewing")
+            self._consume_permit(key, meta)
             self._status(key, head, RUNNING_CONTEXT, "pending", "running")
             self._request_owner(key, meta, head)  # once per started review; never raises
             out = self.review(self.cfg, self.deps, url, self.log)

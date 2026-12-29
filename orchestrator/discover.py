@@ -2,7 +2,7 @@
 
 Rules, as in tools/pr-autoreview.ps1 and the design's "Detect": open, not archived, reviewable (`github.reviewable`: `agent/done`, draft or ready, or no `agent/*` label and not draft), in an allowed owner, not labelled
 `review-dismissed`, and ANY of: authored by one of ORCH_AUTHOR_LOGINS, or labelled
-`automated-review` (a review request does not make a PR a candidate; ORCH_REVIEW_REQUESTED_LOGIN only sets who is asked when a review starts). One search query per rule per owner (`GET /search/issues` with `advanced_search=true`, 100 per page), unioned and deduplicated. The per-PR decision
+`automated-review` (a one-head permit: the Watcher removes the label when a review starts, so a later push needs it added again; a review request does not make a PR a candidate; ORCH_REVIEW_REQUESTED_LOGIN only sets who is asked when a review starts). One search query per rule per owner (`GET /search/issues` with `advanced_search=true`, 100 per page), unioned and deduplicated. The per-PR decision
 (already reviewed, failed, error label, ...) stays in worklist.Watcher; this module only produces URLs, bottom-of-stack first.
 
 Search is rate limited (30 requests per minute, resource `search`), so results are cached for `interval_s` between ticks; a failed refresh keeps

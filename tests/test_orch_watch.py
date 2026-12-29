@@ -44,10 +44,11 @@ class FakeGH:
     def __init__(self):
         self.meta, self.reviewed, self.fail = {}, set(), set()
         self.writes, self.label_fail = [], False
+        self.removed, self.remove_fail = [], ""  # remove_label calls; remove_fail: failure text
         self.statuses, self.status_fail, self.status_reads = {}, "", 0  # (sha, context) -> (state, description); status_fail: failure text
 
-    def set(self, n, sha="s1", state="open", draft=False, labels=()):
-        self.meta[n] = PRMeta("o", "r", n, sha, "main", "t", "b", state, draft, "o/r", U % n, tuple(labels))
+    def set(self, n, sha="s1", state="open", draft=False, labels=(), author="bot"):
+        self.meta[n] = PRMeta("o", "r", n, sha, "main", "t", "b", state, draft, "o/r", U % n, tuple(labels), author)
 
     def pr_meta(self, owner, repo, n, step="clone"):
         if n in self.fail:
@@ -62,6 +63,13 @@ class FakeGH:
         keep = [x for x in current if not x.startswith("automated-review/")]
         self.meta[n] = dataclasses.replace(self.meta[n], labels=tuple(keep + ["automated-review/" + state]))
         return self.meta[n].labels, ""
+
+    def remove_label(self, owner, repo, n, name):
+        self.removed.append((n, name))
+        if self.remove_fail:
+            return self.remove_fail
+        self.meta[n] = dataclasses.replace(self.meta[n], labels=tuple(x for x in self.meta[n].labels if x != name))
+        return ""
 
     def review_at_head(self, owner, repo, n, sha, step="post", login=""):
         return "COMMENTED" if (n, sha) in self.reviewed else None
