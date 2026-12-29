@@ -172,6 +172,24 @@ class Tokens(unittest.TestCase):
         p2.token("o", None)
         self.assertEqual(p2.selection("o"), "")
 
+    def test_mint_logs_granted_permissions_never_the_token(self):
+        class A(FakeApi):
+            def __call__(self, url, headers, method=None, data=None, timeout=60):
+                st, body = super().__call__(url, headers, method, data)
+                if url.endswith("/access_tokens"):
+                    d = json.loads(body)
+                    d.update(permissions={"contents": "write", "pull_requests": "write", "bad key!": "write", "issues": "x"}, repository_selection="all")
+                    body = json.dumps(d).encode()
+                return st, body
+        clock = Clock()
+        p, _, _ = self.mk(clock=clock, api=A(clock))
+        got = []
+        p.on_info = lambda msg, **f: got.append((msg, f))
+        tok = p.token("o", "r")
+        self.assertEqual(got, [("installation token minted", {"owner": "o", "installation_id": "42", "repository_selection": "all",
+                                                              "permissions": {"contents": "write", "pull_requests": "write"}})])
+        self.assertNotIn(tok, json.dumps(got))
+
     def test_every_minted_token_is_registered_with_the_scanner(self):
         sc = Scanner([])
         p, clock, api = self.mk(scanner=sc)

@@ -106,6 +106,12 @@ class Rest(unittest.TestCase):
         self.assertTrue(self.gh(403, b'{"message":"Forbidden","errors":[{"message":"other"}]}').mark_ready("o", "x").endswith(": Forbidden"))
         self.assertTrue(self.gh(200, b'{"errors":"x"}').mark_ready("o", "x").endswith("answered 200"))
 
+    def test_accepted_permissions_header_is_added_when_present(self):
+        from orchestrator.github import _body
+        body = _body(b'{"errors":[{"message":"Resource not accessible by integration"}]}', {"X-Accepted-GitHub-Permissions": "pull_requests=write"})
+        self.assertTrue(self.gh(200, body).mark_ready("o", "x").endswith("integration (X-Accepted-GitHub-Permissions: pull_requests=write)"))
+        self.assertNotIn("X-Accepted", self.gh(200, _body(b'{"errors":[{"message":"m"}]}', {})).mark_ready("o", "x"))
+
     def test_pr_meta_reads_node_id(self):
         pull = {"head": {"sha": "s", "repo": None}, "base": {"ref": "main"}, "state": "open", "node_id": "PR_x", "labels": []}
         self.assertEqual(self.gh(body=json.dumps(pull).encode()).pr_meta("o", "r", 7).node_id, "PR_x")

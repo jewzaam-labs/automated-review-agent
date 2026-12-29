@@ -337,7 +337,12 @@ class GitHub:
             errors = None
         if status == 200 and not errors:
             return ""
-        return f"POST /graphql markPullRequestReadyForReview answered {status}{_message(body)}"
+        need = ""
+        try:  # GitHub names the permissions the endpoint wants; GraphQL may omit it
+            need = " ".join(str(body.headers.get("X-Accepted-GitHub-Permissions") or "").split())[:200]
+        except AttributeError:
+            pass
+        return f"POST /graphql markPullRequestReadyForReview answered {status}{_message(body)}" + (f" (X-Accepted-GitHub-Permissions: {need})" if need else "")
 
     def review_by_run(self, owner, repo, number, sha, tag: str, step: str = "post"):
         """(state, author login) of the Bot review at sha carrying the marker and OUR run tag (the plugin's `(run <run_id>)`), or None.
