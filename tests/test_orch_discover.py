@@ -33,7 +33,7 @@ class FakeSearchGH:
         self.leak_owner = False  # answer even for PRs outside the queried owner (the code must still drop them)
 
     def add(self, owner, repo, n, **kw):
-        d = dict(owner=owner, repo=repo, n=n, draft=False, archived=False, labels=(), requested=(), author="someone", head=f"b{n}", base="main",
+        d = dict(owner=owner, repo=repo, n=n, draft=False, archived=False, labels=(), reviewed=(), requested=(), author="someone", head=f"b{n}", base="main",
                  head_repo=f"{owner}/{repo}")
         d.update(kw)
         self.prs.append(d)
@@ -91,7 +91,10 @@ class FakeSearchGH:
             if k == "repo":
                 return f"{p['owner']}/{p['repo']}".lower() == v.lower()
             if k == "label":
+                assert v != "automated-review", "the label no longer permits"
                 return v in p["labels"]
+            if k == "reviewed-by":
+                return v in p["reviewed"]
             if k == "review-requested":
                 raise AssertionError("discovery must not search by review request")
             if k == "author":
@@ -114,8 +117,8 @@ class Base(unittest.TestCase):
         self.now = [0.0]
         self.buf = io.StringIO()
 
-    def disc(self, owners=("o",), authors=(), interval_s=120.0, app_mode=False):
-        return Discovery(self.gh, owners, authors, interval_s, clock=lambda: self.now[0], log=Log(Scanner([]), self.buf), app_mode=app_mode)
+    def disc(self, owners=("o",), authors=(), interval_s=120.0, app_mode=False, permits=("rev",)):
+        return Discovery(self.gh, owners, authors, interval_s, clock=lambda: self.now[0], log=Log(Scanner([]), self.buf), app_mode=app_mode, permits=permits)
 
     def urls(self, d):
         return d.urls()[0]
@@ -129,8 +132,8 @@ class InstallationRepos(Base):
 
     def test_selected_repos_filter_and_count(self):
         self.gh.installs, self.gh.selection = {"o": ["O/in"]}, {"o": "all"}  # case-insensitive; "all" searches user:o, so the guard does the dropping
-        self.gh.add("o", "in", 1, labels=("automated-review",), requested=("rev",))
-        self.gh.add("o", "out", 2, labels=("automated-review",), requested=("rev",))
+        self.gh.add("o", "in", 1, reviewed=("rev",), requested=("rev",))
+        self.gh.add("o", "out", 2, reviewed=("rev",), requested=("rev",))
         d = self.disc(app_mode=True)
         self.assertEqual(self.urls(d), [UF % ("o", "in", 1)])
         self.assertEqual(self.msgs("discovered")[0]["outside_installation"], 1)
@@ -139,39 +142,39 @@ class InstallationRepos(Base):
     def test_two_owners_with_different_sets(self):
         self.gh.installs = {"a": ["a/x"], "b": ["b/y", "b/z"]}
         for o, r in (("a", "x"), ("a", "y"), ("b", "x"), ("b", "y"), ("b", "z")):
-            self.gh.add(o, r, 1, labels=("automated-review",))
+            self.gh.add(o, r, 1, reviewed=("rev",))
         self.assertEqual(self.urls(self.disc(owners=("a", "b"), app_mode=True)),
                          [UF % ("a", "x", 1), UF % ("b", "y", 1), UF % ("b", "z", 1)])
 
     def test_list_failure_keeps_previous_results_and_reports(self):
         self.gh.installs = {"o": ["o/r"]}
-        self.gh.add("o", "r", 1, labels=("automated-review",))
+        self.gh.add("o", "r", 1, reviewed=("rev",))
         d = self.disc(app_mode=True)
         d.urls()
         self.now[0] += 121
         self.gh.fail_install = True
-        self.gh.add("o", "other", 2, labels=("automated-review",))
+        self.gh.add("o", "other", 2, reviewed=("rev",))
         urls, err, fresh = d.urls()
         self.assertEqual((urls, fresh, err.step), ([UF % ("o", "r", 1)], True, "search"))  # never falls back to all repos
 
     def test_first_list_failure_is_empty(self):
         self.gh.fail_install = True
-        self.gh.add("o", "r", 1, labels=("automated-review",))
+        self.gh.add("o", "r", 1, reviewed=("rev",))
         urls, err, _ = self.disc(app_mode=True).urls()
         self.assertEqual((urls, err is not None), ([], True))
 
     def test_installation_pagination(self):
         names = [f"o/r{i}" for i in range(150)]
         self.gh.installs = {"o": names}
-        self.gh.add("o", "r149", 1, labels=("automated-review",))  # on page 2 of the listing
-        self.gh.add("o", "nope", 2, labels=("automated-review",))
+        self.gh.add("o", "r149", 1, reviewed=("rev",))  # on page 2 of the listing
+        self.gh.add("o", "nope", 2, reviewed=("rev",))
         self.assertEqual(self.urls(self.disc(app_mode=True)), [UF % ("o", "r149", 1)])
         self.assertEqual([c for c in self.gh.calls if c.startswith("/installation")],
                          ["/installation/repositories?per_page=100&page=1", "/installation/repositories?per_page=100&page=2"])
 
     def test_exactly_1000_repositories_is_complete_and_1001_fails(self):
         self.gh.installs = {"o": [f"o/r{i}" for i in range(1000)]}
-        self.gh.add("o", "r999", 1, labels=("automated-review",))
+        self.gh.add("o", "r999", 1, reviewed=("rev",))
         urls, err, _ = self.disc(app_mode=True).urls()
         self.assertEqual((urls, err), ([UF % ("o", "r999", 1)], None))
         self.assertEqual(len([c for c in self.gh.calls if c.startswith("/installation")]), 10)
@@ -181,23 +184,23 @@ class InstallationRepos(Base):
 
     def test_selected_queries_carry_repo_qualifiers_not_user(self):
         self.gh.installs = {"o": ["O/in", "o/in2"]}
-        self.gh.add("o", "in", 1, labels=("automated-review",))
-        self.gh.add("o", "out", 2, labels=("automated-review",))
+        self.gh.add("o", "in", 1, reviewed=("rev",))
+        self.gh.add("o", "out", 2, reviewed=("rev",))
         self.assertEqual(self.urls(self.disc(app_mode=True)), [UF % ("o", "in", 1)])
-        self.assertEqual(self.gh.queries[0].split()[-4:], ["(repo:o/in", "OR", "repo:o/in2)", "label:automated-review"])
+        self.assertEqual(self.gh.queries[0].split()[-4:], ["(repo:o/in", "OR", "repo:o/in2)", "reviewed-by:rev"])
         self.assertFalse([q for q in self.gh.queries if "user:" in q])
         self.assertEqual(self.msgs("discovered")[0]["outside_installation"], 0)
 
     def test_all_selection_keeps_user_qualifier(self):
         self.gh.installs, self.gh.selection = {"o": ["o/in"]}, {"o": "all"}
-        self.gh.add("o", "new", 1, labels=("automated-review",))
+        self.gh.add("o", "new", 1, reviewed=("rev",))
         self.assertEqual(self.urls(self.disc(app_mode=True)), [])  # the membership guard still applies
         self.assertTrue(self.gh.queries and all("user:o" in q.split() and "repo:" not in q for q in self.gh.queries))
         self.assertEqual(self.msgs("discovered")[0]["outside_installation"], 1)
 
     def test_installation_object_selected_beats_a_listing_without_the_field(self):
         self.gh.installs, self.gh.selection, self.gh.inst_selection = {"o": ["o/in"]}, {"o": None}, {"o": "selected"}
-        self.gh.add("o", "in", 1, labels=("automated-review",))
+        self.gh.add("o", "in", 1, reviewed=("rev",))
         self.assertEqual(self.urls(self.disc(app_mode=True)), [UF % ("o", "in", 1)])
         self.assertTrue(self.gh.queries and all("repo:o/in" in q.split() and "user:o" not in q.split() for q in self.gh.queries))
 
@@ -208,7 +211,7 @@ class InstallationRepos(Base):
 
     def test_unknown_selection_behaves_as_selected(self):
         self.gh.installs, self.gh.selection = {"o": ["o/in"]}, {"o": None}
-        self.gh.add("o", "in", 1, labels=("automated-review",))
+        self.gh.add("o", "in", 1, reviewed=("rev",))
         self.assertEqual(self.urls(self.disc(app_mode=True)), [UF % ("o", "in", 1)])
         self.assertFalse([q for q in self.gh.queries if "user:" in q])
         self.assertEqual(self.msgs("discovered")[0]["installations"], "o:selected:1")
@@ -230,7 +233,7 @@ class InstallationRepos(Base):
     def test_chunking_at_the_length_limit(self):
         self.gh.installs = {"o": [f"o/repo-number-{i:03d}" for i in range(200)]}
         for i in (0, 99, 199):
-            self.gh.add("o", f"repo-number-{i:03d}", i + 1, labels=("automated-review",))
+            self.gh.add("o", f"repo-number-{i:03d}", i + 1, reviewed=("rev",))
         got = self.urls(self.disc(app_mode=True))
         self.assertEqual(got, [UF % ("o", f"repo-number-{i:03d}", i + 1) for i in (0, 99, 199)])
         self.assertGreater(len(self.gh.queries), 2)
@@ -240,7 +243,7 @@ class InstallationRepos(Base):
 
     def test_zero_selected_repositories_search_nothing(self):
         self.gh.installs = {"o": []}
-        self.gh.add("o", "r", 1, labels=("automated-review",))
+        self.gh.add("o", "r", 1, reviewed=("rev",))
         urls, err, _ = self.disc(app_mode=True).urls()
         self.assertEqual((urls, err, self.gh.queries), ([], None, []))
 
@@ -252,7 +255,7 @@ class InstallationRepos(Base):
         self.assertFalse([q for q in self.gh.queries if "evil" in q or "p/other" in q])
 
     def test_pat_mode_is_unfiltered(self):
-        self.gh.add("o", "any", 1, labels=("automated-review",))
+        self.gh.add("o", "any", 1, reviewed=("rev",))
         self.assertEqual(self.urls(self.disc()), [UF % ("o", "any", 1)])
         self.assertFalse([c for c in self.gh.calls if c.startswith("/installation")])
         self.assertNotIn("outside_installation", self.msgs("discovered")[0])
@@ -262,20 +265,20 @@ class Rules(Base):
     def test_each_rule_alone(self):
         self.gh.add("o", "r", 1, requested=("rev",))  # review requested only: not a rule
         self.gh.add("o", "r", 2, author="bot")
-        self.gh.add("o", "r", 3, labels=("automated-review",))
+        self.gh.add("o", "r", 3, reviewed=("rev",))
         self.gh.add("o", "r", 4, author="dependabot[bot]")
         self.gh.add("o", "r", 5)  # matches nothing
         self.assertEqual(self.urls(self.disc(authors=("bot",))), [UF % ("o", "r", 2), UF % ("o", "r", 3)])
         self.assertEqual(self.urls(self.disc(authors=(author_term("dependabot[bot]"),))), [UF % ("o", "r", 3), UF % ("o", "r", 4)])
-        self.assertEqual(self.urls(self.disc()), [UF % ("o", "r", 3)])  # the label rule is always on
+        self.assertEqual(self.urls(self.disc()), [UF % ("o", "r", 3)])  # the permit-login rule is always on
 
-    def test_review_request_alone_is_not_discovered_label_is(self):
+    def test_review_request_alone_is_not_discovered_reviewed_by_is(self):
         self.gh.add("o", "r", 1, requested=("rev",))
-        self.gh.add("o", "r", 2, requested=("rev",), labels=("automated-review",))
+        self.gh.add("o", "r", 2, requested=("rev",), reviewed=("rev",))
         self.assertEqual(self.urls(self.disc(authors=("bot",))), [UF % ("o", "r", 2)])
 
     def test_union_dedup_and_order_by_number(self):
-        self.gh.add("o", "r", 2, requested=("rev",), author="bot", labels=("automated-review",))
+        self.gh.add("o", "r", 2, requested=("rev",), author="bot", reviewed=("rev",))
         self.gh.add("o", "r", 1, author="bot")
         self.gh.add("o", "s", 7, author="bot")
         got = self.urls(self.disc(authors=("bot",)))
@@ -292,32 +295,32 @@ class Rules(Base):
         self.assertIn("author:app/dependabot", {t for q in self.gh.queries for t in q.split()})
 
     def test_filters(self):
-        self.gh.add("o", "r", 1, labels=("automated-review", "review-dismissed"))
-        self.gh.add("o", "r", 2, labels=("automated-review",), draft=True)
-        self.gh.add("o", "r", 6, labels=("automated-review", "automated-review/skipped"))
-        self.gh.add("o", "r", 3, labels=("automated-review",), archived=True)
-        self.gh.add("o", "r", 4, labels=("automated-review",))
-        self.gh.add("evil", "r", 5, labels=("automated-review",))
+        self.gh.add("o", "r", 1, reviewed=("rev",), labels=("review-dismissed",))
+        self.gh.add("o", "r", 2, reviewed=("rev",), draft=True)
+        self.gh.add("o", "r", 6, reviewed=("rev",), labels=("automated-review/skipped",))
+        self.gh.add("o", "r", 3, reviewed=("rev",), archived=True)
+        self.gh.add("o", "r", 4, reviewed=("rev",))
+        self.gh.add("evil", "r", 5, reviewed=("rev",))
         self.assertEqual(self.urls(self.disc()), [UF % ("o", "r", 4)])
 
     def test_agent_labels_one_query(self):
         done, cases = ("agent/done",), {}
-        for n, kw in enumerate((dict(labels=("automated-review",) + done, draft=True), dict(labels=("automated-review",) + done),
-                                dict(labels=("automated-review", "agent/working")), dict(labels=("automated-review", "agent/question")),
-                                dict(labels=("automated-review", "agent/done", "agent/working")), dict(labels=("automated-review", "agent/bogus")),
-                                dict(labels=("automated-review",), draft=True), dict(labels=("automated-review",))), 1):
+        for n, kw in enumerate((dict(reviewed=("rev",), labels=done, draft=True), dict(reviewed=("rev",), labels=done),
+                                dict(reviewed=("rev",), labels=("agent/working",)), dict(reviewed=("rev",), labels=("agent/question",)),
+                                dict(reviewed=("rev",), labels=("agent/done", "agent/working")), dict(reviewed=("rev",), labels=("agent/bogus",)),
+                                dict(reviewed=("rev",), draft=True), dict(reviewed=("rev",))), 1):
             self.gh.add("o", "r", n, **kw)
         self.assertEqual(self.urls(self.disc()), [UF % ("o", "r", n) for n in (1, 2, 8)])  # done (draft or ready) and the plain ready PR, once each
         qs = self.gh.queries
         self.assertEqual(len(qs), 1)
         self.assertIn("(draft:false OR label:agent/done)", qs[0])
-        self.assertTrue({"-label:agent/working", "-label:agent/question", "is:pr", "is:open", "archived:false", "-label:review-dismissed", "-label:automated-review/skipped", "user:o", "label:automated-review"} <= set(qs[0].split()))
+        self.assertTrue({"-label:agent/working", "-label:agent/question", "is:pr", "is:open", "archived:false", "-label:review-dismissed", "-label:automated-review/skipped", "user:o", "reviewed-by:rev"} <= set(qs[0].split()))
         self.assertEqual(len(self.msgs("unusable agent labels, treated as not reviewable")), 1)  # the unknown label passes the query; agent/working+done does not
 
     def test_multi_repo_scope_is_an_or_group_with_advanced_search(self):
         self.gh.installs = {"o": ["o/a", "o/b"]}
-        self.gh.add("o", "a", 1, labels=("automated-review",))
-        self.gh.add("o", "b", 2, labels=("automated-review",))
+        self.gh.add("o", "a", 1, reviewed=("rev",))
+        self.gh.add("o", "b", 2, reviewed=("rev",))
         self.assertEqual(self.urls(self.disc(app_mode=True)), [UF % ("o", "a", 1), UF % ("o", "b", 2)])
         self.assertIn("(repo:o/a OR repo:o/b)", self.gh.queries[0])
         self.assertTrue(self.gh.advanced and all(self.gh.advanced))
@@ -325,13 +328,13 @@ class Rules(Base):
 
     def test_owner_check_after_the_search(self):
         self.gh.leak_owner = True
-        self.gh.add("evil", "r", 5, labels=("automated-review",))
-        self.gh.add("O", "r", 6, labels=("automated-review",))  # owner case differs from the allowlist entry: allowed
+        self.gh.add("evil", "r", 5, reviewed=("rev",))
+        self.gh.add("O", "r", 6, reviewed=("rev",))  # owner case differs from the allowlist entry: allowed
         self.assertEqual(self.urls(self.disc(owners=("o",))), [UF % ("O", "r", 6)])
 
     def test_pagination(self):
         for n in range(1, 251):
-            self.gh.add("o", "r", n, labels=("automated-review",))
+            self.gh.add("o", "r", n, reviewed=("rev",))
         got = self.urls(self.disc())
         self.assertEqual(len(got), 250)
         self.assertEqual(len(self.gh.queries), 3)
@@ -339,18 +342,27 @@ class Rules(Base):
 
     def test_cap_warning(self):
         for n in range(1, 1100):
-            self.gh.add("o", "r", n, labels=("automated-review",))
+            self.gh.add("o", "r", n, reviewed=("rev",))
         got = self.urls(self.disc())
         self.assertEqual(len(got), 1000)
         self.assertEqual(len(self.msgs("search hit the 1000 result cap, later PRs are not listed")), 1)
 
-    def test_no_rules_warns_once_and_finds_only_labelled(self):
-        d = self.disc()
+    def test_no_rules_warns_once_and_finds_nothing(self):
+        self.gh.add("o", "r", 1, reviewed=("rev",), labels=("automated-review",))
+        d = self.disc(permits=())
         d.urls()
         self.now[0] += 500
         d.urls()
-        self.assertEqual([m["level"] for m in self.msgs("discovery has no author logins: only PRs labelled `automated-review` are found (ORCH_AUTHOR_LOGINS)")], ["warning"])
+        self.assertEqual([m["level"] for m in self.msgs("discovery has no rules: nothing is found (ORCH_AUTHOR_LOGINS, ORCH_PERMIT_LOGINS)")], ["warning"])
+        self.assertEqual((d.urls()[0], self.gh.queries), ([], []))
+
+    def test_permit_logins_are_reviewed_by_rules_and_the_label_is_not_one(self):
+        self.gh.add("o", "r", 1, labels=("automated-review",))
+        d = self.disc(authors=("bot",), permits=("Rev", "app/helper"))
         self.assertEqual(d.urls()[0], [])
+        terms = {t for q in self.gh.queries for t in q.split()}
+        self.assertTrue({"author:bot", "reviewed-by:Rev", "reviewed-by:helper"} <= terms)
+        self.assertFalse([t for t in terms if t.startswith("label:automated-review") and t != "label:automated-review/skipped" and not t.startswith("-")])
 
     def test_bad_names(self):
         for owners in (("o x",), ("o label:x",), (), ("-",), ("a/b",)):
@@ -366,12 +378,12 @@ class Rules(Base):
 
 class Cache(Base):
     def test_interval(self):
-        self.gh.add("o", "r", 1, labels=("automated-review",))
+        self.gh.add("o", "r", 1, reviewed=("rev",))
         d = self.disc(interval_s=120)
         self.assertEqual(d.urls()[2], True)
         calls = len(self.gh.calls)
         self.now[0] += 119
-        self.gh.add("o", "r", 2, labels=("automated-review",))
+        self.gh.add("o", "r", 2, reviewed=("rev",))
         urls, err, fresh = d.urls()
         self.assertEqual((urls, err, fresh, len(self.gh.calls)), ([UF % ("o", "r", 1)], None, False, calls))
         self.now[0] += 2
@@ -379,7 +391,7 @@ class Cache(Base):
         self.assertEqual((len(urls), err, fresh), (2, None, True))
 
     def test_failed_refresh_keeps_the_previous_list(self):
-        self.gh.add("o", "r", 1, labels=("automated-review",))
+        self.gh.add("o", "r", 1, reviewed=("rev",))
         d = self.disc(interval_s=120)
         d.urls()
         self.now[0] += 121
@@ -402,7 +414,7 @@ class Cache(Base):
 
     def test_one_failing_page_fails_the_refresh_whole(self):
         for n in range(1, 151):
-            self.gh.add("o", "r", n, labels=("automated-review",))
+            self.gh.add("o", "r", n, reviewed=("rev",))
         d = self.disc()
         d.urls()
         real = self.gh.get
@@ -418,7 +430,7 @@ class Cache(Base):
         self.assertIsNotNone(err)
 
     def test_incomplete_results_is_a_failure(self):
-        self.gh.add("o", "r", 1, labels=("automated-review",))
+        self.gh.add("o", "r", 1, reviewed=("rev",))
         self.gh.incomplete = True
         urls, err, _ = self.disc().urls()
         self.assertEqual((urls, err.reason), ([], "github_api_error"))
@@ -427,7 +439,7 @@ class Cache(Base):
 class Order(Base):
     def stack(self):
         for n, head, base in ((5, "a", "main"), (3, "b", "a"), (4, "c", "b"), (9, "z", "main"), (2, "y", "main")):
-            self.gh.add("o", "r", n, labels=("automated-review",), head=head, base=base)
+            self.gh.add("o", "r", n, reviewed=("rev",), head=head, base=base)
 
     def test_bottom_first_within_a_stack_then_number(self):
         self.stack()
@@ -435,14 +447,14 @@ class Order(Base):
         self.assertEqual([int(u.rsplit("/", 1)[1]) for u in self.urls(self.disc())], [2, 5, 3, 4, 9])
 
     def test_fork_branch_and_unlisted_parent_are_no_stack(self):
-        self.gh.add("o", "r", 1, labels=("automated-review",), head="a", head_repo="fork/r")
-        self.gh.add("o", "r", 2, labels=("automated-review",), head="b", base="a")
-        self.gh.add("o", "r", 3, labels=("automated-review",), head="c", base="gone")
+        self.gh.add("o", "r", 1, reviewed=("rev",), head="a", head_repo="fork/r")
+        self.gh.add("o", "r", 2, reviewed=("rev",), head="b", base="a")
+        self.gh.add("o", "r", 3, reviewed=("rev",), head="c", base="gone")
         self.assertEqual([int(u.rsplit("/", 1)[1]) for u in self.urls(self.disc())], [1, 2, 3])
 
     def test_cycle_does_not_loop(self):
-        self.gh.add("o", "r", 1, labels=("automated-review",), head="a", base="b")
-        self.gh.add("o", "r", 2, labels=("automated-review",), head="b", base="a")
+        self.gh.add("o", "r", 1, reviewed=("rev",), head="a", base="b")
+        self.gh.add("o", "r", 2, reviewed=("rev",), head="b", base="a")
         self.assertEqual(len(self.urls(self.disc())), 2)
 
     def test_lookup_failure_falls_back_to_number_order(self):
@@ -454,14 +466,14 @@ class Order(Base):
         self.assertEqual(len(self.msgs("stack order unavailable, PR number order")), 1)
 
     def test_single_candidate_repo_needs_no_lookup(self):
-        self.gh.add("o", "r", 1, labels=("automated-review",))
-        self.gh.add("o", "s", 1, labels=("automated-review",))
+        self.gh.add("o", "r", 1, reviewed=("rev",))
+        self.gh.add("o", "s", 1, reviewed=("rev",))
         self.urls(self.disc())
         self.assertEqual([c for c in self.gh.calls if "/pulls?" in c], [])
 
     def test_repos_sorted_and_deterministic(self):
-        self.gh.add("o", "b", 1, labels=("automated-review",))
-        self.gh.add("o", "a", 9, labels=("automated-review",))
+        self.gh.add("o", "b", 1, reviewed=("rev",))
+        self.gh.add("o", "a", 9, reviewed=("rev",))
         first = self.urls(self.disc())
         self.assertEqual(first, [UF % ("o", "a", 9), UF % ("o", "b", 1)])
         self.assertEqual(first, self.urls(self.disc()))
@@ -605,6 +617,14 @@ class Env(unittest.TestCase):
         rc, _, seen = self.run_cli({"ORCH_DISCOVERY": "search", "ORCH_WATCH_FILE": "/c/prs.txt"}, ["--watch", "/c/prs.txt"])
         self.assertEqual((rc, seen["path"], seen["discovery"] is not None), (0, "", True))
 
+    def test_permit_logins_default_to_the_review_request_login(self):
+        _, _, seen = self.run_cli({"ORCH_DISCOVERY": "search", "ORCH_REVIEW_REQUESTED_LOGIN": "jewzaam"})
+        self.assertEqual(seen["discovery"].permits, ("jewzaam",))
+        _, _, seen = self.run_cli({"ORCH_DISCOVERY": "search", "ORCH_REVIEW_REQUESTED_LOGIN": "jewzaam", "ORCH_PERMIT_LOGINS": "a,b"})
+        self.assertEqual(seen["discovery"].permits, ("a", "b"))
+        _, _, seen = self.run_cli({"ORCH_DISCOVERY": "search"})
+        self.assertEqual(seen["discovery"].permits, ())
+
     def test_both_keeps_the_file(self):
         rc, _, seen = self.run_cli({"ORCH_DISCOVERY": "both", "ORCH_WATCH_FILE": "/c/prs.txt", "ORCH_SEARCH_INTERVAL_S": "300"})
         self.assertEqual((rc, seen["path"], seen["discovery"].interval_s), (0, "/c/prs.txt", 300.0))
@@ -614,6 +634,7 @@ class Env(unittest.TestCase):
                           ({"ORCH_DISCOVERY": "search", "ORCH_ALLOWED_OWNERS": "ok,bad owner"}, "ORCH_ALLOWED_OWNERS"),
                           ({"ORCH_DISCOVERY": "search", "ORCH_ALLOWED_OWNERS": "o label:x"}, "ORCH_ALLOWED_OWNERS"),
                           ({"ORCH_DISCOVERY": "search", "ORCH_AUTHOR_LOGINS": "a,b c"}, "ORCH_AUTHOR_LOGINS"),
+                          ({"ORCH_DISCOVERY": "search", "ORCH_PERMIT_LOGINS": "a,b c"}, "ORCH_PERMIT_LOGINS"),
                           ({"ORCH_DISCOVERY": "search", "ORCH_REVIEW_REQUESTED_LOGIN": "x:y"}, "ORCH_REVIEW_REQUESTED_LOGIN"),
                           ({"ORCH_DISCOVERY": "search", "ORCH_SEARCH_INTERVAL_S": "2"}, "ORCH_SEARCH_INTERVAL_S"),
                           ({"ORCH_DISCOVERY": "search", "ORCH_SEARCH_INTERVAL_S": "soon"}, "ORCH_SEARCH_INTERVAL_S")):
@@ -625,7 +646,7 @@ class Env(unittest.TestCase):
     def test_empty_rules_start_and_warn_once(self):
         rc, out, seen = self.run_cli({"ORCH_DISCOVERY": "search"})
         self.assertEqual(rc, 0)
-        self.assertEqual(out.count("discovery has no author logins"), 1)
+        self.assertEqual(out.count("discovery has no rules"), 1)
 
     def test_one_shot_pr_stays_one_shot_in_search_mode(self):
         rc, out, seen = self.run_cli({"ORCH_DISCOVERY": "search"}, ["--pr", "https://example.com/x"])

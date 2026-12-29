@@ -156,6 +156,22 @@ def _message(body) -> str:
     return ": " + " ".join(str(msg).split())[:200] if msg else ""
 
 
+PERMIT_LINE = "/autoreview"
+
+
+def permit_state(reviews, sha, logins) -> str:
+    """"head" when a review by one of `logins` has a line that is exactly `/autoreview` (trimmed, any case) and `commit_id` == sha (GitHub sets it
+    to the head at submission, so a later push is never covered); "other" when only reviews at another head have it; else "none"."""
+    who, state = {bare_login(x) for x in logins}, "none"
+    for r in reviews:
+        if bare_login((r.get("user") or {}).get("login")) in who and str(r.get("state")).upper() != "PENDING" \
+                and any(ln.strip().lower() == PERMIT_LINE for ln in str(r.get("body") or "").splitlines()):
+            if r.get("commit_id") == sha:
+                return "head"
+            state = "other"
+    return state
+
+
 class GitHub:
     def __init__(self, token: str, http=urllib_http, api="https://api.github.com", tokens=None, identity=None):
         """tokens: an appauth provider (token(owner, repo, step), login()); without it `token` is the static PAT. Either way the Authorization
@@ -256,12 +272,6 @@ class GitHub:
             have.remove(name)
         return tuple(have), ""
 
-    def remove_label(self, owner: str, repo: str, number: int, name: str) -> str:
-        """DELETE one label from the PR (404 = already gone). Returns "" or the failure text; never raises."""
-        path = f"/repos/{owner}/{repo}/issues/{number}/labels/{urllib.parse.quote(name, safe='')}"
-        status, body = self._write("DELETE", path)
-        return "" if status in (200, 204, 404) else f"DELETE {path.rsplit('/', 1)[0]}/<label> answered {status}{_message(body)}"
-
     def set_status(self, owner: str, repo: str, sha: str, context: str, state: str, description: str = "") -> str:
         """Commit status `context` on sha (needs statuses: write). Returns "" or the failure text; never raises."""
         path = f"/repos/{owner}/{repo}/statuses/{sha}"
@@ -320,6 +330,10 @@ class GitHub:
             if bare_login((r.get("user") or {}).get("login")) == me and self._done_at(r, sha):
                 return str(r["state"]).upper()
         return None
+
+    def permit_state(self, owner, repo, number, sha, logins, step: str = "clone") -> str:
+        """`permit_state` of this PR's reviews for the maintainer logins: one GET per 100 reviews. Raises StepError like get()."""
+        return permit_state(self._reviews(owner, repo, number, step), sha, logins)
 
     def reviewed_at(self, owner, repo, number, sha, login: str, step: str = "post") -> bool:
         """Whether `login` has any submitted review (approved, changes requested, commented) at sha (one GET per 100 reviews). Raises StepError like get()."""

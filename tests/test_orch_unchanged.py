@@ -124,8 +124,8 @@ class Unchanged(WatcherModes):
 
 class StackCache(DiscBase):
     def test_rank_reused_while_candidates_unchanged(self):
-        self.gh.add("o", "r", 1, labels=("automated-review",), updated="a")
-        self.gh.add("o", "r", 2, labels=("automated-review",), updated="b", base="b1")
+        self.gh.add("o", "r", 1, reviewed=("rev",), updated="a")
+        self.gh.add("o", "r", 2, reviewed=("rev",), updated="b", base="b1")
         d = self.disc()
         urls = d.urls()[0]
         self.assertEqual(urls, [UF % ("o", "r", 1), UF % ("o", "r", 2)])
@@ -138,14 +138,14 @@ class StackCache(DiscBase):
         self.now[0] += 121
         d.urls()
         self.assertEqual(pulls(), 2)  # a changed updated_at: listed again
-        self.gh.add("o", "r", 3, labels=("automated-review",), updated="d")
+        self.gh.add("o", "r", 3, reviewed=("rev",), updated="d")
         self.now[0] += 121
         d.urls()
         self.assertEqual(pulls(), 3)  # a changed candidate set
 
     def test_no_updated_at_means_no_cache(self):
-        self.gh.add("o", "r", 1, labels=("automated-review",))
-        self.gh.add("o", "r", 2, labels=("automated-review",))
+        self.gh.add("o", "r", 1, reviewed=("rev",))
+        self.gh.add("o", "r", 2, reviewed=("rev",))
         d = self.disc()
         d.urls()
         self.now[0] += 121

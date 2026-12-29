@@ -1,8 +1,8 @@
 """PR discovery by GitHub search (ORCH_DISCOVERY=search|both): the candidate list the Watcher iterates each tick.
 
 Rules, as in tools/pr-autoreview.ps1 and the design's "Detect": open, not archived, reviewable (`github.reviewable`: `agent/done`, draft or ready, or no `agent/*` label and not draft), in an allowed owner, not labelled
-`review-dismissed`, and ANY of: authored by one of ORCH_AUTHOR_LOGINS, or labelled
-`automated-review` (a one-head permit: the Watcher removes the label when a review starts, so a later push needs it added again; a review request does not make a PR a candidate; ORCH_REVIEW_REQUESTED_LOGIN only sets who is asked when a review starts). One search query per rule per owner (`GET /search/issues` with `advanced_search=true`, 100 per page), unioned and deduplicated. The per-PR decision
+`review-dismissed`, and ANY of: authored by one of ORCH_AUTHOR_LOGINS, or reviewed by one of ORCH_PERMIT_LOGINS (`reviewed-by:`; the Watcher then
+requires a review of theirs with a `/autoreview` line at the PR's current head, so a later push needs a new one; a review request does not make a PR a candidate; ORCH_REVIEW_REQUESTED_LOGIN only sets who is asked when a review starts). One search query per rule per owner (`GET /search/issues` with `advanced_search=true`, 100 per page), unioned and deduplicated. The per-PR decision
 (already reviewed, failed, error label, ...) stays in worklist.Watcher; this module only produces URLs, bottom-of-stack first.
 
 Search is rate limited (30 requests per minute, resource `search`), so results are cached for `interval_s` between ticks; a failed refresh keeps
@@ -19,7 +19,6 @@ import urllib.parse
 from .errors import StepError
 from .github import AGENT_DONE, AGENT_QUESTION, AGENT_WORKING, PR_URL, SKIP_LABEL, parse_pr_url, reviewable
 
-OPT_IN_LABEL = "automated-review"
 DISMISS_LABEL = "review-dismissed"
 PER_PAGE, MAX_PAGES = 100, 10  # the search API returns at most 1000 results per query
 FAIL_RETRY_S = 30.0  # after a failed refresh, the next try is this soon at the earliest (or interval_s when that is smaller)
@@ -64,7 +63,7 @@ def parse_logins(text: str, what: str, problems: list):
 
 
 class Discovery:
-    def __init__(self, github, owners, authors=(), interval_s=120.0, clock=time.monotonic, log=None, app_mode=False):
+    def __init__(self, github, owners, authors=(), interval_s=120.0, clock=time.monotonic, log=None, app_mode=False, permits=()):
         self.app_mode = app_mode  # App mode: only repositories the owner's installation can access are listed
         self.gh, self.clock, self.log = github, clock, log
         self.owners = tuple(dict.fromkeys(o.strip() for o in owners if o.strip()))
@@ -73,9 +72,10 @@ class Discovery:
             raise ValueError(f"owners: {bad or 'none'}")
         self.authors = tuple(author_term(a) for a in authors)
         self.interval_s = float(interval_s)
-        self.rules = [("author", f"author:{a}") for a in self.authors] + [("label", f"label:{OPT_IN_LABEL}")]
-        if not self.authors and log:
-            log.warning(f"discovery has no author logins: only PRs labelled `{OPT_IN_LABEL}` are found (ORCH_AUTHOR_LOGINS)")
+        self.permits = tuple(author_term(a) for a in permits)  # maintainers whose `/autoreview` review permits a head (the Watcher checks it)
+        self.rules = [("author", f"author:{a}") for a in self.authors] + [("reviewed", f"reviewed-by:{a.removeprefix('app/')}") for a in self.permits]
+        if not self.rules and log:
+            log.warning("discovery has no rules: nothing is found (ORCH_AUTHOR_LOGINS, ORCH_PERMIT_LOGINS)")
         self._urls, self._err, self._next = [], None, None
         self.updated = {}  # url.lower() -> `updated_at` the search returned for it (as of the last good refresh): lets the Watcher skip unchanged PRs
         self._ranks = {}  # repo -> (sorted (number, updated_at) of its candidates, stack rank): a lookup is reused while those are unchanged
@@ -161,7 +161,7 @@ class Discovery:
                 base = f"is:pr is:open archived:false -label:{DISMISS_LABEL} -label:{SKIP_LABEL} "
                 # agent/done PRs (draft or ready) or ready PRs, minus the ones an agent holds: one query via advanced search OR
                 head = f"{base}-label:{AGENT_WORKING} -label:{AGENT_QUESTION} (draft:false OR label:{AGENT_DONE}) "
-                scopes = self._scopes(owner, repos, selection, MAX_QUERY - len(head) - 1 - max(len(r) for _, r in self.rules))
+                scopes = self._scopes(owner, repos, selection, MAX_QUERY - len(head) - 1 - max((len(r) for _, r in self.rules), default=0))
                 for name, rule in self.rules:
                     for it in (i for sc in scopes for i in self._search(f"{head}{sc} {rule}", owner)):
                         url = str((it or {}).get("html_url") or "").strip() if isinstance(it, dict) and it.get("pull_request") is not None else ""

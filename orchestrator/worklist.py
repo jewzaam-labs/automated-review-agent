@@ -17,7 +17,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .cancel import CancelToken
 from .deadline import Deadline
-from .discover import OPT_IN_LABEL
 from .errors import StepError
 from .github import AGENT_DONE, PR_URL, SKIP_LABEL, STATE_PREFIX, STATES, agent_labels, bare_login, parse_pr_url, reviewable
 from .metrics import Metrics
@@ -30,7 +29,7 @@ from .threads import Threads
 DEFAULT_OWNERS = ("jewzaam", "jewzaam-labs", "thelenorith")
 # The retry policy, in one place. INFRA_REASONS are the platform's fault (usage_limited also holds every new attempt until the reported reset): retried forever with exponential backoff, never remembered.
 # clone_failed mixes a flaky git fetch with deterministic causes: CLONE_TRIES per head (with the same backoff), then remembered.
-# The `automated-review` label permits one head, including that head's retries above, in this process (_permit_head); a new head needs the label again, and the permit is lost on restart.
+# A maintainer's `/autoreview` review permits the head it was submitted at (github.permit_state), including that head's retries above; nothing is consumed, a new head needs a new review.
 # Every other reason is deterministic or expensive: remembered per head in `failed`.
 INFRA_REASONS = ("sandbox_create_failed", "upload_failed", "gateway_unreachable", "github_api_error", "usage_limited")
 CLONE_TRIES = 3
@@ -134,9 +133,7 @@ class Watcher:
         self._readers = set()  # thread idents of this tick's read workers: their finished requests are progress too
         self.at_head = {}    # key -> (head sha, tick number): this account's review at that head was seen on GitHub (re-read every REVIEW_RECHECK ticks)
         self.decided = {}    # key -> (search `updated_at`, clock time) of a stable decision: unchanged and under FULL_PASS_S old, the PR is not read
-        self._permit_head = {}    # key -> head whose `automated-review` permit was consumed: its retries stay permitted
-        self._permit_failed = {}  # key -> head at which removing the label failed: the label then stays, and must not permit another head
-        self._gated = set()  # url.lower() of this tick's discovered PRs that are not explicit watch URLs: only these need the author-or-label permit
+        self._gated = set()  # url.lower() of this tick's discovered PRs that are not explicit watch URLs: only these need the author-or-permit-review rule
         self._upd = {}       # url.lower() -> `updated_at` of this tick's search (discovered PRs only; a PR only in the file has none)
         self.finished = {}   # key -> number of reviews of it that ended in this process (a prefetch older than that is stale)
         self.last_tick = clock()  # liveness: the process counts as alive for a full window after start
@@ -446,16 +443,13 @@ class Watcher:
             return
         self._side("heal", key, ident, self._label(key, "findings" if opened else "ready"))
 
-    def _permitted(self, key: str, meta) -> bool:
-        """Discovery's rule on fresh metadata: authored by a configured author login, or carrying the `automated-review` label (a label whose removal failed at another head is spent)."""
+    def _permit(self, key: str, meta) -> str:
+        """Discovery's rule on fresh metadata: "" when permitted (author listed in ORCH_AUTHOR_LOGINS, or a maintainer's `/autoreview` review at this head), else the skip reason."""
         authors = {a[4:] if a.startswith("app/") else a for a in getattr(self.discovery, "authors", ())}
         if bare_login(meta.author) in {a.lower() for a in authors}:
-            return True
-        if OPT_IN_LABEL not in meta.labels:
-            self._permit_failed.pop(key, None)  # removed (by us later, or by the maintainer): a re-added label is a new permit
-        elif self._permit_failed.get(key, meta.head_sha) != meta.head_sha:
-            return False
-        return self._permit_head.get(key) == meta.head_sha or OPT_IN_LABEL in meta.labels
+            return ""
+        state = self.deps.github.permit_state(meta.owner, meta.repo, meta.number, meta.head_sha, getattr(self.discovery, "permits", ()), "clone")
+        return "" if state == "head" else "permit for another head" if state == "other" else "not opted in"
 
     def _prefetch(self, url: str) -> dict:
         """The GitHub reads _consider would make for this URL, done on a worker thread: no state is changed here. Failures are kept and re-raised
@@ -603,10 +597,9 @@ class Watcher:
             if done and self._upd.get(url.lower()):
                 self.decided[key] = (self._upd[url.lower()], self.clock())
             return
-        if url.lower() in self._gated and not self._permitted(key, meta):
-            # The cached candidate list can still hold a PR whose one-head permit was consumed: it is not eligible for a new head.
-            self.seen.pop(key, None)
-            self.log.info("skipped", url=url, reason="permit not consumed" if key in self._permit_failed else "not opted in", head_sha=meta.head_sha[:7])
+        if url.lower() in self._gated and (why := self._permit(key, meta)):
+            self.seen.pop(key, None)  # the cached candidate list can hold a PR whose permit review is for an older head
+            self.log.info("skipped", url=url, reason=why, head_sha=meta.head_sha[:7])
             return
         first = self.seen.get(key)
         if not first or first[0] not in ("", meta.head_sha):  # no entry, or one from an older real head: the wait starts now
@@ -684,24 +677,6 @@ class Watcher:
             self.log.info("marked ready", pr=key)
         return not fail
 
-    def _consume_permit(self, key: str, meta) -> None:
-        """The `automated-review` label is a one-head permit: removed when a review starts, whoever the author. A failure is a warning only."""
-        if not self.cfg.post or meta is None or OPT_IN_LABEL not in meta.labels:
-            return
-        self._permit_head[key] = meta.head_sha
-        try:
-            fail = self.deps.github.remove_label(*self._split(key), OPT_IN_LABEL)
-        except Exception as e:  # noqa: BLE001
-            fail = f"{type(e).__name__}: {e}"
-        self.metrics.inc("autoreview_permit_consumed_total", repo=key.rsplit("#", 1)[0], result="failed" if fail else "consumed")
-        if fail:
-            self._permit_failed[key] = meta.head_sha
-            self.log.warning("label not removed", step="label_set", pr=key, label=OPT_IN_LABEL, detail=fail)
-        else:
-            self._permit_failed.pop(key, None)
-            self.labels[key] = tuple(x for x in self.labels.get(key, ()) if x != OPT_IN_LABEL)
-            self.log.info("permit consumed", pr=key, label=OPT_IN_LABEL)
-
     def _run(self, key: str, url: str, head: str = "", meta=None) -> None:
         slug = key.rsplit("#", 1)[0]
         try:
@@ -712,7 +687,6 @@ class Watcher:
             o, r, n = parse_pr_url(url)
             self.names[key] = sandbox_name(f"{o}/{r}", n, head, self.cfg.sandbox_prefix)
             self._label(key, "reviewing")
-            self._consume_permit(key, meta)
             self._status(key, head, RUNNING_CONTEXT, "pending", "running")
             self._request_owner(key, meta, head)  # once per started review; never raises
             out = self.review(self.cfg, self.deps, url, self.log)
