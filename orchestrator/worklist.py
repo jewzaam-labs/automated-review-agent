@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .cancel import CancelToken
 from .deadline import Deadline
 from .errors import StepError
-from .github import AGENT_DONE, PR_URL, SKIP_LABEL, STATE_PREFIX, STATES, agent_labels, bare_login, parse_pr_url, reviewable
+from .github import AGENT_DONE, PR_URL, SKIP_LABEL, STATE_PREFIX, STATES, account_matches, agent_labels, bare_login, parse_pr_url, reviewable
 from .metrics import Metrics
 from .turns import Tracker
 from .run import run_review, sandbox_name
@@ -443,12 +443,12 @@ class Watcher:
             return
         self._side("heal", key, ident, self._label(key, "findings" if opened else "ready"))
 
-    def _permit(self, key: str, meta) -> str:
-        """Discovery's rule on fresh metadata: "" when permitted (author listed in ORCH_AUTHOR_LOGINS, or a maintainer's `/autoreview` review at this head), else the skip reason."""
-        authors = {a[4:] if a.startswith("app/") else a for a in getattr(self.discovery, "authors", ())}
-        if bare_login(meta.author) in {a.lower() for a in authors}:
+    def _permit(self, key: str, meta, reviews=None) -> str:
+        """Discovery's rule on fresh metadata: "" when permitted (author listed in ORCH_AUTHOR_LOGINS, or a maintainer's `/autoreview` review at this head), else the skip reason.
+        reviews: the rows the prefetch read (read here only when absent). Both identity checks are `account_matches` (login and account type)."""
+        if any(account_matches(a, meta.author, meta.author_type) for a in getattr(self.discovery, "authors", ())):
             return ""
-        state = self.deps.github.permit_state(meta.owner, meta.repo, meta.number, meta.head_sha, getattr(self.discovery, "permits", ()), "clone")
+        state = self.deps.github.permit_state(meta.owner, meta.repo, meta.number, meta.head_sha, getattr(self.discovery, "permits", ()), "clone", reviews=reviews)
         return "" if state == "head" else "permit for another head" if state == "other" else "not opted in"
 
     def _prefetch(self, url: str) -> dict:
@@ -468,7 +468,11 @@ class Watcher:
         if (meta.state == "open" and reviewable(meta.labels, meta.draft, self.log, meta.url) and DISMISS_LABEL not in meta.labels and SKIP_LABEL not in meta.labels and STATE_PREFIX + "error" not in meta.labels
                 and self.failed.get(key) != meta.head_sha and self.reviewed.get(key) != meta.head_sha and not self._at_head(key, meta.head_sha)):
             try:
-                pre["review"] = self.deps.github.review_at_head(owner, repo, n, meta.head_sha, "clone", self.cfg.reviewer_login)
+                if url.lower() in self._gated:  # an outside PR: the one read serves the at-head check and the permit check
+                    pre["reviews"] = self.deps.github.read_reviews(owner, repo, n, "clone")
+                    pre["review"] = self.deps.github.review_at_head(owner, repo, n, meta.head_sha, "clone", self.cfg.reviewer_login, reviews=pre["reviews"])
+                else:
+                    pre["review"] = self.deps.github.review_at_head(owner, repo, n, meta.head_sha, "clone", self.cfg.reviewer_login)
             except Exception as e:  # noqa: BLE001
                 pre["review_err"] = e
         return pre
@@ -597,9 +601,12 @@ class Watcher:
             if done and self._upd.get(url.lower()):
                 self.decided[key] = (self._upd[url.lower()], self.clock())
             return
-        if url.lower() in self._gated and (why := self._permit(key, meta)):
+        if url.lower() in self._gated and (why := self._permit(key, meta, pre.get("reviews"))):
             self.seen.pop(key, None)  # the cached candidate list can hold a PR whose permit review is for an older head
             self.log.info("skipped", url=url, reason=why, head_sha=meta.head_sha[:7])
+            # Stable: only a new review or push can permit it, and both move the search `updated_at` (assumed: submitting a review updates the PR's `updated_at`; FULL_PASS_S bounds a miss).
+            if self._upd.get(url.lower()):
+                self.decided[key] = (self._upd[url.lower()], self.clock())
             return
         first = self.seen.get(key)
         if not first or first[0] not in ("", meta.head_sha):  # no entry, or one from an older real head: the wait starts now
