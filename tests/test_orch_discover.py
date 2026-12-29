@@ -25,7 +25,7 @@ class FakeSearchGH:
 
     def __init__(self):
         self.prs = []       # dicts: owner, repo, n, draft, archived, labels, requested, author, head, base, head_repo
-        self.calls, self.queries, self.owners_used = [], [], []
+        self.calls, self.queries, self.owners_used, self.advanced = [], [], [], []
         self.fail_search = self.fail_pulls = self.incomplete = self.fail_install = False
         self.installs = {}  # owner -> full names its installation can access (App mode)
         self.selection = {}  # owner -> "all" (default "selected"); None = the listing response has no such key
@@ -70,32 +70,38 @@ class FakeSearchGH:
         qs = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
         q, page, per = qs["q"][0], int(qs["page"][0]), int(qs["per_page"][0])
         self.queries.append(q)
-        terms = q.split()
-        user = next((t[5:] for t in terms if t.startswith("user:")), None)
-        repos = {t[5:].lower() for t in terms if t.startswith("repo:")}  # several repo: qualifiers are OR-ed
+        self.advanced.append(qs.get("advanced_search") == ["true"])
+        groups = re.findall(r"\(([^()]*)\)", q)
+        terms = re.sub(r"\([^()]*\)", " ", q).split()  # bare terms are ANDed, a parenthesised group is OR-ed
+        if groups and not self.advanced[-1]:  # as GitHub: OR needs advanced_search=true
+            return {"total_count": 0, "incomplete_results": False, "items": []}
+
+        def hit(t, p):
+            k, _, v = t.partition(":")
+            if t in ("is:pr", "is:open"):
+                return True
+            if t == "draft:false":
+                return not p["draft"]
+            if t == "archived:false":
+                return not p["archived"]
+            if t.startswith("-label:"):
+                return t[7:] not in p["labels"]
+            if k == "user":
+                return p["owner"].lower() == v.lower() or self.leak_owner
+            if k == "repo":
+                return f"{p['owner']}/{p['repo']}".lower() == v.lower()
+            if k == "label":
+                return v in p["labels"]
+            if k == "review-requested":
+                return v in p["requested"]
+            if k == "author":
+                return v == p["author"] or (v.startswith("app/") and p["author"] == v[4:] + "[bot]")
+            raise AssertionError(t)
 
         def ok(p):
             if "is:pr" not in terms or "is:open" not in terms:
                 return False
-            if "draft:false" in terms and p["draft"]:
-                return False
-            if "archived:false" in terms and p["archived"]:
-                return False
-            if any(t.startswith("-label:") and t[7:] in p["labels"] for t in terms):
-                return False
-            if user and p["owner"].lower() != user.lower() and not self.leak_owner:
-                return False
-            if repos and f"{p['owner']}/{p['repo']}".lower() not in repos:
-                return False
-            if "label:agent/done" in terms and "agent/done" not in p["labels"]:  # a label qualifier ANDs with the rest
-                return False
-            rules = [t for t in terms if t.startswith(("review-requested:", "author:", "label:")) and t != "label:agent/done"]
-            hit = False
-            for t in rules:
-                k, v = t.split(":", 1)
-                hit = hit or (k == "review-requested" and v in p["requested"]) or (k == "label" and v in p["labels"]) or (
-                    k == "author" and (v == p["author"] or (v.startswith("app/") and p["author"] == v[4:] + "[bot]")))
-            return hit
+            return all(hit(t, p) for t in terms) and all(any(hit(t, p) for t in g.split(" OR ")) for g in groups)
 
         rows = [p for p in self.prs if ok(p)]
         items = [{"html_url": UF % (p["owner"], p["repo"], p["n"]), "pull_request": {}, "number": p["n"], "draft": p["draft"], "labels": [{"name": x} for x in p["labels"]], **({"updated_at": p["updated"]} if "updated" in p else {})} for p in rows]
@@ -178,7 +184,7 @@ class InstallationRepos(Base):
         self.gh.add("o", "in", 1, labels=("automated-review",))
         self.gh.add("o", "out", 2, labels=("automated-review",))
         self.assertEqual(self.urls(self.disc(app_mode=True)), [UF % ("o", "in", 1)])
-        self.assertEqual(self.gh.queries[0].split()[-3:], ["repo:o/in", "repo:o/in2", "label:automated-review"])
+        self.assertEqual(self.gh.queries[0].split()[-4:], ["(repo:o/in", "OR", "repo:o/in2)", "label:automated-review"])
         self.assertFalse([q for q in self.gh.queries if "user:" in q])
         self.assertEqual(self.msgs("discovered")[0]["outside_installation"], 0)
 
@@ -227,10 +233,10 @@ class InstallationRepos(Base):
             self.gh.add("o", f"repo-number-{i:03d}", i + 1, labels=("automated-review",))
         got = self.urls(self.disc(reviewer="rev", app_mode=True))
         self.assertEqual(got, [UF % ("o", f"repo-number-{i:03d}", i + 1) for i in (0, 99, 199)])
-        self.assertGreater(len(self.gh.queries), 4)
-        self.assertEqual(len(self.gh.queries) % 4, 0)  # same chunks for each of the 2 rules and each of the 2 query heads
+        self.assertGreater(len(self.gh.queries), 2)
+        self.assertEqual(len(self.gh.queries) % 2, 0)  # same chunks for each of the 2 rules
         self.assertTrue(all(len(q) <= 1500 for q in self.gh.queries))
-        qualifiers = [t for q in self.gh.queries[:len(self.gh.queries) // 4] for t in q.split() if t.startswith("repo:")]
+        qualifiers = [t for q in self.gh.queries[:len(self.gh.queries) // 2] for t in re.findall(r"repo:\S+?(?=\)|\s|$)", q)]
         self.assertEqual(len(qualifiers), 200)
 
     def test_zero_selected_repositories_search_nothing(self):
@@ -243,7 +249,7 @@ class InstallationRepos(Base):
         bad = ["o/x repo:evil/y", "p/other", "o/a:b", "noslash", "o/", "o/ok"]
         self.gh.installs = {"o": bad}
         self.disc(app_mode=True).urls()
-        self.assertEqual({t for q in self.gh.queries for t in q.split() if t.startswith("repo:")}, {"repo:o/ok"})
+        self.assertEqual({t for q in self.gh.queries for t in re.findall(r"repo:[^\s)]+", q)}, {"repo:o/ok"})
         self.assertFalse([q for q in self.gh.queries if "evil" in q or "p/other" in q])
 
     def test_pat_mode_is_unfiltered(self):
@@ -275,7 +281,7 @@ class Rules(Base):
     def test_one_query_per_rule_per_owner_with_the_filters(self):
         d = self.disc(owners=("o", "p"), reviewer="rev", authors=("a", "app/dependabot"))
         d.urls()
-        self.assertEqual(len(self.gh.queries), 2 * 4 * 2)  # two queries per rule: agent/done, and the rest
+        self.assertEqual(len(self.gh.queries), 2 * 4)  # one query per rule per owner
         for q in self.gh.queries:
             for t in ("is:pr", "is:open", "archived:false", "-label:review-dismissed", "-label:automated-review/skipped"):
                 self.assertIn(t, q.split())
@@ -291,7 +297,7 @@ class Rules(Base):
         self.gh.add("evil", "r", 5, labels=("automated-review",))
         self.assertEqual(self.urls(self.disc()), [UF % ("o", "r", 4)])
 
-    def test_agent_labels_two_queries_deduped(self):
+    def test_agent_labels_one_query(self):
         done, cases = ("agent/done",), {}
         for n, kw in enumerate((dict(labels=("automated-review",) + done, draft=True), dict(labels=("automated-review",) + done),
                                 dict(labels=("automated-review", "agent/working")), dict(labels=("automated-review", "agent/question")),
@@ -300,13 +306,19 @@ class Rules(Base):
             self.gh.add("o", "r", n, **kw)
         self.assertEqual(self.urls(self.disc()), [UF % ("o", "r", n) for n in (1, 2, 8)])  # done (draft or ready) and the plain ready PR, once each
         qs = self.gh.queries
-        self.assertEqual(len(qs), 2)
-        self.assertIn("label:agent/done", qs[0].split())
-        self.assertNotIn("draft:false", qs[0].split())
-        self.assertTrue({"draft:false", "-label:agent/working", "-label:agent/question", "-label:agent/done"} <= set(qs[1].split()))
-        for q in qs:
-            self.assertTrue({"is:pr", "is:open", "archived:false", "-label:review-dismissed", "-label:automated-review/skipped", "user:o", "label:automated-review"} <= set(q.split()))
-        self.assertEqual(len(self.msgs("unusable agent labels, treated as not reviewable")), 2)  # two agent labels, an unknown one: once each
+        self.assertEqual(len(qs), 1)
+        self.assertIn("(draft:false OR label:agent/done)", qs[0])
+        self.assertTrue({"-label:agent/working", "-label:agent/question", "is:pr", "is:open", "archived:false", "-label:review-dismissed", "-label:automated-review/skipped", "user:o", "label:automated-review"} <= set(qs[0].split()))
+        self.assertEqual(len(self.msgs("unusable agent labels, treated as not reviewable")), 1)  # the unknown label passes the query; agent/working+done does not
+
+    def test_multi_repo_scope_is_an_or_group_with_advanced_search(self):
+        self.gh.installs = {"o": ["o/a", "o/b"]}
+        self.gh.add("o", "a", 1, labels=("automated-review",))
+        self.gh.add("o", "b", 2, labels=("automated-review",))
+        self.assertEqual(self.urls(self.disc(app_mode=True)), [UF % ("o", "a", 1), UF % ("o", "b", 2)])
+        self.assertIn("(repo:o/a OR repo:o/b)", self.gh.queries[0])
+        self.assertTrue(self.gh.advanced and all(self.gh.advanced))
+        self.assertTrue(all("advanced_search=true" in c for c in self.gh.calls if "/search/" in c))
 
     def test_owner_check_after_the_search(self):
         self.gh.leak_owner = True
@@ -319,7 +331,7 @@ class Rules(Base):
             self.gh.add("o", "r", n, labels=("automated-review",))
         got = self.urls(self.disc())
         self.assertEqual(len(got), 250)
-        self.assertEqual(len(self.gh.queries), 4)  # one empty agent/done page, then the 3 pages of the rest
+        self.assertEqual(len(self.gh.queries), 3)
         self.assertTrue(all("per_page=100" in c for c in self.gh.calls if "/search/" in c))
 
     def test_cap_warning(self):
