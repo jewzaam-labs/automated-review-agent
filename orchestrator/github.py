@@ -92,6 +92,7 @@ class PRMeta:
     labels: tuple = ()
     author: str = ""  # the PR author's login
     requested: tuple = ()  # logins of the users whose review is requested now
+    node_id: str = ""  # the PR's GraphQL node id
 
 
 def parse_pr_url(url: str):
@@ -200,11 +201,11 @@ class GitHub:
         except (OSError, ValueError) as e:  # URLError, timeouts, bad JSON
             raise StepError(step, "github_api_error", f"GET {path.split('?')[0]} failed: {type(e).__name__}")
 
-    def _write(self, method: str, path: str, data=None):
+    def _write(self, method: str, path: str, data=None, owner: str = ""):
         """(status, body) of a write; a network error is status 0. Never raises: label calls must not change a review's outcome."""
         try:
             try:
-                status, body = self._http(self._api + path, self._headers_for(path, "post"), method, data)
+                status, body = self._http(self._api + path, self._headers_for(path, "post", owner), method, data)
                 self._seen(body, False)
                 return status, body
             finally:
@@ -269,7 +270,8 @@ class GitHub:
                           str(((head.get("repo") or {}).get("full_name")) or ""), f"https://github.com/{owner}/{repo}/pull/{number}",
                           tuple(str(x.get("name")) for x in (d.get("labels") or []) if isinstance(x, dict)),
                           str((d.get("user") or {}).get("login") or ""),
-                          tuple(str(x.get("login")) for x in (d.get("requested_reviewers") or []) if isinstance(x, dict)))
+                          tuple(str(x.get("login")) for x in (d.get("requested_reviewers") or []) if isinstance(x, dict)),
+                          str(d.get("node_id") or ""))
         except (KeyError, TypeError, AttributeError):
             raise StepError(step, "github_api_error", "unexpected pull request JSON shape")
 
@@ -318,6 +320,19 @@ class GitHub:
         path = f"/repos/{owner}/{repo}/pulls/{number}/requested_reviewers"
         status, body = self._write("POST", path, {"reviewers": [login]})
         return "" if status in (200, 201) else f"POST /repos/{owner}/{repo}/pulls/<n>/requested_reviewers answered {status}{_message(body)}"
+
+    def mark_ready(self, owner: str, node_id: str) -> str:
+        """Mark a draft PR ready for review: GraphQL `markPullRequestReadyForReview` (the REST API has no such call). Returns "" or the failure
+        text; never raises. GraphQL answers 200 with an `errors` array on a refused mutation."""
+        query = "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}"
+        status, body = self._write("POST", "/graphql", {"query": query, "variables": {"id": node_id}}, owner)
+        try:
+            errors = json.loads(body).get("errors") if status == 200 else None
+        except (ValueError, AttributeError):
+            errors = None
+        if status == 200 and not errors:
+            return ""
+        return f"POST /graphql markPullRequestReadyForReview answered {status}{_message(body)}"
 
     def review_by_run(self, owner, repo, number, sha, tag: str, step: str = "post"):
         """(state, author login) of the Bot review at sha carrying the marker and OUR run tag (the plugin's `(run <run_id>)`), or None.
