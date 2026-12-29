@@ -157,6 +157,7 @@ class GatewayGuard(W.Base):
     def test_a_reaper_spawn_failure_is_a_warning_and_the_next_name_is_still_tried(self):
         listing = "rw-aaaaaaaaaaaa\nrw-bbbbbbbbbbbb\n"
         tried = []
+        self.gh.set(1)  # the PR must be readable: the reaper waits while a head is unknown
 
         class R(F.FakeRunner):
             def run(self, argv, **kw):

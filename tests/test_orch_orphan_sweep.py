@@ -22,14 +22,16 @@ def deleted(runner):
 class Marked(F.FakeRunner):
     """The gateway lists the marked sandboxes for `--selector` and also an unmarked one for a plain list."""
 
-    def __init__(self, marked=(ORPHAN,), **kw):
+    def __init__(self, marked=(ORPHAN,), appears_on_create=False, **kw):
         super().__init__(**kw)
-        self.marked = list(marked)
+        self.marked, self.appears_on_create = list(marked), appears_on_create  # a real gateway lists a sandbox only once it exists
+        self.created = False
 
     def run(self, argv, **kw):
+        self.created = self.created or list(argv[:3]) == ["openshell", "sandbox", "create"]
         if list(argv[:3]) == ["openshell", "sandbox", "list"]:
             self.calls.append(list(argv))
-            return Result(0, "\n".join(self.marked + ([] if "--selector" in argv else [UNMARKED])))
+            return Result(0, "\n".join(([] if self.appears_on_create and not self.created else self.marked) + ([] if "--selector" in argv else [UNMARKED])))
         return super().run(argv, **kw)
 
 
@@ -78,7 +80,7 @@ class RaceWithRun(W.Base):
     def swept_during(self, trigger, runner_cls=Marked, **kw):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
-        r = runner_cls(marked=[NAME], **kw)
+        r = runner_cls(marked=[NAME], appears_on_create=True, **kw)
         cfg, deps, log, buf, _, poster = F.build(tmp, runner=r)
         cfg.sandbox_prefix = "rw-"
         w = self.watcher([])

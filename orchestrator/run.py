@@ -5,7 +5,6 @@ import shutil
 import tempfile
 import time
 import traceback
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -67,6 +66,7 @@ class Deps:
     threads: object = None  # factory (runner, scanner, token, deadline) -> Threads; None = the real one
     metrics: object = None  # a Metrics; None = a throwaway one (one-shot runs expose nothing)
     live: set = field(default_factory=set)  # names of the sandboxes this process is using now (the reaper never touches them)
+    running: set = field(default_factory=set)  # live names whose sandbox exists and holds the review (adopted, or created): a shutdown leaves those to the next process
     oci_http: object = None  # (url, headers) -> (status, body) for the GHCR label lookup; None = the real one
     kube: object = None  # kube.Kube (in-cluster service account) or None: without it an orphan CR is never touched
     turns: object = None  # a turns.Tracker, shared so the last-seen utilization survives between reviews; None = a throwaway one
@@ -137,9 +137,11 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         # Findings of earlier reviews still open as threads (laptop flow: `pr-autoreview-threads.py fetch`); a failed read stops the review, never "no threads".
         prior = th.fetch(meta.url, me)
         log.info("open finding threads", count=len(prior))
-        run_id = time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:6]
+        name = sandbox_name(f"{owner}/{repo}", pr, meta.head_sha, cfg.sandbox_prefix)
+        attempt = run_id = name  # derived: the run dir and the recipe's status token are the same after a restart. The review's own `(run ...)` id is made inside the sandbox
         log = log.bind(run_id=run_id)
         run_dir = cfg.work_dir / run_id
+        shutil.rmtree(run_dir, ignore_errors=True)  # a dead process's leftovers
         stage = run_dir / "stage"
         repo_dir = clone_mod.clone(deps.runner, log, deps.scanner, meta, cfg.token_for(owner, repo, "clone"), stage, deadline)
         admit = related_mod.make_admit(lambda o, r: deps.github.get(f"/repos/{o}/{r}", "clone"), f"{owner}/{repo}", log)
@@ -160,7 +162,6 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
         log.info("agent config stripped", removed=removed)
         done("strip")
 
-        name = sandbox_name(f"{owner}/{repo}", pr, meta.head_sha, cfg.sandbox_prefix)
         log = log.bind(sandbox=name)  # the failure line must carry what the other lines carry
         box = Sandbox(deps.runner, log, deps.scanner, deadline, name, cfg.image, cfg.provider, cfg.policy, cfg.gateway, deps.sleep, cfg.poll_s, tok)
         if deps.kube is not None and cfg.sandbox_prefix == WATCH_PREFIX:  # `ra-` one-shot and by-hand runs never touch a CR
@@ -173,32 +174,42 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
             m.set("autoreview_gateway_up", 0)
             raise
         m.set("autoreview_gateway_up", 1)
-        t_create = deps.clock()
-        try:
-            box.create()
-        finally:  # the slow failures are the ones an operator needs to see
-            m.observe("autoreview_sandbox_create_seconds", deps.clock() - t_create)
-        done("create")
-        begin("upload")
-        box.upload(repo_dir)
-        if related:
-            box.upload_context(context)
         prior_path = ""
         prior_file = run_dir / "prior.json"
         if prior:
+            prior_file.parent.mkdir(parents=True, exist_ok=True)
             prior_file.write_text(json.dumps(prior), encoding="utf-8")
-            stage_prior = run_dir / "prior-in"
-            stage_prior.mkdir()
-            shutil.copyfile(prior_file, stage_prior / "prior.json")
-            prior_path = box.upload_prior(stage_prior)
-        done("upload")
+        # A sandbox of this name whose recipe a dead process started and that still runs (or finished): wait for it, collect, post.
+        # Not with --keep-sandbox: it leaves finished sandboxes behind and a forced re-review must run again.
+        adopted = not cfg.keep_sandbox and box.adoptable(attempt)
+        if adopted:
+            log.info("adopted running sandbox", step="run")
+        else:
+            t_create = deps.clock()
+            try:
+                box.create()
+            finally:  # the slow failures are the ones an operator needs to see
+                m.observe("autoreview_sandbox_create_seconds", deps.clock() - t_create)
+        deps.running.add(name)  # from here the sandbox is the review: a shutdown leaves it to the next process
+        done("create")
+        if not adopted:
+            begin("upload")
+            box.upload(repo_dir)
+            if related:
+                box.upload_context(context)
+            if prior:
+                stage_prior = run_dir / "prior-in"
+                stage_prior.mkdir()
+                shutil.copyfile(prior_file, stage_prior / "prior.json")
+                prior_path = box.upload_prior(stage_prior)
+            done("upload")
 
         begin("run")
-        attempt = uuid.uuid4().hex[:12]
         log = log.bind(attempt=attempt)
         box.log = log
-        box.start_recipe(attempt, f"{owner}/{repo}", pr, meta.base_ref, prior_path)
-        log.info("recipe started")
+        if not adopted:
+            box.start_recipe(attempt, f"{owner}/{repo}", pr, meta.base_ref, prior_path)
+            log.info("recipe started")
         box.wait(attempt)
         done("run")
 
@@ -297,6 +308,7 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
             shutil.rmtree(run_dir / "ctx-in", ignore_errors=True)  # the related repos: untrusted too
         if box and not cfg.keep_sandbox:
             deps.live.discard(box.name)  # after the delete: until then the reaper must leave it alone
+            deps.running.discard(box.name)
 
 
 def _rebut(log: Log, deps: Deps, th, url: str, replies) -> int:
