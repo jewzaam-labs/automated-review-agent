@@ -185,11 +185,11 @@ def permit_state(reviews, sha, logins) -> str:
     return state
 
 
-COMMENT_PERMIT = re.compile(r"/autoreview\s+([0-9a-f]{12,40})")
+COMMENT_PERMIT = re.compile(r"/autoreview\s+([0-9a-f]{40})")
 
 
 def comment_permit_state(comments, sha, logins) -> str:
-    """"head" when a PR conversation comment by one of `logins` has a line `/autoreview <hex>` (trimmed, any case, 12 to 40 hex chars; a 7-char prefix can be brute-forced by a hostile author) and `sha` starts
+    """"head" when a PR conversation comment by one of `logins` has a line `/autoreview <hex>` (trimmed, any case, the full 40-hex sha: a prefix can be ground by a hostile author) and `sha` equals
     with that hex; "other" when only comments naming another sha have it; else "none". A bare `/autoreview` comment permits nothing: a comment has no
     commit binding, so the sha must be named. The current body counts (an edited comment is read as edited)."""
     state, sha = "none", str(sha or "").lower()
@@ -200,7 +200,7 @@ def comment_permit_state(comments, sha, logins) -> str:
         for ln in str(c.get("body") or "").splitlines():
             m = COMMENT_PERMIT.fullmatch(ln.strip().lower())
             if m:
-                if sha.startswith(m.group(1)):
+                if sha == m.group(1):
                     return "head"
                 state = "other"
     return state
