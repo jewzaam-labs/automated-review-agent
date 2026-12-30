@@ -13,7 +13,7 @@ from pathlib import Path
 
 import orch_fakes as F
 from orchestrator.errors import StepError
-from orchestrator.github import PRMeta, permit_state
+from orchestrator.github import PRMeta, comment_permit_state, permit_state
 from orchestrator.logs import Log
 from orchestrator.run import Config, Outcome
 from orchestrator.scan import Scanner
@@ -45,6 +45,7 @@ class FakeGH:
         self.meta, self.reviewed, self.fail = {}, set(), set()
         self.writes, self.label_fail = [], False
         self.review_reads = 0  # GETs of the review list
+        self.comments, self.comment_reads = [], 0  # issue comment dicts (user, body) and the GETs of them
         self.reviews = []  # review dicts (user, state, body, commit_id) for permit_state
         self.statuses, self.status_fail, self.status_reads = {}, "", 0  # (sha, context) -> (state, description); status_fail: failure text
 
@@ -75,8 +76,16 @@ class FakeGH:
     def read_reviews(self, owner, repo, n, step="clone"):
         return self.reviews_read(None)
 
-    def permit_state(self, owner, repo, n, sha, logins, step="clone", reviews=None):
-        return permit_state(self.reviews_read(reviews), sha, logins)
+    def read_comments(self, owner, repo, n, step="clone"):
+        self.comment_reads += 1
+        return self.comments
+
+    def permit_state(self, owner, repo, n, sha, logins, step="clone", reviews=None, comments=None):
+        state = permit_state(self.reviews_read(reviews), sha, logins)
+        if state == "head":
+            return state
+        by_comment = comment_permit_state(self.comments if comments is not None else self.read_comments(owner, repo, n, step), sha, logins)
+        return "head" if by_comment == "head" else "other" if "other" in (state, by_comment) else "none"
 
     def review_at_head(self, owner, repo, n, sha, step="post", login="", reviews=None):
         return "COMMENTED" if (n, sha) in self.reviewed else None
