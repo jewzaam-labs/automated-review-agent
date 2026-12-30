@@ -470,8 +470,6 @@ class Watcher:
             try:
                 if url.lower() in self._gated:  # an outside PR: the one read serves the at-head check and the permit check
                     pre["reviews"] = self.deps.github.read_reviews(owner, repo, n, "clone")
-                    if not any(account_matches(a, meta.author, meta.author_type) for a in getattr(self.discovery, "authors", ())):  # the permit is evaluated
-                        pre["comments"] = self.deps.github.read_comments(owner, repo, n, "clone")
                     pre["review"] = self.deps.github.review_at_head(owner, repo, n, meta.head_sha, "clone", self.cfg.reviewer_login, reviews=pre["reviews"])
                 else:
                     pre["review"] = self.deps.github.review_at_head(owner, repo, n, meta.head_sha, "clone", self.cfg.reviewer_login)
