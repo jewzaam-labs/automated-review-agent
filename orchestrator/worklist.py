@@ -443,10 +443,14 @@ class Watcher:
             return
         self._side("heal", key, ident, self._label(key, "findings" if opened else "ready"))
 
+    def _author_listed(self, meta) -> bool:
+        """Whether the PR author is in ORCH_AUTHOR_LOGINS (`account_matches`: login and account type); such a PR needs no permit."""
+        return any(account_matches(a, meta.author, meta.author_type) for a in getattr(self.discovery, "authors", ()))
+
     def _permit(self, key: str, meta, reviews=None, comments=None) -> str:
         """Discovery's rule on fresh metadata: "" when permitted (author listed in ORCH_AUTHOR_LOGINS, or a maintainer's `/autoreview` review at this head, or a maintainer's comment `/autoreview <sha>` naming it), else the skip reason.
         reviews: the rows the prefetch read (read here only when absent). Both identity checks are `account_matches` (login and account type)."""
-        if any(account_matches(a, meta.author, meta.author_type) for a in getattr(self.discovery, "authors", ())):
+        if self._author_listed(meta):
             return ""
         state = self.deps.github.permit_state(meta.owner, meta.repo, meta.number, meta.head_sha, getattr(self.discovery, "permits", ()), "clone", reviews=reviews, comments=comments)
         return "" if state == "head" else "permit for another head" if state == "other" else "not opted in"
@@ -472,8 +476,8 @@ class Watcher:
                 if url.lower() in self._gated:  # an outside PR: the one read serves the at-head check and the permit check
                     pre["reviews"] = self.deps.github.read_reviews(owner, repo, n, "clone")
                     pre["review"] = self.deps.github.review_at_head(owner, repo, n, meta.head_sha, "clone", self.cfg.reviewer_login, reviews=pre["reviews"])
-                    # comments only when the permit is evaluated (author not listed) and no review already permits this head
-                    if not any(account_matches(a, meta.author, meta.author_type) for a in getattr(self.discovery, "authors", ()))                             and permit_state(pre["reviews"], meta.head_sha, getattr(self.discovery, "permits", ())) != "head":
+                    # comments only when the permit is evaluated: not already reviewed at this head, author not listed, no review permit at this head
+                    if not pre["review"] and not self._author_listed(meta)                             and permit_state(pre["reviews"], meta.head_sha, getattr(self.discovery, "permits", ())) != "head":
                         pre["comments"] = self.deps.github.read_comments(owner, repo, n, "clone")
                 else:
                     pre["review"] = self.deps.github.review_at_head(owner, repo, n, meta.head_sha, "clone", self.cfg.reviewer_login)
