@@ -95,6 +95,8 @@ class FakeSearchGH:
                 return v in p["labels"]
             if k == "reviewed-by":
                 return v in p["reviewed"]
+            if k == "commenter":
+                return v in p.get("commented", ())
             if k == "review-requested":
                 raise AssertionError("discovery must not search by review request")
             if k == "author":
@@ -187,7 +189,7 @@ class InstallationRepos(Base):
         self.gh.add("o", "in", 1, reviewed=("rev",))
         self.gh.add("o", "out", 2, reviewed=("rev",))
         self.assertEqual(self.urls(self.disc(app_mode=True)), [UF % ("o", "in", 1)])
-        self.assertEqual(self.gh.queries[0].split()[-4:], ["(repo:o/in", "OR", "repo:o/in2)", "reviewed-by:rev"])
+        self.assertEqual(self.gh.queries[0].split()[-4:], ["(repo:o/in", "OR", "repo:o/in2)", "(reviewed-by:rev", "OR", "commenter:rev)"][-4:])
         self.assertFalse([q for q in self.gh.queries if "user:" in q])
         self.assertEqual(self.msgs("discovered")[0]["outside_installation"], 0)
 
@@ -314,7 +316,7 @@ class Rules(Base):
         qs = self.gh.queries
         self.assertEqual(len(qs), 1)
         self.assertIn("(draft:false OR label:agent/done)", qs[0])
-        self.assertTrue({"-label:agent/working", "-label:agent/question", "is:pr", "is:open", "archived:false", "-label:review-dismissed", "-label:automated-review/skipped", "user:o", "reviewed-by:rev"} <= set(qs[0].split()))
+        self.assertTrue({"-label:agent/working", "-label:agent/question", "is:pr", "is:open", "archived:false", "-label:review-dismissed", "-label:automated-review/skipped", "user:o", "(reviewed-by:rev", "commenter:rev)"} <= set(qs[0].split()))
         self.assertEqual(len(self.msgs("unusable agent labels, treated as not reviewable")), 1)  # the unknown label passes the query; agent/working+done does not
 
     def test_multi_repo_scope_is_an_or_group_with_advanced_search(self):
@@ -361,8 +363,12 @@ class Rules(Base):
         d = self.disc(authors=("bot",), permits=("Rev", "app/helper"))
         self.assertEqual(d.urls()[0], [])
         terms = {t for q in self.gh.queries for t in q.split()}
-        self.assertTrue({"author:bot", "reviewed-by:Rev", "reviewed-by:helper"} <= terms)
+        self.assertTrue({"author:bot", "(reviewed-by:Rev", "commenter:Rev)", "(reviewed-by:helper", "commenter:helper)"} <= terms)
         self.assertFalse([t for t in terms if t.startswith("label:automated-review") and t != "label:automated-review/skipped" and not t.startswith("-")])
+
+    def test_a_commenter_only_pr_is_found(self):
+        self.gh.add("o", "r", 1, commented=("rev",))
+        self.assertEqual(self.urls(self.disc()), [UF % ("o", "r", 1)])
 
     def test_bad_names(self):
         for owners in (("o x",), ("o label:x",), (), ("-",), ("a/b",)):

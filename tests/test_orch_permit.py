@@ -1,7 +1,9 @@
 """A maintainer's `/autoreview` review at the PR's head is the permit for a PR by an author not in ORCH_AUTHOR_LOGINS; nothing is consumed."""
 import dataclasses
+import unittest
 import types
 
+from orchestrator.github import comment_permit_state
 from orchestrator.logs import Log
 from orchestrator.scan import Scanner
 from orchestrator.worklist import Watcher
@@ -11,6 +13,47 @@ from test_orch_watch import U, Base
 
 def rev(sha, body="/autoreview", login="Maint", state="COMMENTED", kind="User"):
     return {"user": {"login": login, "type": kind}, "state": state, "body": body, "commit_id": sha}
+
+
+def com(body, login="Maint", kind="User"):
+    return {"user": {"login": login, "type": kind}, "body": body}
+
+
+HEAD = "abcdef0123456789abcdef0123456789abcdef01"
+
+
+class CommentState(unittest.TestCase):
+    def st(self, comments, sha=HEAD, logins=("maint",)):
+        return comment_permit_state(comments, sha, logins)
+
+    def test_prefix_of_head_permits(self):
+        for n in (12, 20, 40):
+            self.assertEqual(self.st([com(f"/autoreview {HEAD[:n]}")]), "head", n)
+        self.assertEqual(self.st([com("ok" + chr(10) + "  /AutoReview  ABCDEF012345  " + chr(10) + "thanks")]), "head")
+
+    def test_short_hex_is_rejected(self):
+        self.assertEqual(self.st([com("/autoreview abcdef0")]), "none")
+        self.assertEqual(self.st([com("/autoreview " + HEAD[:11])]), "none")
+
+    def test_other_sha_is_other_and_head_wins(self):
+        self.assertEqual(self.st([com("/autoreview 123456789abc")]), "other")
+        self.assertEqual(self.st([com("/autoreview 123456789abc"), com("/autoreview abcdef012345")]), "head")
+
+    def test_bare_and_malformed_are_ignored(self):
+        for body in ("/autoreview", "/autoreview please", "/autoreview abcdef012345 now", "run /autoreview abcdef012345", "/autoreview abcdef0x", "", None):
+            self.assertEqual(self.st([com(body)]), "none", body)
+
+    def test_over_40_hex_is_ignored(self):
+        self.assertEqual(self.st([com("/autoreview " + HEAD + "0")]), "none")
+
+    def test_non_permit_login_is_ignored(self):
+        self.assertEqual(self.st([com("/autoreview abcdef012345", login="stranger")]), "none")
+
+    def test_bot_vs_user_identity(self):
+        c = com("/autoreview abcdef012345", login="helper[bot]", kind="Bot")
+        self.assertEqual(self.st([c], logins=("app/helper",)), "head")
+        self.assertEqual(self.st([c], logins=("helper",)), "none")
+        self.assertEqual(self.st([com("/autoreview abcdef012345", login="helper", kind="User")], logins=("app/helper",)), "none")
 
 
 class Permit(Base):
@@ -121,3 +164,47 @@ class Permit(Base):
         self.put()
         self.watcher_for(explicit=[U % 1]).tick()
         self.assertEqual(self.calls, [1])
+
+    def test_comment_with_sha_permits_an_outside_pr(self):
+        self.put(sha=HEAD)
+        self.gh.comments = [com("/autoreview " + HEAD[:12])]
+        self.watcher_for().tick()
+        self.assertEqual((self.calls, self.gh.comment_reads), ([1], 1))
+
+    def test_bare_comment_permits_nothing(self):
+        self.put(sha=HEAD)
+        self.gh.comments = [com("/autoreview")]
+        self.watcher_for().tick()
+        self.assertEqual((self.calls, self.reasons()), ([], ["not opted in"]))
+
+    def test_comment_for_old_head_does_not_cover_a_push(self):
+        self.put(sha=HEAD)
+        self.gh.comments = [com("/autoreview " + HEAD[:12])]
+        w = self.watcher_for()
+        w.tick()
+        self.put(sha="1" * 40)
+        self.now[0] += 1000
+        w.tick()
+        self.assertEqual(self.calls, [1])
+        self.assertIn("permit for another head", self.reasons())
+
+    def test_comments_not_read_for_a_listed_author_or_a_review_permit(self):
+        self.put("Agent[bot]", kind="Bot", sha=HEAD)
+        self.watcher_for(("app/agent",)).tick()
+        self.put(sha=HEAD)
+        self.gh.reviews = [rev(HEAD)]
+        self.now[0] += 1000
+        self.watcher_for().tick()
+        self.assertEqual(self.gh.comment_reads, 1)  # the prefetch of the outside PR; its permit then needs no second read
+
+    def test_stable_skip_rereads_comments_when_updated_at_changes(self):
+        self.put(sha=HEAD)
+        w = self.watcher_for()
+        w.discovery.updated = {(U % 1).lower(): "t1"}
+        w.tick()
+        w.tick()
+        self.assertEqual((self.reasons(), self.gh.comment_reads), (["not opted in"], 1))
+        self.gh.comments = [com("/autoreview " + HEAD[:12])]
+        w.discovery.updated = {(U % 1).lower(): "t2"}
+        w.tick()
+        self.assertEqual((self.calls, self.gh.comment_reads), ([1], 2))

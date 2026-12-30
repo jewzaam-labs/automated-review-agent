@@ -185,6 +185,27 @@ def permit_state(reviews, sha, logins) -> str:
     return state
 
 
+COMMENT_PERMIT = re.compile(r"/autoreview\s+([0-9a-f]{12,40})")
+
+
+def comment_permit_state(comments, sha, logins) -> str:
+    """"head" when a PR conversation comment by one of `logins` has a line `/autoreview <hex>` (trimmed, any case, 12 to 40 hex chars; a 7-char prefix can be brute-forced by a hostile author) and `sha` starts
+    with that hex; "other" when only comments naming another sha have it; else "none". A bare `/autoreview` comment permits nothing: a comment has no
+    commit binding, so the sha must be named. The current body counts (an edited comment is read as edited)."""
+    state, sha = "none", str(sha or "").lower()
+    for c in comments:
+        u = c.get("user") or {}
+        if not any(account_matches(x, u.get("login"), u.get("type")) for x in logins):
+            continue
+        for ln in str(c.get("body") or "").splitlines():
+            m = COMMENT_PERMIT.fullmatch(ln.strip().lower())
+            if m:
+                if sha.startswith(m.group(1)):
+                    return "head"
+                state = "other"
+    return state
+
+
 class GitHub:
     def __init__(self, token: str, http=urllib_http, api="https://api.github.com", tokens=None, identity=None):
         """tokens: an appauth provider (token(owner, repo, step), login()); without it `token` is the static PAT. Either way the Authorization
@@ -331,6 +352,17 @@ class GitHub:
                 return
             page += 1
 
+    def read_comments(self, owner, repo, number, step: str = "clone") -> list:
+        """All issue (conversation) comments of the PR, one GET per 100. Raises StepError like get()."""
+        out, page = [], 1
+        while page <= 20:
+            rows = self.get(f"/repos/{owner}/{repo}/issues/{number}/comments?per_page=100&page={page}", step)
+            out += rows
+            if len(rows) < 100:
+                break
+            page += 1
+        return out
+
     @staticmethod
     def _done_at(r, sha) -> bool:
         return r.get("commit_id") == sha and MARKER in str(r.get("body") or "") and str(r.get("state")).upper() in DONE_STATES
@@ -348,9 +380,14 @@ class GitHub:
                 return str(r["state"]).upper()
         return None
 
-    def permit_state(self, owner, repo, number, sha, logins, step: str = "clone", reviews=None) -> str:
-        """`permit_state` of this PR's reviews for the maintainer logins: one GET per 100 reviews (none when `reviews` are given). Raises StepError like get()."""
-        return permit_state(reviews if reviews is not None else self._reviews(owner, repo, number, step), sha, logins)
+    def permit_state(self, owner, repo, number, sha, logins, step: str = "clone", reviews=None, comments=None) -> str:
+        """`permit_state` of this PR's reviews, else `comment_permit_state` of its comments, for the maintainer logins: one GET per 100 reviews
+        and per 100 comments (none for rows given; comments are read only when the reviews do not already permit the head). Raises StepError like get()."""
+        state = permit_state(reviews if reviews is not None else self._reviews(owner, repo, number, step), sha, logins)
+        if state == "head":
+            return state
+        by_comment = comment_permit_state(comments if comments is not None else self.read_comments(owner, repo, number, step), sha, logins)
+        return "head" if by_comment == "head" else "other" if "other" in (state, by_comment) else "none"
 
     def reviewed_at(self, owner, repo, number, sha, login: str, step: str = "post") -> bool:
         """Whether `login` has any submitted review (approved, changes requested, commented) at sha (one GET per 100 reviews). Raises StepError like get()."""
