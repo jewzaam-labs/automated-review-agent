@@ -170,6 +170,13 @@ class Permit(Base):
         self.watcher_for().tick()
         self.assertEqual((self.calls, self.gh.comment_reads), ([1], 1))
 
+    def test_comments_not_read_when_already_reviewed_at_head(self):
+        self.put(sha=HEAD)
+        self.gh.reviewed.add((1, HEAD))
+        self.gh.comments = [com("/autoreview " + HEAD)]
+        self.watcher_for().tick()
+        self.assertEqual((self.calls, self.gh.comment_reads), ([], 0))
+
     def test_comments_are_read_by_the_prefetch_not_the_tick(self):
         self.put(sha=HEAD)
         self.gh.comments = [com("/autoreview " + HEAD)]
