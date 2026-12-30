@@ -98,7 +98,7 @@ class FakeSearchGH:
             if k == "commenter":
                 return v in p.get("commented", ())
             if k == "review-requested":
-                raise AssertionError("discovery must not search by review request")
+                return v in p["requested"]
             if k == "author":
                 return v == p["author"] or (v.startswith("app/") and p["author"] == v[4:] + "[bot]")
             raise AssertionError(t)
@@ -189,7 +189,7 @@ class InstallationRepos(Base):
         self.gh.add("o", "in", 1, reviewed=("rev",))
         self.gh.add("o", "out", 2, reviewed=("rev",))
         self.assertEqual(self.urls(self.disc(app_mode=True)), [UF % ("o", "in", 1)])
-        self.assertEqual(self.gh.queries[0].split()[-4:], ["(repo:o/in", "OR", "repo:o/in2)", "(reviewed-by:rev", "OR", "commenter:rev)"][-4:])
+        self.assertEqual(self.gh.queries[0].split()[-4:], ["OR", "reviewed-by:rev", "OR", "commenter:rev)"])
         self.assertFalse([q for q in self.gh.queries if "user:" in q])
         self.assertEqual(self.msgs("discovered")[0]["outside_installation"], 0)
 
@@ -265,19 +265,21 @@ class InstallationRepos(Base):
 
 class Rules(Base):
     def test_each_rule_alone(self):
-        self.gh.add("o", "r", 1, requested=("rev",))  # review requested only: not a rule
+        self.gh.add("o", "r", 1, requested=("rev",))  # review requested from a permit login: a candidate (the permit gate decides)
         self.gh.add("o", "r", 2, author="bot")
         self.gh.add("o", "r", 3, reviewed=("rev",))
         self.gh.add("o", "r", 4, author="dependabot[bot]")
         self.gh.add("o", "r", 5)  # matches nothing
-        self.assertEqual(self.urls(self.disc(authors=("bot",))), [UF % ("o", "r", 2), UF % ("o", "r", 3)])
-        self.assertEqual(self.urls(self.disc(authors=(author_term("dependabot[bot]"),))), [UF % ("o", "r", 3), UF % ("o", "r", 4)])
-        self.assertEqual(self.urls(self.disc()), [UF % ("o", "r", 3)])  # the permit-login rule is always on
+        self.assertEqual(self.urls(self.disc(authors=("bot",))), [UF % ("o", "r", 1), UF % ("o", "r", 2), UF % ("o", "r", 3)])
+        self.assertEqual(self.urls(self.disc(authors=(author_term("dependabot[bot]"),))), [UF % ("o", "r", 1), UF % ("o", "r", 3), UF % ("o", "r", 4)])
+        self.assertEqual(self.urls(self.disc()), [UF % ("o", "r", 1), UF % ("o", "r", 3)])  # the permit-login rule is always on
 
-    def test_review_request_alone_is_not_discovered_reviewed_by_is(self):
+    def test_review_request_to_a_permit_login_is_discovered(self):
+        # owner, 2026-12-30: a review request plus a `/autoreview <sha>` comment is all it takes; the permit gate (worklist) still decides
         self.gh.add("o", "r", 1, requested=("rev",))
         self.gh.add("o", "r", 2, requested=("rev",), reviewed=("rev",))
-        self.assertEqual(self.urls(self.disc(authors=("bot",))), [UF % ("o", "r", 2)])
+        self.gh.add("o", "r", 3, requested=("other",))
+        self.assertEqual(self.urls(self.disc(authors=("bot",))), [UF % ("o", "r", 1), UF % ("o", "r", 2)])
 
     def test_union_dedup_and_order_by_number(self):
         self.gh.add("o", "r", 2, requested=("rev",), author="bot", reviewed=("rev",))
@@ -316,7 +318,7 @@ class Rules(Base):
         qs = self.gh.queries
         self.assertEqual(len(qs), 1)
         self.assertIn("(draft:false OR label:agent/done)", qs[0])
-        self.assertTrue({"-label:agent/working", "-label:agent/question", "is:pr", "is:open", "archived:false", "-label:review-dismissed", "-label:automated-review/skipped", "user:o", "(reviewed-by:rev", "commenter:rev)"} <= set(qs[0].split()))
+        self.assertTrue({"-label:agent/working", "-label:agent/question", "is:pr", "is:open", "archived:false", "-label:review-dismissed", "-label:automated-review/skipped", "user:o", "(review-requested:rev", "reviewed-by:rev", "commenter:rev)"} <= set(qs[0].split()))
         self.assertEqual(len(self.msgs("unusable agent labels, treated as not reviewable")), 1)  # the unknown label passes the query; agent/working+done does not
 
     def test_multi_repo_scope_is_an_or_group_with_advanced_search(self):
@@ -363,7 +365,7 @@ class Rules(Base):
         d = self.disc(authors=("bot",), permits=("Rev", "app/helper"))
         self.assertEqual(d.urls()[0], [])
         terms = {t for q in self.gh.queries for t in q.split()}
-        self.assertTrue({"author:bot", "(reviewed-by:Rev", "commenter:Rev)", "(reviewed-by:helper", "commenter:helper)"} <= terms)
+        self.assertTrue({"author:bot", "(review-requested:Rev", "reviewed-by:Rev", "commenter:Rev)", "(review-requested:helper", "reviewed-by:helper", "commenter:helper)"} <= terms)
         self.assertFalse([t for t in terms if t.startswith("label:automated-review") and t != "label:automated-review/skipped" and not t.startswith("-")])
 
     def test_a_commenter_only_pr_is_found(self):
