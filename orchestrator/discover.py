@@ -1,8 +1,8 @@
 """PR discovery by GitHub search (ORCH_DISCOVERY=search|both): the candidate list the Watcher iterates each tick.
 
 Rules, as in tools/pr-autoreview.ps1 and the design's "Detect": open, not archived, reviewable (`github.reviewable`: `agent/done`, draft or ready, or no `agent/*` label and not draft), in an allowed owner, not labelled
-`review-dismissed`, and ANY of: authored by one of ORCH_AUTHOR_LOGINS, or reviewed or commented on by one of ORCH_PERMIT_LOGINS (`reviewed-by:`, `commenter:`; the Watcher then
-requires a review of theirs with a `/autoreview` line at the PR's current head, or a comment `/autoreview <sha>` naming it, so a later push needs a new one; a review request does not make a PR a candidate; ORCH_REVIEW_REQUESTED_LOGIN only sets who is asked when a review starts). One search query per rule per owner (`GET /search/issues` with `advanced_search=true`, 100 per page), unioned and deduplicated. The per-PR decision
+`review-dismissed`, and ANY of: authored by one of ORCH_AUTHOR_LOGINS, or with a review requested from, reviewed or commented on by one of ORCH_PERMIT_LOGINS (`review-requested:`, `reviewed-by:`, `commenter:`; the Watcher then
+requires a review of theirs with a `/autoreview` line at the PR's current head, or a comment `/autoreview <sha>` naming it, so a later push needs a new one; a review request alone makes a PR a candidate, never a reviewed one: the permit gate still decides; GitHub search's `commenter:` index was seen to miss a fresh comment for over 90 minutes, and CODEOWNERS requests the maintainer on every PR). One search query per rule per owner (`GET /search/issues` with `advanced_search=true`, 100 per page), unioned and deduplicated. The per-PR decision
 (already reviewed, failed, error label, ...) stays in worklist.Watcher; this module only produces URLs, bottom-of-stack first.
 
 Search is rate limited (30 requests per minute, resource `search`), so results are cached for `interval_s` between ticks; a failed refresh keeps
@@ -73,7 +73,7 @@ class Discovery:
         self.authors = tuple(author_term(a) for a in authors)
         self.interval_s = float(interval_s)
         self.permits = tuple(author_term(a) for a in permits)  # maintainers whose `/autoreview` review or `/autoreview <sha>` comment permits a head (the Watcher checks it)
-        self.rules = [("author", f"author:{a}") for a in self.authors] + [("reviewed", f"(reviewed-by:{a.removeprefix('app/')} OR commenter:{a.removeprefix('app/')})") for a in self.permits]
+        self.rules = [("author", f"author:{a}") for a in self.authors] + [("reviewed", f"(review-requested:{b} OR reviewed-by:{b} OR commenter:{b})") for b in (a.removeprefix('app/') for a in self.permits)]
         if not self.rules and log:
             log.warning("discovery has no rules: nothing is found (ORCH_AUTHOR_LOGINS, ORCH_PERMIT_LOGINS)")
         self._urls, self._err, self._next = [], None, None
