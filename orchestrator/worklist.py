@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .cancel import CancelToken
 from .deadline import Deadline
 from .errors import StepError
-from .github import AGENT_DONE, PR_URL, SKIP_LABEL, STATE_PREFIX, STATES, account_matches, agent_labels, bare_login, parse_pr_url, reviewable
+from .github import AGENT_DONE, PR_URL, SKIP_LABEL, STATE_PREFIX, STATES, account_matches, agent_labels, bare_login, parse_pr_url, permit_state, reviewable
 from .metrics import Metrics
 from .turns import Tracker
 from .run import run_review, sandbox_name
@@ -453,7 +453,8 @@ class Watcher:
 
     def _prefetch(self, url: str) -> dict:
         """The GitHub reads _consider would make for this URL, done on a worker thread: no state is changed here. Failures are kept and re-raised
-        where the read would have happened. The review pages are read only when the PR could be due (a cheaper signal says otherwise: none)."""
+        where the read would have happened. The review pages are read only when the PR could be due (a cheaper signal says otherwise: none); an outside PR's
+        comments only when its author is not listed and no review permits the head."""
         owner, repo, n = parse_pr_url(url)
         key = f"{owner}/{repo}#{n}".lower()
         pre = {"gen": self.finished.get(key, 0)}
@@ -471,6 +472,9 @@ class Watcher:
                 if url.lower() in self._gated:  # an outside PR: the one read serves the at-head check and the permit check
                     pre["reviews"] = self.deps.github.read_reviews(owner, repo, n, "clone")
                     pre["review"] = self.deps.github.review_at_head(owner, repo, n, meta.head_sha, "clone", self.cfg.reviewer_login, reviews=pre["reviews"])
+                    # comments only when the permit is evaluated (author not listed) and no review already permits this head
+                    if not any(account_matches(a, meta.author, meta.author_type) for a in getattr(self.discovery, "authors", ()))                             and permit_state(pre["reviews"], meta.head_sha, getattr(self.discovery, "permits", ())) != "head":
+                        pre["comments"] = self.deps.github.read_comments(owner, repo, n, "clone")
                 else:
                     pre["review"] = self.deps.github.review_at_head(owner, repo, n, meta.head_sha, "clone", self.cfg.reviewer_login)
             except Exception as e:  # noqa: BLE001
