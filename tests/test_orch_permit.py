@@ -170,6 +170,14 @@ class Permit(Base):
         self.watcher_for().tick()
         self.assertEqual((self.calls, self.gh.comment_reads), ([1], 1))
 
+    def test_comments_are_read_by_the_prefetch_not_the_tick(self):
+        self.put(sha=HEAD)
+        self.gh.comments = [com("/autoreview " + HEAD)]
+        seen, real = [], self.gh.permit_state
+        self.gh.permit_state = lambda *a, **k: (seen.append(k.get("comments")), real(*a, **k))[1]
+        self.watcher_for().tick()
+        self.assertEqual((self.calls, seen), ([1], [self.gh.comments]))
+
     def test_bare_comment_permits_nothing(self):
         self.put(sha=HEAD)
         self.gh.comments = [com("/autoreview")]
