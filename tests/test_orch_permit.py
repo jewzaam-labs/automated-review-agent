@@ -194,7 +194,7 @@ class Permit(Base):
         self.gh.reviews = [rev(HEAD)]
         self.now[0] += 1000
         self.watcher_for().tick()
-        self.assertEqual(self.gh.comment_reads, 1)  # the prefetch of the outside PR; its permit then needs no second read
+        self.assertEqual(self.gh.comment_reads, 0)  # a listed author and a review permit at the head both skip the comment read
 
     def test_stable_skip_rereads_comments_when_updated_at_changes(self):
         self.put(sha=HEAD)
