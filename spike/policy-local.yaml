@@ -27,7 +27,8 @@ network_policies:
     name: local-model
     endpoints:
       # Plain HTTP to the Tailscale egress Service in namespace local-model-egress (llama-server on Bob). Same host, port and allowed_ips as spike/local-model-profile.yaml.
-      - host: bob-llm-5070ti.local-model-egress.svc
+      # Full cluster name: the sandbox has no DNS search domains, so a client must ask for exactly this name.
+      - host: bob-llm-5070ti.local-model-egress.svc.cluster.local
         port: 8080
         protocol: rest
         enforcement: enforce
