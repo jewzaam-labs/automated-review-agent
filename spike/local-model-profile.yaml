@@ -1,0 +1,30 @@
+# Optional second provider: the bearer key of the local model server (llama.cpp llama-server on Bob, reached through the
+# Tailscale egress Service in namespace local-model-egress). The gateway holds the key; the sandbox gets a placeholder in
+# REVIEW_ORCHESTRATOR_AUTH_TOKEN_LOCAL, which jewzaam-reviews sends as ANTHROPIC_AUTH_TOKEN, and the proxy puts the real value
+# on the plain-HTTP request (OpenShell 0.1.13 prepares credentials on plaintext forward-proxy requests too).
+# The endpoint must match spike/policy-local.yaml exactly (same host, port and allowed_ips). Never edit claude-code-oauth-spike for this.
+id: llama-local
+display_name: Local model server (bearer key)
+description: llama-server bearer key for the jewzaam-reviews local level
+category: inference
+inference_capable: true
+credentials:
+  - name: api_key
+    description: llama-server --api-key value
+    env_vars: [REVIEW_ORCHESTRATOR_AUTH_TOKEN_LOCAL]
+    required: true
+    auth_style: bearer
+    header_name: Authorization
+discovery:
+  credentials: [api_key]
+endpoints:
+  - host: bob-llm-5070ti.local-model-egress.svc
+    port: 8080
+    protocol: rest
+    access: read-write
+    enforcement: enforce
+    # k3s pod CIDR: the name resolves (ExternalName, then a headless Service) to the Tailscale egress proxy pod.
+    allowed_ips: [10.42.0.0/16]
+binaries:
+  - /opt/claude/**
+  - /usr/local/bin/node

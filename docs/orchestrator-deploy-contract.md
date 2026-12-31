@@ -38,7 +38,9 @@ Orchestrator Deployment:
 | `GITHUB_TOKEN` | required unless App mode (Secret) | Fine-grained PAT of the bot account: Contents read, Pull requests read and write (also what edits labels on pull requests; Issues: write works too). Never in argv or a ConfigMap. Used only when `GITHUB_APP_ID` is unset (migration path). |
 | `OPENSHELL_IMAGE` | required | The sandbox image by digest (`ghcr.io/<owner>/automated-review-agent-sandbox@sha256:...`). |
 | `OPENSHELL_PROVIDER` | required | Name of the provider the bootstrap Job created. |
-| `OPENSHELL_POLICY` | `/opt/orchestrator/policy.yaml` | Sandbox egress policy file (Anthropic API only). |
+| `OPENSHELL_POLICY` | `/opt/orchestrator/policy.yaml` | Sandbox egress policy file (Anthropic API only). `/opt/orchestrator/policy-local.yaml` adds the local model server (see Local model backend). |
+| `OPENSHELL_LOCAL_PROVIDER` | unset | Optional second provider every sandbox attaches: the local model server's key. |
+| `REVIEW_ORCHESTRATOR_BASE_URL_LOCAL`, `REVIEW_ORCHESTRATOR_MODEL_LOCAL` | unset | Passed to the recipe only when set: turn on the jewzaam-reviews `local` level (selector and dedup, Claude fallback). |
 | `OPENSHELL_GATEWAY_URL` | `https://openshell.openshell.svc.cluster.local:8080` | Gateway endpoint to register. |
 | `OPENSHELL_GATEWAY` | `k3s` | Name the gateway is registered and selected under. |
 | `OPENSHELL_WORKSPACE` | `openshell-sandboxes` | Workspace `sandbox list/create` run in. |
@@ -67,7 +69,9 @@ Orchestrator Deployment:
 | `ORCH_MTLS_DIR` | `/etc/orchestrator/mtls` | Where the certificate Secret is mounted. |
 | `ORCH_THREADS_PY` | `/opt/orchestrator/tools/pr-autoreview-threads.py` | Thread rules file (do not change). |
 
-Bootstrap Job: `CLAUDE_CODE_OAUTH_TOKEN` (required, Secret, **only in this Job**), `OPENSHELL_PROVIDER` (required), `FORCE_ROTATE=1` (optional: update an existing provider's credential in place; without it an existing provider is left alone), `OPENSHELL_PROFILE_FILE` (default `/opt/orchestrator/provider-profile.yaml`), plus the gateway variables and the mTLS mount. The credential value is read by the CLI from the environment, never argv, and is scrubbed from the script's output. Exit 0 means the profile and the provider exist.
+Bootstrap Job: `CLAUDE_CODE_OAUTH_TOKEN` (required, Secret, **only in this Job**), `OPENSHELL_PROVIDER` (required), `FORCE_ROTATE=1` (optional: update an existing provider's credential in place; without it an existing provider is left alone), `OPENSHELL_PROFILE_FILE` (default `/opt/orchestrator/provider-profile.yaml`), plus the gateway variables and the mTLS mount. The credential value is read by the CLI from the environment, never argv, and is scrubbed from the script's output. Exit 0 means the profile and the provider exist. With `OPENSHELL_LOCAL_PROVIDER` and `REVIEW_ORCHESTRATOR_AUTH_TOKEN_LOCAL` (Secret, **only in this Job**) both set, it does the same for the local model provider (`OPENSHELL_LOCAL_PROFILE_FILE`, default `/opt/orchestrator/local-model-profile.yaml`); otherwise it skips that step.
+
+Local model backend (optional, all four unset means today's behaviour): `OPENSHELL_POLICY=/opt/orchestrator/policy-local.yaml`, `OPENSHELL_LOCAL_PROVIDER`, `REVIEW_ORCHESTRATOR_BASE_URL_LOCAL=http://bob-llm-5070ti.local-model-egress.svc:8080` and `REVIEW_ORCHESTRATOR_MODEL_LOCAL` on the Deployment. The key stays in the gateway: the sandbox holds a placeholder in `REVIEW_ORCHESTRATOR_AUTH_TOKEN_LOCAL` and the proxy puts the real value on requests to that endpoint. When the server is off, jewzaam-reviews' `/health` probe fails and those steps run on Claude.
 
 A bad or non-numeric `ORCH_*` value exits 2 with one JSON log line naming the variable; the pod will crash-loop until it is fixed.
 

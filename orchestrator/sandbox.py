@@ -14,6 +14,17 @@ from .scan import tail_lines
 # The recipe's environment, as run-by-hand.sh sets it for the start exec.
 SBX_ENV = ("HOME=/tmp/home", "CLAUDE_CONFIG_DIR=/tmp/home/.claude", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
            "DISABLE_TELEMETRY=1", "DISABLE_AUTOUPDATER=1")
+# Optional local model backend (the jewzaam-reviews `local` level for selector and dedup, Claude fallback): passed to the recipe only when set.
+# Its key never comes this way: provider OPENSHELL_LOCAL_PROVIDER holds it and the sandbox sees only a placeholder.
+LOCAL_ENV = ("REVIEW_ORCHESTRATOR_BASE_URL_LOCAL", "REVIEW_ORCHESTRATOR_MODEL_LOCAL")
+
+
+def recipe_env() -> tuple:
+    return SBX_ENV + tuple(f"{k}={os.environ[k]}" for k in LOCAL_ENV if os.environ.get(k))
+
+
+def provider_flags(provider: str) -> list:
+    return [x for p in (provider, os.environ.get("OPENSHELL_LOCAL_PROVIDER")) if p for x in ("--provider", p)]
 # $1 token, $2 owner/repo, $3 pr, $4 base ref, $5 prior-threads json path (empty: none). A per-attempt token so an old rc is never read as this attempt's.
 START_SH = (
     "set -e; mkdir -p /tmp/home /sandbox/files /sandbox/run; cd /sandbox/run; rm -f rc rc.tmp pid recipe.log; "
@@ -102,7 +113,7 @@ class Sandbox:
         self.log.info("leftover sandbox cleanup", sandbox=self.name, rc=left.rc, timed_out=left.timed_out or None)  # rc != 0 is the normal "none there"
         t0, started = time.monotonic(), time.time()
         self.created = True  # delete even if create half-succeeded
-        argv = ["sandbox", "create", "--name", self.name, "--label", MARKER, "--from", self.image, "--provider", self.provider, "--policy", self.policy,
+        argv = ["sandbox", "create", "--name", self.name, "--label", MARKER, "--from", self.image, *provider_flags(self.provider), "--policy", self.policy,
                 "--detach", "--", "sleep", str(int(self.deadline.remaining()) + 300)]
         try:
             self._run("create", "sandbox_create_failed", argv, 600, "sandbox create")
@@ -142,7 +153,7 @@ class Sandbox:
         return f"/sandbox/source/{os.path.basename(str(prior_dir))}/prior.json"
 
     def start_recipe(self, token: str, slug: str, pr: int, base_ref: str, prior: str = "") -> None:
-        self._exec("run", "recipe_process_dead", START_SH, (token, slug, str(pr), f"origin/{base_ref}", prior), SBX_ENV, 120, "recipe start")
+        self._exec("run", "recipe_process_dead", START_SH, (token, slug, str(pr), f"origin/{base_ref}", prior), recipe_env(), 120, "recipe start")
 
     def status(self, token: str) -> str:
         out = self._exec("run", "gateway_unreachable", STATUS_SH, (token,), (), 60, "recipe status")

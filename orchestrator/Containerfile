@@ -57,6 +57,9 @@ COPY orchestrator/*.py /opt/orchestrator/orchestrator/
 COPY tools/pr-autoreview-threads.py /opt/orchestrator/tools/pr-autoreview-threads.py
 COPY spike/policy.yaml /opt/orchestrator/policy.yaml
 COPY spike/provider-profile.yaml /opt/orchestrator/provider-profile.yaml
+# Optional local model backend: its policy (selected by OPENSHELL_POLICY) and the profile of its key provider.
+COPY spike/policy-local.yaml /opt/orchestrator/policy-local.yaml
+COPY spike/local-model-profile.yaml /opt/orchestrator/local-model-profile.yaml
 COPY orchestrator/register-gateway.sh orchestrator/entrypoint.sh orchestrator/bootstrap-provider.sh /opt/orchestrator/
 RUN chmod 0755 /opt/orchestrator/*.sh \
     && openshell --version && gh --version && git --version && ssh -V && openssl version \

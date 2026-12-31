@@ -5,12 +5,12 @@ name: orchestrator-image
 on:
   push:
     branches: [main]
-    paths: ['orchestrator/**', 'sandbox/requirements.txt', 'tools/pr-autoreview-threads.py', 'spike/policy.yaml', 'spike/provider-profile.yaml', '.github/workflows/orchestrator-image.yml']
+    paths: ['orchestrator/**', 'sandbox/requirements.txt', 'tools/pr-autoreview-threads.py', 'spike/policy.yaml', 'spike/provider-profile.yaml', 'spike/policy-local.yaml', 'spike/local-model-profile.yaml', '.github/workflows/orchestrator-image.yml']
   merge_group:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
-    paths: ['orchestrator/**', 'sandbox/requirements.txt', 'tools/pr-autoreview-threads.py', 'spike/policy.yaml', 'spike/provider-profile.yaml', '.github/workflows/orchestrator-image.yml']
+    paths: ['orchestrator/**', 'sandbox/requirements.txt', 'tools/pr-autoreview-threads.py', 'spike/policy.yaml', 'spike/provider-profile.yaml', 'spike/policy-local.yaml', 'spike/local-model-profile.yaml', '.github/workflows/orchestrator-image.yml']
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

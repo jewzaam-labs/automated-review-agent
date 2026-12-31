@@ -1,0 +1,40 @@
+# Sandbox policy with the optional local model backend: spike/policy.yaml plus the local model server (keep the rest identical).
+# Selected by OPENSHELL_POLICY=/opt/orchestrator/policy-local.yaml; switching back to policy.yaml turns the route off.
+# Policy schema: https://docs.nvidia.com/openshell/latest/how-it-works/policies/schema.md
+version: 1
+
+filesystem_policy:
+  include_workdir: true
+  read_only: [/usr, /lib, /etc, /opt, /proc, /var/log, /dev/urandom]
+  read_write: [/sandbox, /tmp, /dev/null]
+
+landlock:
+  compatibility: best_effort
+
+network_policies:
+  anthropic_api:
+    name: anthropic-api
+    endpoints:
+      - host: api.anthropic.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+    binaries:
+      - path: /opt/claude/**
+      - path: /usr/local/bin/node
+  local_model:
+    name: local-model
+    endpoints:
+      # Plain HTTP to the Tailscale egress Service in namespace local-model-egress (llama-server on Bob). Same host, port and allowed_ips as spike/local-model-profile.yaml.
+      - host: bob-llm-5070ti.local-model-egress.svc
+        port: 8080
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+        allowed_ips: [10.42.0.0/16]
+    binaries:
+      - path: /opt/claude/**
+      - path: /usr/local/bin/node
+      # jewzaam-reviews probes GET /health with urllib before it routes a call to the local level.
+      - path: /usr/bin/python3*
