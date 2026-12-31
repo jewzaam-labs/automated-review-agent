@@ -3,7 +3,10 @@
 # REVIEW_ORCHESTRATOR_AUTH_TOKEN_LOCAL, which jewzaam-reviews sends as ANTHROPIC_AUTH_TOKEN, and the proxy puts the real value
 # on the plain-HTTP request (OpenShell 0.1.13 prepares credentials on plaintext forward-proxy requests too).
 # The endpoint must match spike/policy-local.yaml exactly (same host, port and allowed_ips). Never edit claude-code-oauth-spike for this.
-id: llama-local
+# The host is the full cluster name: the sandbox applies no DNS search domains and OpenShell answers DNS only for the exact rule host, so the
+# short `.svc` name failed to resolve (`Name or service not known`, 2026-12-31). The gateway keeps the first definition of a profile id, so a
+# changed endpoint needs a new id (was llama-local) and a new provider name.
+id: llama-local-fqdn
 display_name: Local model server (bearer key)
 description: llama-server bearer key for the jewzaam-reviews local level
 category: inference
@@ -18,7 +21,7 @@ credentials:
 discovery:
   credentials: [api_key]
 endpoints:
-  - host: bob-llm-5070ti.local-model-egress.svc
+  - host: bob-llm-5070ti.local-model-egress.svc.cluster.local
     port: 8080
     protocol: rest
     access: read-write
