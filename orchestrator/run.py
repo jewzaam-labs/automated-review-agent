@@ -233,6 +233,8 @@ def run_review(cfg: Config, deps: Deps, pr_url: str, log: Log) -> Outcome:
             counts = outputs.count_severities(findings)
             log.info("findings on related code dropped", count=dropped)
         log.info("outputs valid", findings=sum(counts.values()), by_severity=json.dumps(counts))
+        for why in outputs.local_fallbacks(findings):  # the only place the reason is visible: the sandbox log is not kept
+            log.warning("local model not used", reason=why)
         done("validate")
 
         begin("post")
