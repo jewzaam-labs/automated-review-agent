@@ -18,7 +18,7 @@ def _plain(name: str) -> str:
     """The member's relative name, or StepError: no absolute path, no '..', no drive or backslash tricks."""
     p = PurePosixPath(name)
     if name.startswith(("/", "\\")) or ":" in name or "\\" in name or ".." in p.parts:
-        raise StepError("collect", "outputs_invalid", f"archive member has an unsafe name: {name[:80]!r}")
+        raise StepError("collect", "outputs_invalid", f"archive member has an unsafe name: {name!r}")
     return "/".join(x for x in p.parts if x != ".")
 
 
@@ -37,7 +37,7 @@ def extract(raw: bytes, dest: Path, cap: int) -> list:
         for m in members:
             _plain(m.name)
             if not (m.isreg() or m.isdir()):
-                raise StepError("collect", "outputs_invalid", f"archive member is not a plain file or directory: {m.name[:80]!r}")
+                raise StepError("collect", "outputs_invalid", f"archive member is not a plain file or directory: {m.name!r}")
             declared += m.size if m.isreg() else 0
         if declared > cap:
             raise StepError("collect", "outputs_over_cap", f"archive declares {declared} bytes, cap is {cap}")
@@ -123,13 +123,13 @@ def validate(out: Path, pr: int):
     return f, counts
 
 
-def local_fallbacks(findings: Path, limit: int = 5, width: int = 200) -> list:
+def local_fallbacks(findings: Path, limit: int = 5) -> list:
     """Messages of the jewzaam-reviews `issues` that say a step ran on Claude although the local model backend is configured
-    (selector, dedup). Untrusted sandbox text: only these entries, each cut to `width`, at most `limit`. [] when there are none or the file is unreadable."""
+    (selector, dedup). Untrusted sandbox text: only these entries, at most `limit`, uncut (the logger scans the whole value, then caps it). [] when there are none or the file is unreadable."""
     try:
         doc = json.loads(findings.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return []
     issues = doc.get("issues") if isinstance(doc, dict) else None
     msgs = [i["message"] for i in issues or [] if isinstance(i, dict) and isinstance(i.get("message"), str) and "local backend not used" in i["message"]]
-    return [m[:width] for m in msgs[:limit]]
+    return msgs[:limit]

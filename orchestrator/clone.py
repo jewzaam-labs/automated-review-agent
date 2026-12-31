@@ -134,9 +134,9 @@ def strip_agent_config(root: Path) -> int:
         cur = "(listing the tree)"
         left = _hits(root)
     except OSError as e:
-        raise StepError("strip", "agent_config_strip_failed", f"could not remove agent config {cur[:120]}: {type(e).__name__}")
+        raise StepError("strip", "agent_config_strip_failed", f"could not remove agent config {cur}: {type(e).__name__}")
     if left:
-        raise StepError("strip", "agent_config_strip_failed", f"agent config still present after removal: {os.path.relpath(left[0], root)[:120]}")
+        raise StepError("strip", "agent_config_strip_failed", f"agent config still present after removal: {os.path.relpath(left[0], root)}")
     return n
 
 
