@@ -121,3 +121,15 @@ def validate(out: Path, pr: int):
     if not (isinstance(a, dict) and a.get("verify") == "PASS"):
         raise StepError("validate", "outputs_invalid", "03-apply.json verify is not PASS")
     return f, counts
+
+
+def local_fallbacks(findings: Path, limit: int = 5, width: int = 200) -> list:
+    """Messages of the jewzaam-reviews `issues` that say a step ran on Claude although the local model backend is configured
+    (selector, dedup). Untrusted sandbox text: only these entries, each cut to `width`, at most `limit`. [] when there are none or the file is unreadable."""
+    try:
+        doc = json.loads(findings.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return []
+    issues = doc.get("issues") if isinstance(doc, dict) else None
+    msgs = [i["message"] for i in issues or [] if isinstance(i, dict) and isinstance(i.get("message"), str) and "local backend not used" in i["message"]]
+    return [m[:width] for m in msgs[:limit]]
