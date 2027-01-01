@@ -3,11 +3,11 @@
 # The base layers match spike/Containerfile, proven in Phase 0 (docs/phase0-spike.md).
 
 ARG CLAUDE_VERSION=2.1.352
-# jewzaam/jewzaam-reviews at 0.12.31: a lens retry gets its own session id, so a failed first attempt no longer turns every retry into
+# jewzaam/jewzaam-reviews at 0.12.34: decodes git and gh output with errors=replace (no UnicodeDecodeError on non-UTF-8 repo files). Bump deliberately, in its own commit.
 # "Session ID ... is already in use" (jewzaam-reviews#126). 0.12.30 added the optional `local` level (selector and dedup on a local model server, Claude fallback; jewzaam-reviews#124),
 # whose /health probe now retries for 60 s so a cold Tailscale path does not send the run to Claude (jewzaam-reviews#125).
 # 0.12.21 was the first version whose review agents inherit CLAUDE_CODE_OAUTH_TOKEN and CLAUDE_CONFIG_DIR (jewzaam-reviews#111). Bump deliberately, in its own commit.
-ARG REVIEWS_SHA=c9f3f764ca28e74b92710607143b5a57b9c8478b
+ARG REVIEWS_SHA=bc1accbb3b3b1e2185d95a698a37122abd309a4c
 
 # node 22 bookworm-slim, index digest checked 2026-12-21 (a Containerfile FROM line takes no trailing comment)
 FROM docker.io/library/node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS build
